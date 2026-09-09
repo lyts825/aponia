@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { PosixLoomService } from "../src/core/service.js";
@@ -56,5 +56,24 @@ test("native node reads env files without losing the following virtual entrypoin
     assert.equal(completion.backend, "native");
     assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
     assert.deepEqual(JSON.parse(completion.stdout.toString()), ["loaded", "/workspace/argument"]);
+  }
+});
+
+test("native git finds tracked option-like filenames after the separator", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  for (const name of ["--git-dir=", "-C"]) {
+    await mkdir(join(root, name));
+    await writeFile(join(root, name, "workspace"), "tracked\n");
+  }
+  for (const argv of [["git", "init"], ["git", "add", "--", "./--git-dir=", "./-C"]]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv });
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  }
+  for (const path of ["--git-dir=/workspace", "-C/workspace"]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv: ["git", "ls-files", "--", path] });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.equal(completion.stdout.toString().trim(), path);
   }
 });

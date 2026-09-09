@@ -151,3 +151,19 @@ test("node distinguishes env-file reads from the executable script", async (cont
   assert.deepEqual(resolved.adapter.argv, ["node", "--env-file", join(runtime.config.workspace, "options.env"), `--env-file-if-exists=${join(runtime.config.workspace, "override.env")}`, join(runtime.config.workspace, "app.cjs"), "--env-file=/workspace/argument"]);
   assert.deepEqual(resolved.adapter.decisions.map(({ argumentIndex, intent }) => [argumentIndex, intent]), [[2, "read"], [3, "read"], [4, "execute"]]);
 });
+
+test("git treats option-like pathspecs after the separator as literal data", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const paths = ["--git-dir=/workspace", "--work-tree=/workspace", "--template=/workspace", "--separate-git-dir=/workspace", "-C/workspace", "-C", "/workspace/source"];
+  const resolved = runtime.registry.resolve("git", ["git", "ls-files", "--", ...paths], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(resolved);
+  assert.deepEqual(resolved.adapter.argv, ["git", "ls-files", "--", ...paths.slice(0, -1), join(runtime.config.workspace, "source")]);
+  assert.deepEqual(resolved.adapter.decisions.map(({ argumentIndex, kind, intent }) => [argumentIndex, kind, intent]), [[9, "pathspec", "read"]]);
+
+  const init = runtime.registry.resolve("git", ["git", "init", "--", "/workspace/new-repository"], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(init);
+  assert.equal(init.adapter.argv[3], join(runtime.config.workspace, "new-repository"));
+  assert.equal(init.adapter.decisions[0].intent, "create");
+});

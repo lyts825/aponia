@@ -319,7 +319,7 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
     const token = output[index];
     // "--" 分隔符：之后的 token 一律按 pathspec 处理。
     if (token === "--") { afterDoubleDash = true; continue; }
-    if (token === "-C" || token === "--git-dir" || token === "--work-tree" || token === "--separate-git-dir" || token === "--template") {
+    if (!afterDoubleDash && (token === "-C" || token === "--git-dir" || token === "--work-tree" || token === "--separate-git-dir" || token === "--template")) {
       const next = output[index + 1];
       if (next?.startsWith("/")) {
         const intent: PathIntent = subcommand === "init" && token === "--separate-git-dir" ? "create" : "read";
@@ -330,14 +330,14 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
       index += 1;
       continue;
     }
-    const combinedC = token.match(/^-C(.+)$/);
+    const combinedC = !afterDoubleDash ? token.match(/^-C(.+)$/) : undefined;
     if (combinedC?.[1]?.startsWith("/")) {
       const translated = translatePathToken(combinedC[1], table, "path-scalar", "read", index, roots(gate, "read"), check(gate));
       output[index] = `-C${translated.token}`;
       decisions.push(translated.decision);
       continue;
     }
-    const equals = token.match(/^(--git-dir|--work-tree|--separate-git-dir|--template)=(.*)$/);
+    const equals = !afterDoubleDash ? token.match(/^(--git-dir|--work-tree|--separate-git-dir|--template)=(.*)$/) : undefined;
     if (equals?.[2]?.startsWith("/")) {
       const intent: PathIntent = subcommand === "init" && equals[1] === "--separate-git-dir" ? "create" : "read";
       const translated = translatePathToken(equals[2], table, "path-scalar", intent, index, roots(gate, intent), check(gate));
@@ -345,7 +345,7 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
       decisions.push(translated.decision);
       continue;
     }
-    if (!afterDoubleDash && index === initDestination && token.startsWith("/")) {
+    if (index === initDestination && token.startsWith("/")) {
       const translated = translatePathToken(token, table, "path-scalar", "create", index, roots(gate, "create"), check(gate));
       output[index] = translated.token;
       decisions.push(translated.decision);

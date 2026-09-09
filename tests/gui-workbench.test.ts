@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import { InteractiveProcessController } from "../src/core/process/interactive.js";
 
 const { JobEventCursor, activeJob, jobStatus, readSessionState, rememberSession, storageKey, taskParameters, textToBase64 } = await import(new URL("../src/gui/public/workbench.js", import.meta.url).href);
 
@@ -150,6 +151,22 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   define("sessionStorage", { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value), removeItem: (key: string) => saved.delete(key) });
   define("requestAnimationFrame", (callback: () => void) => { frames.set(++frameId, callback); return frameId; });
   define("cancelAnimationFrame", (id: number) => frames.delete(id));
+  const screens: MockTerminal[] = [];
+  class MockTerminal {
+    input: (text: string) => void = () => {};
+    constructor() { screens.push(this); }
+    loadAddon(): void {}
+    open(): void {}
+    onData(action: (text: string) => void): void { this.input = action; }
+    onResize(): void {}
+    write(_data: Uint8Array, done: () => void): void { done(); }
+    clear(): void {}
+    dispose(): void {}
+    focus(): void {}
+  }
+  define("Terminal", MockTerminal);
+  define("FitAddon", { FitAddon: class { fit(): void {} } });
+  define("ResizeObserver", class { observe(): void {} disconnect(): void {} });
   context.after(() => { for (const [name, descriptor] of original) { if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); } });
   const requests: Array<{ path: string; method: string; body: Record<string, unknown>; headers: Headers }> = [];
   let sessionCount = 0;
@@ -157,6 +174,16 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   let releaseSubmit!: () => void;
   const submitGate = new Promise<void>((resolve) => { releaseSubmit = resolve; });
   let storedJob: Record<string, unknown> | undefined;
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    return { promise, resolve };
+  };
+  type RequestDelay = { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> };
+  let taskDelay: (RequestDelay & { method: string }) | undefined;
+  let inputDelay: RequestDelay | undefined;
+  let controller: InteractiveProcessController | undefined;
+  let storedTasks: Record<string, unknown> = { schemaVersion: 1, tasks: [] };
   define("fetch", async (input: string, options: RequestInit = {}) => {
     const url = new URL(input, "http://gui.test");
     const method = options.method || "GET";
@@ -180,14 +207,32 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     }
     else if (url.pathname.endsWith("/checkpoint")) payload = { checkpoint: { checkpointId: "checkpoint-1" } };
     else if (url.pathname === "/api/v1/checkpoints") payload = { checkpoints: [] };
-    else if (url.pathname === "/api/v1/tasks") payload = { tasks: [] };
+    else if (url.pathname === "/api/v1/tasks") {
+      const delay = taskDelay?.method === method ? taskDelay : undefined;
+      if (delay) { taskDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
+      if (method === "POST") { storedTasks = body; payload = storedTasks; }
+      else payload = { tasks: storedTasks.tasks };
+    }
     else if (url.pathname === "/api/v1/jobs" && method === "POST") {
       await submitGate;
-      storedJob = { jobId: "job-1", sessionId: body.sessionId, label: "test job", status: "failed", createdAt: "2026-09-09T00:00:00Z", updatedAt: "2026-09-09T00:00:01Z", terminal: body.terminal, steps: [{ id: "command", input: body.input, status: "failed", outcome: { kind: "exited", exitCode: 7 } }], artifacts: [{ artifactId: "output", name: "output.ndjson", size: 24 }], artifactErrors: [{ virtualPath: "/workspace/<missing>.json", error: { code: "ARTIFACT_NOT_FOUND", message: "Missing report " + "x".repeat(2000) } }] };
+      storedJob = { jobId: "job-1", sessionId: body.sessionId, label: "test job", status: controller ? "running" : "failed", createdAt: "2026-09-09T00:00:00Z", updatedAt: "2026-09-09T00:00:01Z", terminal: body.terminal, steps: [{ id: "command", input: body.input, status: "failed", outcome: { kind: "exited", exitCode: 7 } }], artifacts: [{ artifactId: "output", name: "output.ndjson", size: 24 }], artifactErrors: [{ virtualPath: "/workspace/<missing>.json", error: { code: "ARTIFACT_NOT_FOUND", message: "Missing report " + "x".repeat(2000) } }] };
       payload = { job: storedJob };
     } else if (url.pathname === "/api/v1/jobs") payload = { jobs: storedJob && (url.searchParams.get("sessionId") === storedJob.sessionId || !url.searchParams.has("sessionId")) ? [storedJob] : [] };
     else if (url.pathname === "/api/v1/jobs/job-1") payload = { job: storedJob };
     else if (url.pathname === "/api/v1/jobs/job-1/events") payload = { events: Number(url.searchParams.get("after")) < 0 ? [{ type: "output", sequence: 0, stream: "stdout", dataBase64: textToBase64("persisted output") }] : [], nextSequence: 0, hasMore: false };
+    else if (controller && ["/api/v1/jobs/job-1/input", "/api/v1/jobs/job-1/eof"].includes(url.pathname)) {
+      try {
+        if (url.pathname.endsWith("/input")) {
+          await controller.write(Buffer.from(body.dataBase64 as string, "base64"));
+          const delay = inputDelay;
+          if (delay) { inputDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
+        } else await controller.end();
+        payload = { delivered: true };
+      } catch (error) {
+        const failure = error as Error & { code?: string };
+        return Response.json({ error: { code: failure.code, message: failure.message } }, { status: 400 });
+      }
+    }
     else throw new Error(`Unexpected mock request ${method} ${url.pathname}`);
     return Response.json(payload);
   });
@@ -237,6 +282,46 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     await until(() => submissions().length === 3 && !node("runButton").disabled);
     assert.deepEqual(submissions()[2].body.terminal, { columns: 100, rows: 24 }, "Rerunning the loaded command requests an interactive terminal");
   });
+  await context.test("terminal keys, form input, interrupt and EOF keep order across delayed HTTP responses", async () => {
+    controller = new InteractiveProcessController();
+    const delivered: string[] = [];
+    const ended = deferred();
+    controller.attach((event) => {
+      delivered.push(event.type === "input" ? event.data.toString() : event.type);
+      if (event.type === "eof") ended.resolve();
+    });
+    const delay = { entered: deferred(), release: deferred() };
+    inputDelay = delay;
+    try {
+      node("runButton").fire("click");
+      await until(() => node("jobStatus").textContent === "运行中" && !node("terminalInputForm").hidden);
+      const screen = screens.at(-1)!;
+      screen.input("a");
+      await delay.entered.promise;
+      screen.input("b");
+      node("terminalInput").value = "from form";
+      node("terminalInputForm").fire("submit");
+      node("terminalInterruptButton").fire("click");
+      node("terminalEofButton").fire("click");
+      const controls = () => requests.filter((request) => /\/jobs\/job-1\/(input|eof)$/.test(request.path));
+      assert.equal(controls().length, 1, "Every control waits for the earlier input response");
+      delay.release.resolve();
+      await ended.promise;
+      assert.deepEqual(delivered, ["a", "b", "from form\r", "\u0003", "eof"]);
+      assert.deepEqual(controls().map((request) => request.path.split("/").at(-1)), ["input", "input", "input", "input", "eof"]);
+      assert.equal(node("terminalInput").value, "");
+      assert.equal(node("toast").textContent.includes("TERMINAL_INPUT_CLOSED"), false);
+    } finally {
+      delay.release.resolve();
+      inputDelay = undefined;
+      storedJob!.status = "failed";
+      storedJob!.updatedAt = "2026-09-09T00:00:02Z";
+      node("jobList").children[0].children[0].fire("click");
+      await until(() => node("jobStatus").textContent === "失败");
+      controller.terminate();
+      controller = undefined;
+    }
+  });
   node("saveCheckpointButton").fire("click");
   await until(() => requests.some((request) => request.path.endsWith("/checkpoint")));
   assert.deepEqual(requests.find((request) => request.path.endsWith("/checkpoint"))!.body, { envKeys: [] });
@@ -247,6 +332,34 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   assert.equal(manifest.schemaVersion, 1);
   assert.match(JSON.stringify(manifest), /\$\{target\}/);
   await until(() => !node("saveTasksButton").disabled && !node("saveCheckpointButton").disabled);
+  await context.test("task edits made during either save or refresh remain unsaved in the editor", async () => {
+    for (const method of ["POST", "GET"]) {
+      const submitted = { ...manifest, tasks: [{ id: `submitted-${method.toLowerCase()}`, steps: [{ id: "print", input: { kind: "argv", argv: ["echo", "original"] } }] }] };
+      const edited = JSON.stringify({ ...submitted, tasks: [{ ...submitted.tasks[0], title: "Changed during save" }] });
+      node("taskManifest").value = JSON.stringify(submitted);
+      node("taskManifest").fire("input");
+      const delay = { method, entered: deferred(), release: deferred() };
+      taskDelay = delay;
+      try {
+        node("saveTasksButton").fire("click");
+        await delay.entered.promise;
+        node("taskManifest").value = edited;
+        node("taskManifest").fire("input");
+      } finally { delay.release.resolve(); }
+      await until(() => !node("saveTasksButton").disabled);
+      assert.equal(node("taskManifest").value, edited, `Edits survive the pending ${method} response`);
+      assert.deepEqual(storedTasks, submitted, "Only the submitted revision was saved");
+      assert.match(node("toast").textContent, /后续修改尚未保存/);
+      node("tasksLocation").textContent = "Waiting for refresh";
+      node("refreshTasksButton").fire("click");
+      await until(() => node("tasksLocation").textContent === "");
+      assert.equal(node("taskManifest").value, edited, "A later refresh still treats the retained changes as unsaved");
+      node("saveTasksButton").fire("click");
+      await until(() => !node("saveTasksButton").disabled);
+      assert.deepEqual(storedTasks, JSON.parse(edited), "The retained revision can be saved with the next click");
+      assert.match(node("toast").textContent, /^项目任务清单已保存。$/);
+    }
+  });
   // The server restarts with both remembered sessions gone and a new live session.
   liveSessions.clear();
   liveSessions.set("session-fresh", "/workspace/restored");

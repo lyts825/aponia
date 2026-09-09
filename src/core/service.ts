@@ -234,6 +234,7 @@ export class PosixLoomService {
     } catch (error) {
       errorCode = asPosixLoomError(error, "EXECUTION_FAILED").code;
       if (errorCode === "EXECUTION_CANCELLED") {
+        options.interactive?.terminate();
         errorCode = undefined;
         timing.metadata.cancelledBeforeStart = true;
         completion = { ...this.emptyCompletion(), command: { kind: "cancelled" }, state: { kind: "not-produced", reason: "Cancelled before process start" }, planId: "not-started" };
@@ -323,6 +324,7 @@ export class PosixLoomService {
     const started = Date.now();
     const prepared = await timing.measure("prepare", () => this.prepareExecution(options, statePolicy, timing));
     await timing.measure("observerStart", () => observer.onStarted?.(this.preview(prepared)));
+    if (options.signal?.aborted) throw new PosixLoomError("EXECUTION_CANCELLED", "Execution was cancelled before process start");
     const { plan } = prepared;
     const backend = this.runtime.plugins.extensions(EXECUTION_BACKENDS).find((candidate) => candidate.mode === plan.mode);
     if (!backend) {

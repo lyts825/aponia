@@ -6,7 +6,7 @@ export { OutputCollector } from "./process/output.js";
 import { PosixLoomError } from "./errors.js";
 import type { ProcessRunOptions, ProcessRunResult } from "./process/contracts.js";
 import { validateTerminalSize } from "./process/interactive.js";
-import { DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS, DEFAULT_MAX_REPORT_BYTES } from "./process/output.js";
+import { DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS, DEFAULT_MAX_REPORT_BYTES, validateOutputLimit } from "./process/output.js";
 import { runViaNativeHost } from "./process/native.js";
 import { runViaNode } from "./process/node.js";
 
@@ -19,6 +19,7 @@ import { runViaNode } from "./process/node.js";
  * 报告文件/数据由 service 层在进程结束后读取。
  */
 export async function runProcess(options: ProcessRunOptions): Promise<ProcessRunResult> {
+  validateOutputLimit(options.maxOutputBytes);
   if (options.shellNamespace !== undefined && (process.platform !== "win32" || !options.hostPath || options.reportFd || !/^[a-f0-9]{64}$/.test(options.shellNamespace))) {
     throw new PosixLoomError("SHELL_NAMESPACE_INVALID", "Shell namespace coordination requires Windows Native Host and a 64-digit lowercase SHA-256 identity");
   }
@@ -35,6 +36,16 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
     if (!options.hostPath) throw new PosixLoomError("PTY_UNAVAILABLE", "Interactive terminal execution requires the Native Host");
   }
   if (options.interactive && !options.terminal) throw new PosixLoomError("TERMINAL_MODE_REQUIRED", "Interactive input requires terminal mode");
+  // An exec frame can launch a fast command before the host reads a later cancel frame.
+  if (options.signal?.aborted) {
+    options.interactive?.terminate();
+    return {
+      outcome: { kind: "cancelled" },
+      stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0),
+      stdoutBytes: 0, stderrBytes: 0, truncated: false,
+      processMode: options.hostPath && !options.reportFd ? "native-host" : "node-fallback",
+    };
+  }
   if (options.hostPath && !options.reportFd) return runViaNativeHost(options);
   return runViaNode(options);
 }

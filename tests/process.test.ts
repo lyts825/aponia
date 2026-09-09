@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,47 @@ test("output collector keeps a bounded head and tail after truncation", () => {
   assert.equal(result.data.subarray(-4).toString(), "lmno");
   assert.equal(collector.totalBytes, 15);
 });
+
+for (const mode of ["node-fallback", "native-host"] as const) {
+  test(`${mode} rejects invalid output limits before any spawn error can escape`, () => {
+    // Contain an unhandled ChildProcess error so a regression cannot kill the test runner.
+    const source = `
+      import assert from 'node:assert/strict';
+      import childProcess from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { runProcess } from ${JSON.stringify(new URL("../src/core/process.js", import.meta.url).href)};
+      let spawns = 0;
+      const originalSpawn = childProcess.spawn;
+      childProcess.spawn = (...args) => { spawns += 1; return originalSpawn(...args); };
+      syncBuiltinESMExports();
+      await assert.rejects(runProcess({
+        program: 'definitely-missing-output-limit-child.exe', args: [], cwd: process.cwd(), env: {},
+        hostPath: ${JSON.stringify(mode === "native-host" ? "definitely-missing-output-limit-host.exe" : undefined)},
+        timeoutMs: 1000, maxOutputBytes: 0,
+      }), { code: 'OUTPUT_LIMIT_INVALID' });
+      assert.equal(spawns, 0, 'validation must precede process creation');
+      await new Promise(resolve => setImmediate(resolve));
+      console.log('validation completed safely');
+    `;
+    const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8", timeout: 5000, windowsHide: true });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.equal(probe.stdout.trim(), "validation completed safely");
+  });
+
+  test(`${mode} cancellation before entry never attempts to spawn`, async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runProcess({
+      program: "definitely-missing-cancelled-child.exe", args: [], cwd: process.cwd(), env: {},
+      hostPath: mode === "native-host" ? "definitely-missing-cancelled-host.exe" : undefined,
+      timeoutMs: 1000, maxOutputBytes: 1024, signal: controller.signal,
+    });
+    assert.deepEqual(result.outcome, { kind: "cancelled" });
+    assert.equal(result.processMode, mode);
+    assert.equal(result.stdoutBytes, 0);
+    assert.equal(result.stderrBytes, 0);
+  });
+}
 
 test("process output observer streams binary-safe chunks before completion", async () => {
   const events: Array<{ sequence: number; stream: "stdout" | "stderr"; data: Buffer }> = [];
@@ -189,6 +231,28 @@ test("native event state machine rejects ambiguous or malformed events", () => {
 
 const hostPath = join(process.cwd(), "native", "posixloom-host", "target", "debug", process.platform === "win32" ? "posixloom.exe" : "posixloom");
 
+test("already-cancelled native execution cannot run a fast command", { skip: process.platform !== "win32" || !existsSync(hostPath) }, async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const result = await runProcess({
+    program: join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"),
+    args: ["/d", "/c", "echo must-not-run"], cwd: process.cwd(), env: { ...process.env } as Record<string, string>,
+    hostPath, timeoutMs: 5000, maxOutputBytes: 1024, signal: controller.signal,
+  });
+  assert.deepEqual(result.outcome, { kind: "cancelled" });
+  assert.equal(result.stdout.length, 0);
+});
+
+test("native watchdog accepts the largest request timeout without timer overflow", { skip: !existsSync(hostPath) }, async () => {
+  const result = await runProcess({
+    program: process.execPath, args: ["-e", "setTimeout(() => console.log('completed'), 50)"],
+    cwd: process.cwd(), env: { ...process.env } as Record<string, string>,
+    hostPath, timeoutMs: 2147483647, cancelGraceMs: 100, maxOutputBytes: 1024,
+  });
+  assert.deepEqual(result.outcome, { kind: "exited", exitCode: 0 });
+  assert.equal(result.stdout.toString().trim(), "completed");
+});
+
 test("native host preserves exact argv including spaces", { skip: !existsSync(hostPath) }, async () => {
   const result = await runProcess({
     program: process.execPath,
@@ -229,7 +293,7 @@ test("native host handles cooperative cancellation", { skip: !existsSync(hostPat
     args: ["-e", "setTimeout(()=>{},10000)"],
     cwd: process.cwd(),
     env: { ...process.env } as Record<string, string>,
-    timeoutMs: 5000,
+    timeoutMs: 2147483647,
     cancelGraceMs: 1000,
     hostPath,
     signal: controller.signal,

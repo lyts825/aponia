@@ -214,10 +214,19 @@ export async function runViaNativeHost(options: ProcessRunOptions): Promise<Proc
   }
   // 看门狗：timeout + 宽限期后仍未收敛，说明宿主自身挂死（不发事件也不退出），
   // 强制 kill 并以 crashed 收场；错误码携带卡住的阶段（如 ..._WATCHDOG_HELLO）。
-  watchdog = setTimeout(() => {
+  const watchdogDeadline = started + options.timeoutMs + grace;
+  const checkWatchdog = (): void => {
+    if (settled) return;
+    const remaining = watchdogDeadline - performance.now();
+    if (remaining > 0) {
+      // Node clamps oversized delays to 1 ms; preserve long deadlines in bounded segments.
+      watchdog = setTimeout(checkWatchdog, Math.min(remaining, 2147483647));
+      return;
+    }
     host.kill();
     complete({ kind: "crashed", errorCode: `NATIVE_HOST_TIMEOUT_WATCHDOG_${lastStage.toUpperCase()}` });
-  }, options.timeoutMs + grace);
+  };
+  checkWatchdog();
   // 外部取消信号：进入时已 abort 则立即取消，否则挂一次性监听。
   if (options.signal?.aborted) abort();
   else options.signal?.addEventListener("abort", abort, { once: true });

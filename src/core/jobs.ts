@@ -4,6 +4,7 @@ import { constants, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, 
 import { open } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { acquireFileLock } from "./file-lock.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
 import { isHostPathInside, normalizeVirtual, physicalCheck } from "./path.js";
 import { PolicyGate } from "./policy.js";
@@ -172,7 +173,7 @@ export class JobManager {
   readonly directory: string;
   readonly options: typeof DEFAULTS;
   private readonly jobs = new Map<string, StoredJob>();
-  private readonly lockToken = randomUUID();
+  private storeLock?: ReturnType<typeof acquireFileLock>;
   private readonly storeKey: string;
   private totalBytes = 0;
   private closed = false;
@@ -215,29 +216,21 @@ export class JobManager {
     if (activeStores.has(this.storeKey)) fail("JOB_STORE_LOCKED", "This job store already has an active manager");
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     noLinks(this.directory);
-    const path = join(this.directory, ".lock");
-    if (existsSync(path)) {
-      const fd = secureFile(path);
-      let lock: { pid?: unknown };
-      try {
-        if (fstatSync(fd).size > 1024) fail("JOB_STORE_LOCKED", "Job store lock is invalid");
-        lock = JSON.parse(readFileSync(fd, "utf8"));
-      } finally { closeSync(fd); }
-      if (!Number.isSafeInteger(lock.pid) || (lock.pid as number) <= 0) fail("JOB_STORE_LOCKED", "Job store lock is invalid");
-      try { process.kill(lock.pid as number, 0); fail("JOB_STORE_LOCKED", "Another process owns this job store"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-      unlinkSync(path);
-    }
-    try { writeFileSync(path, JSON.stringify({ pid: process.pid, token: this.lockToken }), { flag: "wx", mode: 0o600 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") fail("JOB_STORE_LOCKED", "Another process owns this job store"); throw error; }
+    this.storeLock = acquireFileLock(join(this.directory, ".lock"), {
+      readLegacy: (contents) => JSON.parse(contents),
+      isStale: ({ pid }) => {
+        try { process.kill(pid, 0); return false; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+      },
+      busyError: () => new PosixLoomError("JOB_STORE_LOCKED", "Another process owns this job store"),
+      unsafeError: () => new PosixLoomError("JOB_STORE_LOCKED", "Job store lock is invalid"),
+    });
     activeStores.add(this.storeKey);
   }
 
   private releaseLock(): void {
-    try {
-      const path = join(this.directory, ".lock");
-      if (existsSync(path) && JSON.parse(readFileSync(path, "utf8")).token === this.lockToken) unlinkSync(path);
-    } finally { activeStores.delete(this.storeKey); }
+    try { this.storeLock?.release(); }
+    finally { this.storeLock = undefined; activeStores.delete(this.storeKey); }
   }
   private jobDirectory(id: string): string {
     if (!UUID.test(id)) fail("JOB_NOT_FOUND", "Unknown job");

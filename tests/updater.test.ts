@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, type FSWatcher } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, type FSWatcher } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer, type ServerResponse } from "node:http";
 import test from "node:test";
 import { RuntimeManager } from "../src/core/runtime.js";
 import { canonicalJson, compareRuntimeRelease, compareSemver, resolveUpdateResource, RuntimeUpdater, verifyUpdateFeed, type RuntimeUpdateFeed } from "../src/core/updater.js";
 import type { RuntimeComponentManifest, RuntimeManifest } from "../src/core/types.js";
+import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
+import { acquireUpdateLock } from "../src/core/update/lock.js";
 
 function sha256(contents: Buffer | string): string {
   return createHash("sha256").update(contents).digest("hex");
@@ -15,6 +18,33 @@ function sha256(contents: Buffer | string): string {
 
 function treeSha256(entries: Array<[string, Buffer]>): string {
   return sha256(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([name, contents]) => `${name}\0${sha256(contents)}\n`).join(""));
+}
+
+function writeReleaseFixture(root: string, runtimeId: string): void {
+  const definitions = [
+    ["node", "node", "node/node.exe"], ["msys2", "msys", "msys/usr/bin/bash.exe"],
+    ["mingit", "native/mingit", "native/mingit/cmd/git.exe"], ["ripgrep", "native/rg", "native/rg/rg.exe"],
+    ["posixloom", "native/posixloom-host", "native/posixloom-host/posixloom.exe"], ["shims", "shims", "shims/node"],
+  ];
+  const components: RuntimeComponentManifest[] = [];
+  for (const [id, componentRoot, entrypoint] of definitions) {
+    const target = join(root, entrypoint);
+    mkdirSync(join(target, ".."), { recursive: true });
+    const contents = Buffer.from(`${id}-fixture`);
+    writeFileSync(target, contents);
+    const entries: Array<[string, Buffer]> = [[entrypoint.slice(componentRoot.length + 1), contents]];
+    if (id === "shims") {
+      for (const name of ["git", "rg"]) {
+        const bytes = Buffer.from(`${name}-fixture`);
+        writeFileSync(join(root, "shims", name), bytes); entries.push([name, bytes]);
+      }
+    }
+    components.push({ id, version: "fixture", root: componentRoot, entrypoint, sha256: sha256(contents), treeSha256: treeSha256(entries), fileCount: entries.length });
+  }
+  mkdirSync(join(root, "licenses"));
+  writeFileSync(join(root, "licenses", "NOTICE.txt"), "fixture licenses");
+  writeFileSync(join(root, "SBOM.spdx.json"), JSON.stringify({ spdxVersion: "SPDX-2.3", packages: [] }));
+  writeFileSync(join(root, "manifest.json"), JSON.stringify({ manifestVersion: 1, runtimeId, runtimeSemver: "1.0.0", mode: "release", required: definitions.map(([id]) => id), components, licenses: ["licenses/NOTICE.txt"], sourceLockSha256: "ab".repeat(32), sbom: "SBOM.spdx.json" }));
 }
 
 /** Exercise the same alias shape returned by %TEMP% on Windows CI runners. */
@@ -135,6 +165,62 @@ test("Runtime selection restores the prior pointer when update state commit fail
   }
 });
 
+for (const outcome of ["success", "failure"] as const) {
+  test(`delayed update-check ${outcome} preserves a concurrent rollback selection`, async (context) => {
+    const { runtime: initial, root } = await runtimeFixture(context);
+    await initial.close();
+    const dataRoot = join(root, "data");
+    writeReleaseFixture(join(dataRoot, "runtime", "versions", "runtime-new"), "runtime-new");
+    mkdirSync(join(root, "runtime", "versions", "runtime-dev"), { recursive: true });
+    writeFileSync(join(root, "runtime", "current"), "runtime-dev");
+    writeFileSync(join(root, "runtime", "versions", "runtime-dev", "manifest.json"), JSON.stringify({ manifestVersion: 1, runtimeId: "runtime-dev", runtimeSemver: "0.1.0-dev", mode: "development", required: [] }));
+    const pointer = join(dataRoot, "runtime", "current");
+    const statePath = join(dataRoot, "updates", "state.json");
+    writeFileSync(pointer, "runtime-new");
+    writeFileSync(statePath, JSON.stringify({ active: { runtimeId: "runtime-new", source: "data" }, history: [{ runtimeId: "runtime-dev", source: "development" }] }));
+    const previousDataRoot = process.env.POSIXLOOM_DATA_ROOT;
+    let runtime: RuntimeManager;
+    process.env.POSIXLOOM_DATA_ROOT = dataRoot;
+    try { runtime = await RuntimeManager.create(root); }
+    finally {
+      if (previousDataRoot === undefined) delete process.env.POSIXLOOM_DATA_ROOT;
+      else process.env.POSIXLOOM_DATA_ROOT = previousDataRoot;
+    }
+    const requested = deferred<ServerResponse>();
+    const server = createServer((_request, response) => requested.resolve(response));
+    let response: ServerResponse | undefined;
+    let checking: Promise<any> | undefined;
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      const feed: RuntimeUpdateFeed = { feedVersion: 1, signed: { channel: "stable", generatedAt: new Date().toISOString(), runtimes: [] }, signatures: [] };
+      feed.signatures.push({ keyId: "test", algorithm: "ed25519", value: sign(null, Buffer.from(canonicalJson(feed.signed)), privateKey).toString("base64") });
+      Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/feed.json`, trustedKeys: { test: publicKey.export({ format: "pem", type: "spki" }).toString() } });
+      const updater = new RuntimeUpdater(runtime);
+      checking = updater.check({ force: true }).then((result) => ({ result }), (error: unknown) => ({ error }));
+      response = await requested.promise;
+      assert.equal((await updater.rollback()).runtimeId, "runtime-dev");
+      const committed = JSON.parse(readFileSync(statePath, "utf8"));
+      assert.deepEqual(committed.history, [{ runtimeId: "runtime-new", source: "data" }]);
+      response.end(outcome === "success" ? JSON.stringify(feed) : "{");
+      const checked = await checking;
+      if (outcome === "success") assert.equal(checked.result.status, "up-to-date");
+      else assert.equal(checked.error.code, "UPDATE_FEED_INVALID");
+      const recorded = JSON.parse(readFileSync(statePath, "utf8"));
+      assert.deepEqual(recorded.active, committed.active);
+      assert.deepEqual(recorded.history, committed.history);
+      assert.equal(existsSync(pointer), false);
+      if (outcome === "success") assert.ok(Number.isFinite(Date.parse(recorded.lastCheckedAt)));
+      else assert.match(recorded.lastError, /not valid JSON/);
+    } finally {
+      response?.end("{}");
+      await checking;
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      await runtime.close();
+    }
+  });
+}
+
 test("stale update lock recovery cannot delete a replacement lock", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "posixloom-update-lock-"));
   const previousDataRoot = process.env.POSIXLOOM_DATA_ROOT;
@@ -147,7 +233,12 @@ test("stale update lock recovery cannot delete a replacement lock", async () => 
     const lockPath = join(fixture, "updates", "update.lock");
     const first = await updater.acquireLock(lockPath);
     const stale = new Date(Date.now() - 31 * 60 * 1000);
-    utimesSync(lockPath, stale, stale);
+    const ownerPath = join(lockPath, readdirSync(lockPath)[0]);
+    utimesSync(ownerPath, stale, stale);
+    await assert.rejects(() => updater.acquireLock(lockPath), (error: any) => error?.code === "UPDATE_ALREADY_RUNNING");
+    const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    assert.equal(exited.status, 0);
+    writeFileSync(ownerPath, JSON.stringify({ ...JSON.parse(readFileSync(ownerPath, "utf8")), pid: exited.pid }));
     const replacement = await updater.acquireLock(lockPath);
     await first.release();
     assert.equal(existsSync(lockPath), true);
@@ -159,6 +250,23 @@ test("stale update lock recovery cannot delete a replacement lock", async () => 
     else process.env.POSIXLOOM_DATA_ROOT = previousDataRoot;
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+test("legacy update locks recover dead owners immediately and preserve old live owners", async (context) => {
+  const root = mkdtempSync(join(tmpdir(), "posixloom-update-legacy-lock-"));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "update.lock");
+  writeFileSync(path, `${process.pid}\n${new Date(0).toISOString()}\nlegacy-token\n`);
+  const old = new Date(Date.now() - 31 * 60 * 1000);
+  utimesSync(path, old, old);
+  await assert.rejects(() => acquireUpdateLock(path), (error: any) => error?.code === "UPDATE_ALREADY_RUNNING");
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  writeFileSync(path, `${exited.pid}\n${new Date().toISOString()}\nlegacy-token\n`);
+  const recovered = await acquireUpdateLock(path);
+  await assert.rejects(() => acquireUpdateLock(path), (error: any) => error?.code === "UPDATE_ALREADY_RUNNING");
+  await recovered.release();
+  assert.equal(existsSync(path), false);
 });
 
 test("runtime updater validates, installs and watches a complete Runtime through a Windows short path", { skip: process.platform !== "win32" }, async () => {

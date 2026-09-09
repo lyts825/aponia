@@ -125,13 +125,13 @@ export class RuntimeUpdater {
       const release = candidates.find((candidate) => this.runtime.recoveryRequired
         ? this.runtime.snapshot.source !== "data" || candidate.runtimeId !== this.runtime.snapshot.runtimeId
         : compareRuntimeRelease(candidate, { runtimeSemver: currentSemver, updateSequence: currentUpdateSequence }) > 0);
-      await atomicWrite(this.statePath, `${JSON.stringify({ ...state, lastCheckedAt: new Date().toISOString(), lastError: undefined }, null, 2)}\n`);
+      await this.recordStatus({ lastCheckedAt: new Date().toISOString(), lastError: undefined });
       return release ? { status: "available", release } : { status: "up-to-date" };
     } catch (error) {
       // 失败路径：把错误摘要记入 lastError 后原样抛出；若连状态都写不进去，
       // 把该记录错误附加到 details.stateRecordError 便于诊断。
       try {
-        await atomicWrite(this.statePath, `${JSON.stringify({ ...state, lastError: String(error) }, null, 2)}\n`);
+        await this.recordStatus({ lastError: String(error) });
       } catch (recordError) {
         if (error instanceof PosixLoomError) error.details.stateRecordError = String(recordError);
       }
@@ -156,13 +156,21 @@ export class RuntimeUpdater {
       return await this.install(checked.release);
     } catch (error) {
       try {
-        const state = await readState(this.statePath);
-        await atomicWrite(this.statePath, `${JSON.stringify({ ...state, lastCheckedAt: undefined, lastError: String(error) }, null, 2)}\n`);
+        await this.recordStatus({ lastCheckedAt: undefined, lastError: String(error) });
       } catch (recordError) {
         if (error instanceof PosixLoomError) error.details.stateRecordError = String(recordError);
       }
       throw error;
     }
+  }
+
+  /** Merge check metadata with the latest selection under the transaction lock. */
+  private async recordStatus(status: Pick<UpdateState, "lastCheckedAt" | "lastError">): Promise<void> {
+    const lock = await this.acquireLock(join(this.updateRoot, "update.lock"));
+    try {
+      const state = await readState(this.statePath);
+      await atomicWrite(this.statePath, `${JSON.stringify({ ...state, ...status }, null, 2)}\n`);
+    } finally { await lock.release(); }
   }
 
   /**

@@ -9,6 +9,26 @@ import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
 
 const result = { outcome: { kind: "exited" as const, exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" as const };
 
+test("cancellation in the start observer skips backend execution and releases admission", async (context) => {
+  let calls = 0;
+  const plugin: RuntimePlugin = {
+    manifest: { id: "test.cancel-before-backend", version: "1.0.0", description: "Cancellation fixture", provides: [EXECUTION_BACKENDS.id] },
+    activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "cancel-before-backend", mode: "native", async execute() { calls += 1; return result; } }, { priority: 10000 }); },
+  };
+  const { runtime } = await runtimeFixture(context, {}, [plugin]);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const controller = new AbortController();
+  const completion = await service.execute({ sessionId, kind: "argv", argv: ["node", "-p", "42"], signal: controller.signal }, {
+    async onStarted() { await Promise.resolve(); controller.abort(); },
+  });
+  assert.deepEqual(completion.command, { kind: "cancelled" });
+  assert.equal(completion.planId, "not-started");
+  assert.equal(calls, 0);
+  assert.equal(service.sessionSnapshot(sessionId).version, 0n);
+  assert.equal(runtime.admission.snapshot().active, 0);
+  service.sessions.close(sessionId);
+});
+
 test("services sharing a Runtime share admission and trace buffers", async (context) => {
   const entered = deferred(), release = deferred();
   let calls = 0;

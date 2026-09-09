@@ -2,6 +2,11 @@ import type { Readable } from "node:stream";
 import { PosixLoomError } from "../errors.js";
 import type { ProcessRunOptions, ProcessOutputEvent } from "./contracts.js";
 
+/** Validate the capture limit before either backend can create a process. */
+export function validateOutputLimit(maxBytes: number): void {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new PosixLoomError("OUTPUT_LIMIT_INVALID", "maxOutputBytes must be positive", { maxBytes });
+}
+
 /**
  * 头尾截断式输出收集器。
  *
@@ -24,7 +29,7 @@ export class OutputCollector {
   private tailOffset = 0;
   totalBytes = 0;
   constructor(private readonly maxBytes: number) {
-    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new PosixLoomError("OUTPUT_LIMIT_INVALID", "maxOutputBytes must be positive", { maxBytes });
+    validateOutputLimit(maxBytes);
     this.headLimit = Math.ceil(maxBytes / 2);
     this.tailLimit = Math.floor(maxBytes / 2);
   }

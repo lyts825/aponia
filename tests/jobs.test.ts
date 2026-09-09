@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
 import { appendFile, mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { JobManager, type JobManagerOptions, type JobStep } from "../src/core/jobs.js";
 import { PosixLoomService } from "../src/core/service.js";
@@ -213,6 +215,75 @@ test("storage locks reject concurrent managers and failed initialization release
   try { assert.equal(restored.get(request.jobId).status, "completed"); }
   finally { await restored.close(); }
 });
+
+for (const format of ["legacy", "directory"] as const) {
+  test(`concurrent processes recovering a stale ${format} job lock cannot displace its new owner`, async (context) => {
+    const { runtime, root } = await runtimeFixture(context);
+    const directory = join(root, "shared-job-store");
+    await mkdir(directory);
+    type Reply = { status: string; code?: string; message?: string };
+    type Worker = { child: ChildProcess; gate: string; reply: Promise<Reply>; exited: Promise<void> };
+    const workers: Worker[] = [];
+    function worker(name: string, stalePid?: number): Worker {
+      const gate = join(root, `${name}.continue`);
+      const child = spawn(process.execPath, [fileURLToPath(new URL("./helpers/job-lock-child.js", import.meta.url)), root, directory, ...(stalePid === undefined ? [] : [gate, String(stalePid)])], {
+        windowsHide: true, stdio: ["ignore", "ignore", "pipe", "ipc"], env: { ...process.env, POSIXLOOM_DATA_ROOT: runtime.config.dataRoot },
+      });
+      let stderr = "";
+      child.stderr!.on("data", (chunk) => { stderr += String(chunk); });
+      const exited = new Promise<void>((done) => child.once("close", () => done()));
+      const reply = new Promise<Reply>((resolve, reject) => {
+        child.once("message", (message) => resolve(message as Reply));
+        child.once("error", reject);
+        child.once("close", (code) => reject(new Error(`Job lock worker exited before replying (${code}): ${stderr}`)));
+      });
+      void reply.catch(() => undefined);
+      const result = { child, gate, reply, exited };
+      workers.push(result);
+      return result;
+    }
+    const ready = async (path: string) => {
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(path)) {
+        if (Date.now() >= deadline) assert.fail("Job lock worker did not reach stale-owner check");
+        await new Promise((done) => setTimeout(done, 10));
+      }
+    };
+    try {
+      let stalePid: number;
+      if (format === "legacy") {
+        const previous = spawn(process.execPath, ["-e", "0"], { windowsHide: true, stdio: "ignore" });
+        stalePid = previous.pid!;
+        await new Promise<void>((done) => previous.once("close", () => done()));
+        await writeFile(join(directory, ".lock"), JSON.stringify({ pid: stalePid, token: randomUUID() }));
+      } else {
+        const previous = worker("previous");
+        assert.equal((await previous.reply).status, "acquired");
+        stalePid = previous.child.pid!;
+        previous.child.kill();
+        await previous.exited;
+        assert.ok((await stat(join(directory, ".lock"))).isDirectory());
+      }
+      const first = worker("first", stalePid), second = worker("second", stalePid);
+      await Promise.all([ready(`${first.gate}.ready`), ready(`${second.gate}.ready`)]);
+      await writeFile(first.gate, "continue");
+      assert.equal((await first.reply).status, "acquired");
+      await writeFile(second.gate, "continue");
+      assert.deepEqual(await second.reply, { status: "rejected", code: "JOB_STORE_LOCKED", message: "PosixLoomError: Another process owns this job store" });
+      const service = new PosixLoomService(runtime);
+      await assert.rejects(JobManager.create(service, { directory }), { code: "JOB_STORE_LOCKED" });
+      first.child.send({ type: "release" });
+      await first.exited;
+      const acquired = await JobManager.create(service, { directory });
+      await acquired.close();
+    } finally {
+      for (const item of workers) {
+        if (item.child.exitCode === null && item.child.signalCode === null) item.child.kill();
+      }
+      await Promise.all(workers.map((item) => item.exited));
+    }
+  });
+}
 
 test("retention and job count bounds delete completed history but protect active work", async (context) => {
   const { manager, sessionId } = await fixture(context, { maxJobs: 2, maxActiveJobs: 1 });

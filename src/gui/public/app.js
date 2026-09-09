@@ -314,9 +314,14 @@ function openInteractive(job) {
   elements.interactiveTerminal.hidden = false;
   screen.open(elements.interactiveTerminal);
   let inputQueue = Promise.resolve();
+  const enqueueInput = (action, body = {}) => {
+    const request = inputQueue.then(() => terminalRequest(job.jobId, action, body));
+    inputQueue = request.catch(() => undefined);
+    return request;
+  };
   screen.onData((text) => {
     if (!activeJob(state.selectedJob) || state.selectedJob.jobId !== job.jobId) return;
-    inputQueue = inputQueue.then(() => terminalRequest(job.jobId, "input", { dataBase64: textToBase64(text) })).catch((error) => toast(errorText(error), "error"));
+    void enqueueInput("input", { dataBase64: textToBase64(text) }).catch((error) => toast(errorText(error), "error"));
   });
   let resizeTimer;
   screen.onResize(({ cols, rows }) => {
@@ -327,7 +332,7 @@ function openInteractive(job) {
   });
   const observer = new ResizeObserver(() => fitTerminal());
   observer.observe(elements.interactiveTerminal);
-  state.interactive = { terminal: screen, fit, observer, clearResize: () => clearTimeout(resizeTimer) };
+  state.interactive = { terminal: screen, fit, observer, enqueueInput, clearResize: () => clearTimeout(resizeTimer) };
   elements.terminalInputForm.hidden = false;
   elements.outputModeButton.hidden = false;
   showTerminal(true);
@@ -639,6 +644,7 @@ async function forkSession() {
 }
 
 let manifestDirty = false;
+let manifestEditVersion = 0;
 const exampleManifest = {
   schemaVersion: 1,
   tasks: [{
@@ -650,7 +656,7 @@ const exampleManifest = {
   }],
 };
 
-async function loadTasks(replaceEditor = false) {
+async function loadTasks(replaceEditor = false, editVersion = manifestEditVersion) {
   try {
     const payload = await api("/api/v1/tasks");
     state.tasks = payload.tasks || payload.manifest?.tasks || [];
@@ -667,7 +673,7 @@ async function loadTasks(replaceEditor = false) {
     if (state.tasks.some((task) => task.id === selected)) elements.taskSelect.value = selected;
     else if (state.tasks.length === 1) elements.taskSelect.value = state.tasks[0].id;
     renderTaskParameters();
-    if (replaceEditor || !manifestDirty) {
+    if (editVersion === manifestEditVersion && (replaceEditor || !manifestDirty)) {
       elements.taskManifest.value = JSON.stringify(payload.manifest || { schemaVersion: 1, tasks: state.tasks }, null, 2);
       manifestDirty = false;
     }
@@ -729,14 +735,15 @@ async function runTask(event) {
 async function saveTasks() {
   elements.saveTasksButton.disabled = true;
   elements.taskManifestError.textContent = "";
+  const editVersion = manifestEditVersion;
   try {
     let manifest;
     try { manifest = JSON.parse(elements.taskManifest.value); }
     catch { throw new Error("任务清单不是有效 JSON，请检查引号、逗号与括号。"); }
     if (manifest?.schemaVersion !== 1 || !Array.isArray(manifest.tasks)) throw new Error("任务清单需要 schemaVersion: 1 和 tasks 数组。");
     await api("/api/v1/tasks", { method: "POST", body: JSON.stringify(manifest) });
-    await loadTasks(true);
-    toast("项目任务清单已保存。");
+    await loadTasks(true, editVersion);
+    toast(editVersion === manifestEditVersion ? "项目任务清单已保存。" : "提交时的任务清单已保存，后续修改尚未保存。");
   } catch (error) { elements.taskManifestError.textContent = errorText(error); }
   finally { elements.saveTasksButton.disabled = false; }
 }
@@ -968,23 +975,23 @@ function bindEvents() {
   elements.refreshTasksButton.addEventListener("click", () => void loadTasks());
   elements.taskSelect.addEventListener("change", renderTaskParameters);
   elements.taskRunForm.addEventListener("submit", (event) => void runTask(event));
-  elements.taskManifest.addEventListener("input", () => { manifestDirty = true; });
-  elements.taskExampleButton.addEventListener("click", () => { elements.taskManifest.value = JSON.stringify(exampleManifest, null, 2); manifestDirty = true; elements.taskManifestError.textContent = ""; });
+  elements.taskManifest.addEventListener("input", () => { manifestDirty = true; manifestEditVersion += 1; });
+  elements.taskExampleButton.addEventListener("click", () => { elements.taskManifest.value = JSON.stringify(exampleManifest, null, 2); manifestDirty = true; manifestEditVersion += 1; elements.taskManifestError.textContent = ""; });
   elements.saveTasksButton.addEventListener("click", () => void saveTasks());
   elements.diagnosticsButton.addEventListener("click", () => void exportDiagnostics());
   elements.jobDiagnosticsButton.addEventListener("click", () => void exportDiagnostics(state.selectedJob?.jobId));
   elements.outputModeButton.addEventListener("click", () => showTerminal(!state.terminalVisible));
   elements.terminalInputForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!activeJob(state.selectedJob)) return;
+    if (!activeJob(state.selectedJob) || !state.interactive) return;
     const text = elements.terminalInput.value;
-    void terminalRequest(state.selectedJob.jobId, "input", { dataBase64: textToBase64(`${text}\r`) }).then(() => { elements.terminalInput.value = ""; }).catch((error) => toast(errorText(error), "error"));
+    void state.interactive.enqueueInput("input", { dataBase64: textToBase64(`${text}\r`) }).then(() => { elements.terminalInput.value = ""; }).catch((error) => toast(errorText(error), "error"));
   });
   elements.terminalEofButton.addEventListener("click", () => {
-    if (activeJob(state.selectedJob)) void terminalRequest(state.selectedJob.jobId, "eof").catch((error) => toast(errorText(error), "error"));
+    if (activeJob(state.selectedJob) && state.interactive) void state.interactive.enqueueInput("eof").catch((error) => toast(errorText(error), "error"));
   });
   elements.terminalInterruptButton.addEventListener("click", () => {
-    if (activeJob(state.selectedJob)) void terminalRequest(state.selectedJob.jobId, "input", { dataBase64: "Aw==" }).catch((error) => toast(errorText(error), "error"));
+    if (activeJob(state.selectedJob) && state.interactive) void state.interactive.enqueueInput("input", { dataBase64: "Aw==" }).catch((error) => toast(errorText(error), "error"));
   });
   elements.refreshRuntimeButton.addEventListener("click", () => void loadRuntime());
   elements.commandInput.addEventListener("keydown", (event) => {

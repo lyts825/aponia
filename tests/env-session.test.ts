@@ -1,11 +1,68 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeEnv, validateStatePatch } from "../src/core/env.js";
+import { buildNativeEnv, normalizeEnv, validateStatePatch } from "../src/core/env.js";
 import { SessionStateStore } from "../src/core/session.js";
 
 test("environment keys are case-folded and collisions are rejected", () => {
   assert.deepEqual(normalizeEnv({ Foo: "a" }), { FOO: "a" });
   assert.throws(() => normalizeEnv({ PATH: "a", Path: "b" }), /collide/);
+});
+
+test("native command environment removal does not restore a host variable", (context) => {
+  const key = "POSIXLOOM_NATIVE_DELTA_TEST", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "host-value";
+  const store = new SessionStateStore(), id = store.create();
+  const state = store.snapshot(id);
+
+  const removed = buildNativeEnv(state, { [key.toLowerCase()]: null }, "C:\\runtime", "C:\\data", "C:\\workspace");
+  assert.equal(Object.hasOwn(removed, key), false);
+  assert.equal(store.snapshot(id).exportedEnv[key], "host-value");
+  assert.equal(buildNativeEnv(state, undefined, "C:\\runtime", "C:\\data", "C:\\workspace")[key], "host-value");
+  assert.equal(buildNativeEnv(state, { [key]: "command-value" }, "C:\\runtime", "C:\\data", "C:\\workspace")[key], "command-value");
+});
+
+test("native environments preserve committed removals from session state", (context) => {
+  const key = "POSIXLOOM_NATIVE_COMMIT_TEST", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "host-value";
+  const store = new SessionStateStore(), id = store.create();
+  store.commit(id, { baseStateVersion: 0n, setEnv: {}, removeEnv: [key] }, "cwd-env");
+
+  const native = buildNativeEnv(store.snapshot(id), undefined, "C:\\runtime", "C:\\data", "C:\\workspace");
+  assert.equal(Object.hasOwn(native, key), false);
+  assert.equal(process.env[key], "host-value");
+});
+
+test("native environments respect explicit restored state and retain runtime fields", (context) => {
+  const key = "POSIXLOOM_NATIVE_RESTORE_TEST", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "host-value";
+  const store = new SessionStateStore(), id = store.create("/workspace", { RESTORED: "saved-value" });
+
+  const native = buildNativeEnv(store.snapshot(id), undefined, "C:\\runtime", "C:\\data", "C:\\workspace");
+  assert.equal(Object.hasOwn(native, key), false);
+  assert.equal(native.RESTORED, "saved-value");
+  assert.equal(native.HOME, "C:\\data\\home");
+  assert.equal(native.TMP, "C:\\data\\tmp");
+  assert.equal(native.TMPDIR, native.TMP);
+  assert.equal(native.PWD, "C:\\workspace");
+  assert.equal(native.POSIXLOOM_RUNTIME_ROOT, "C:\\runtime");
+  assert.equal(native.POSIXLOOM_RUNTIME, "portable-posix");
+  assert.equal(native.HOST_PLATFORM, "win32");
+  assert.equal(native.RUNTIME_PLATFORM, "posix-win32");
+  assert.ok(native.PATH.startsWith("C:\\runtime\\node;"));
+});
+
+test("native environments retain host names that cannot be represented in session state", (context) => {
+  const key = "POSIXLOOM-NATIVE-HOST-TEST", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "host-only-value";
+  const store = new SessionStateStore(), id = store.create();
+
+  assert.equal(Object.hasOwn(store.snapshot(id).exportedEnv, key), false);
+  const native = buildNativeEnv(store.snapshot(id), undefined, "C:\\runtime", "C:\\data", "C:\\workspace");
+  assert.equal(native[key], "host-only-value");
 });
 
 test("session state commits with a monotonic version", () => {

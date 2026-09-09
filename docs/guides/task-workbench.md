@@ -18,7 +18,7 @@ PosixLoom 在原有单命令执行之外提供项目任务、后台任务、输�
     "parameters": { "message": { "type": "string", "default": "hello" } },
     "steps": [{
       "id": "print",
-      "input": { "kind": "argv", "argv": ["node", "-e", "console.log(process.argv[1])", "${message}"] }
+      "input": { "kind": "argv", "argv": ["node", "-e", "console.log(process.argv[1])", "--", "${message}"] }
     }]
   }]
 }
@@ -26,6 +26,11 @@ PosixLoom 在原有单命令执行之外提供项目任务、后台任务、输�
 
 参数类型支持 `string` 和带 `values` 的 `enum`，可指定 `default` 与 `required`。
 `${name}` 占一个完整 argv 参数；空格、引号和 Shell 元字符仍属于该参数。
+解释器的源码、脚本或模块名称必须固定。参数化解释器命令支持直接指定固定脚本，
+或使用固定的内联源码；Node、Perl、Ruby 的 `-e` 等内联模式必须在数据参数前写
+固定的 `--`，防止以 `-` 开头的值变成解释器选项。PowerShell 参数化任务须使用
+`-File` 和固定脚本；`cmd /c`、PowerShell `-Command` 及无法确认参数位置的复杂
+启动选项应改用固定脚本配合 `envDelta` 传值。没有 argv 参数模板的固定命令不受此限制。
 环境值与路径字段也支持参数替换。Shell `raw` 是固定脚本，不插入任务参数；
 可通过 `envDelta` 显式传值，并在固定脚本里引用环境变量。未知参数、缺失的必填值、
 非法路径、保留环境变量和超大清单在提交前被拒绝。

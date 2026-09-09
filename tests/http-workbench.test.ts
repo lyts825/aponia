@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PosixLoomError } from "../src/core/errors.js";
 import { startRemoteHttpServer } from "../src/http/server.js";
-import { runtimeFixture } from "./helpers/runtime-fixture.js";
+import { EXECUTION_BACKENDS } from "../src/plugins/contracts.js";
+import type { RuntimePlugin } from "../src/plugins/kernel.js";
+import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
 
 const headers = { "content-type": "application/json" };
 async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): Promise<T> {
@@ -14,6 +17,61 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): P
   }
 }
 const done = (job: any) => !["queued", "running"].includes(job.status);
+
+for (const rejection of ["JOB_LIMIT_REACHED", "JOB_STORAGE_FULL"] as const) {
+  test(`HTTP job retries recover from ${rejection} without repeating accepted jobs`, async (context) => {
+    const entered = deferred(), release = deferred();
+    let calls = 0;
+    const plugin: RuntimePlugin = {
+      manifest: { id: "test.http-job-retry", version: "1.0.0", description: "Controlled job submission fixture", provides: [EXECUTION_BACKENDS.id] },
+      activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "test.job-retry", mode: "native", async execute() {
+        if (++calls !== 1) throw new PosixLoomError(rejection, "Backend failed after a side effect");
+        entered.resolve(); await release.promise;
+        return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+      } }, { priority: 10000 }); },
+    };
+    const { runtime } = await runtimeFixture(context, { jobs: rejection === "JOB_LIMIT_REACHED" ? { maxActiveJobs: 1 } : { maxTotalBytes: 12000 } }, [plugin]);
+    const server = await startRemoteHttpServer(runtime, { port: 0 });
+    try {
+      const created = await fetch(server.origin + "/api/v1/sessions", { method: "POST", headers, body: "{}" });
+      const { sessionId } = await created.json();
+      const request = { sessionId, input: { kind: "argv", argv: ["node"] } };
+      const send = (key: string, body: unknown = request) => fetch(server.origin + "/api/v1/jobs", { method: "POST", headers: { ...headers, "idempotency-key": key }, body: JSON.stringify(body) });
+      const readJob = async (id: string) => (await (await fetch(`${server.origin}/api/v1/jobs/${id}`)).json()).job;
+      const active = await send("active");
+      assert.equal(active.status, 202);
+      const first = (await active.json()).job;
+      await entered.promise;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const rejected = await send("retry");
+        assert.equal(rejected.status, 429);
+        assert.equal(rejected.headers.get("retry-after"), "1");
+        assert.equal(rejected.headers.get("idempotency-replayed"), null);
+        assert.equal((await rejected.json()).error.code, rejection);
+      }
+      const conflict = await send("retry", { ...request, label: "different request" });
+      assert.equal(conflict.status, 409);
+      assert.equal((await conflict.json()).error.code, "IDEMPOTENCY_CONFLICT");
+      assert.equal(calls, 1);
+      release.resolve();
+      assert.equal((await until(() => readJob(first.jobId), done)).status, "completed");
+      const retried = await send("retry");
+      assert.equal(retried.status, 202);
+      assert.equal(retried.headers.get("idempotency-replayed"), null);
+      const accepted = (await retried.json()).job;
+      const failed = await until(() => readJob(accepted.jobId), done);
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.error.code, rejection);
+      const replay = await send("retry");
+      assert.equal(replay.status, 202);
+      assert.equal(replay.headers.get("idempotency-replayed"), "true");
+      assert.deepEqual((await replay.json()).job, accepted);
+      assert.equal(calls, 2);
+      const listing = await (await fetch(server.origin + "/api/v1/jobs")).json();
+      assert.equal(listing.jobs.length, 2);
+    } finally { release.resolve(); await server.close(); }
+  });
+}
 
 test("HTTP jobs survive client disconnect, deduplicate submission, archive binary artifacts and resume output after restart", async (context) => {
   const { runtime } = await runtimeFixture(context);
@@ -75,7 +133,7 @@ test("HTTP project tasks preserve argv parameters, stop after failure, and check
   };
   const { sessionId } = await api("/sessions", "POST", {});
   const manifest = { schemaVersion: 1, tasks: [{ id: "check", title: "Check task", parameters: { value: { type: "string", required: true } }, artifacts: ["/workspace/failed-report.txt", "/workspace/missing-report.json"], steps: [
-    { id: "echo", input: { kind: "argv", argv: ["node", "-e", "require('fs').writeFileSync('failed-report.txt','failure report');process.stdout.write(process.argv[1]);process.exit(7)", "${value}"] } },
+    { id: "echo", input: { kind: "argv", argv: ["node", "-e", "require('fs').writeFileSync('failed-report.txt','failure report');process.stdout.write(process.argv[1]);process.exit(7)", "--", "${value}"] } },
     { id: "never", input: { kind: "argv", argv: ["node", "-e", "process.stdout.write('SHOULD_NOT_RUN')"] } },
   ] }] };
   await api("/tasks", "POST", manifest);

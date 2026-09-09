@@ -136,8 +136,8 @@ export function applyEnvDelta(base: Record<string, string>, delta: Record<string
  * 构建 native（Windows 宿主）后端的子进程环境。
  *
  * 流程：校验 delta 不得删除 PATH -> 合并导出环境与 delta -> 校验合并后
- * PATH 保留必需前缀 -> 以宿主 process.env（放宽键名规则）为底、用户导出
- * 环境覆盖其上 -> 强制注入运行时派生变量（HOME 指向 DataRoot\home、TMP/
+ * PATH 保留必需前缀 -> 仅补充会话无法表示的非 POSIX 宿主键名；其余变量
+ * 以会话合并结果为准，避免恢复已删除的键 -> 强制注入运行时派生变量（HOME 指向 DataRoot\home、TMP/
  * TMPDIR 指向 DataRoot\tmp、PWD 为宿主 cwd、POSIXLOOM_* 标识）-> PATH 由
  * runtimeRoot 下各组件目录重合成（组件优先，见 nativePath）。
  * 用户侧 PATH 会被丢弃（delete merged.PATH），不会透传给 native 子进程，
@@ -164,7 +164,9 @@ export function buildNativeEnv(
   validateSessionPath(merged.PATH);
   // native 视图不透传用户 PATH，改由 nativePath 以 RuntimeRoot 组件优先重合成
   delete merged.PATH;
-  const native = { ...normalizeEnv(process.env, true), ...merged };
+  // initialSessionEnv 已在创建时继承宿主的 POSIX 变量；再次继承会撤销 unset 或 delta 删除。
+  const hostOnly = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)));
+  const native = { ...normalizeEnv(hostOnly, true), ...merged };
   native.HOME = `${dataRoot}\\home`;
   native.TMP = `${dataRoot}\\tmp`;
   native.TMPDIR = native.TMP;

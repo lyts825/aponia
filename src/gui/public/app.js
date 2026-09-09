@@ -384,7 +384,7 @@ function renderJob(job) {
     if (stepRequest(step).input) {
       const load = createElement("button", "text-button", "载入命令");
       load.type = "button";
-      load.addEventListener("click", () => loadHistoryCommand(step));
+      load.addEventListener("click", () => loadHistoryCommand(step, job));
       row.append(load);
     }
     elements.jobSteps.append(row);
@@ -477,14 +477,14 @@ async function selectJob(id) {
   void poll();
 }
 
-function loadHistoryCommand(step) {
+function loadHistoryCommand(step, job) {
   const request = stepRequest(step);
   const input = request.input;
   if (!input) return;
   setMode(input.kind);
   elements.commandInput.value = input.kind === "text" ? input.raw : JSON.stringify(input.argv, null, 2);
   if (request.cwd) elements.cwdInput.value = request.cwd;
-  elements.interactiveMode.checked = Boolean(request.terminal);
+  elements.interactiveMode.checked = Boolean(job.terminal || request.terminal);
   elements.timeoutInput.value = request.timeoutMs || "";
   elements.artifactPaths.value = "";
   navigate("console");
@@ -513,7 +513,7 @@ async function loadJobs() {
     if (jobInput(job)) {
       const load = createElement("button", "text-button", "载入");
       load.type = "button";
-      load.addEventListener("click", () => loadHistoryCommand(job.steps[0]));
+      load.addEventListener("click", () => loadHistoryCommand(job.steps[0], job));
       row.append(load);
     }
     elements.jobList.append(row);

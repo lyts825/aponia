@@ -9,6 +9,40 @@ import { PosixLoomService } from "../src/core/service.js";
 import { buildNativeEnv } from "../src/core/env.js";
 import { runtimeFixture } from "./helpers/runtime-fixture.js";
 
+test("native execution respects one-command removals of inherited environment variables", async (context) => {
+  const key = "POSIXLOOM_NATIVE_ENV_TEST", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "host-value";
+  const { runtime } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const argv = ["node", "-p", `process.env.${key} ?? 'missing'`];
+
+  const removed = await service.execute({ kind: "argv", argv, sessionId, envDelta: { [key]: null } });
+  assert.deepEqual(removed.command, { kind: "exited", exitCode: 0 }, removed.stderr.toString());
+  assert.equal(removed.stdout.toString().trim(), "missing");
+  const inherited = await service.execute({ kind: "argv", argv, sessionId });
+  assert.deepEqual(inherited.command, { kind: "exited", exitCode: 0 }, inherited.stderr.toString());
+  assert.equal(inherited.stdout.toString().trim(), "host-value");
+});
+
+test("Shell unset remains absent in the next native execution", async (context) => {
+  const key = "POSIXLOOM_SHELL_UNSET_TEST", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "host-value";
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+
+  const unset = await service.execute({ raw: `unset ${key}`, sessionId });
+  assert.deepEqual(unset.command, { kind: "exited", exitCode: 0 }, unset.stderr.toString());
+  assert.equal(unset.state.kind, "committed", inspect(unset.state));
+  assert.equal(Object.hasOwn(service.sessionSnapshot(sessionId).exportedEnv, key), false);
+  const native = await service.execute({ kind: "argv", argv: ["node", "-p", `process.env.${key} ?? 'missing'`], sessionId });
+  assert.deepEqual(native.command, { kind: "exited", exitCode: 0 }, native.stderr.toString());
+  assert.equal(native.stdout.toString().trim(), "missing");
+  assert.equal(process.env[key], "host-value");
+});
+
 test("one-shot shell preserves cwd and exported env in a SessionState", { skip: !existsSync("C:\\Program Files\\Git\\usr\\bin\\bash.exe") }, async () => {
   const previous = process.env.POSIXLOOM_BASH;
   process.env.POSIXLOOM_BASH = "C:\\Program Files\\Git\\usr\\bin\\bash.exe";

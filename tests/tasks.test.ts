@@ -41,6 +41,59 @@ test("task declarations forbid parameter interpolation into shell text and inter
   assert.equal(fixed.steps[0].input.kind, "text");
 });
 
+test("interpreter task parameters cannot select options, source or a script", () => {
+  const definition = (argv: string[]) => ({ ...task, steps: [{ id: "one", input: { kind: "argv", argv } }] });
+  for (const argv of [
+    ["node", "-e", "console.log(process.argv[1])", "${target}"],
+    ["node", "${target}", "console.log(123)"],
+    ["node", "--", "${target}"],
+    ["node", "-e", "${target}", "--", "data"],
+    ["node", "--require", "preload.js", "${target}"],
+    ["node", "inspect", "${target}"],
+    ["bash", "--rcfile", "startup.sh", "${target}"],
+    ["bash", "-co", "emacs", "${target}"],
+    ["bash", "-oc", "emacs", "${target}"],
+    ["python", "-X", "dev", "${target}"],
+    ["python3", "-m", "${target}"],
+    ["perl", "-e", "print @ARGV", "${target}"],
+    ["ruby", "-e", "puts ARGV", "${target}"],
+    ["cmd", "/c", "echo", "${target}"],
+    ["pwsh", "-Command", "Write-Output", "${target}"],
+    ["powershell", "script.ps1", "${target}"],
+    ["pwsh", "-File", "${target}"],
+  ]) assert.throws(() => parseTaskDefinition(definition(argv)), { code: "TASK_INVALID" }, JSON.stringify(argv));
+  for (const argv of [
+    ["node", "script.js", "${target}"],
+    ["node", "--", "script.js", "${target}"],
+    ["node", "-e", "console.log(process.argv[1])", "--", "${target}"],
+    ["bash", "-lc", "printf '%s' \"$1\"", "task", "${target}"],
+    ["python", "-c", "import sys; print(sys.argv[1])", "${target}"],
+    ["python3", "-m", "module", "${target}"],
+    ["perl", "-e", "print @ARGV", "--", "${target}"],
+    ["ruby", "-e", "puts ARGV", "--", "${target}"],
+    ["pwsh", "-File", "script.ps1", "${target}"],
+    ["node", "--require", "preload.js", "--eval=console.log(123)"],
+  ]) assert.deepEqual(parseTaskDefinition(definition(argv)).steps[0].input, { kind: "argv", argv });
+});
+
+test("resolved Node task data remains literal even when it resembles interpreter options", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), store = new ProjectTaskStore(service);
+  const sessionId = service.createSession();
+  await writeFile(join(root, "echo.cjs"), "process.stdout.write(process.argv[2])");
+  await store.save({ ...task, id: "inline", artifacts: [], steps: [{ id: "print", input: { kind: "argv", argv: ["node", "-e", "process.stdout.write(process.argv[1])", "--", "${target}"] } }] });
+  await store.save({ ...task, id: "script", artifacts: [], steps: [{ id: "print", input: { kind: "argv", argv: ["node", "echo.cjs", "${target}"] } }] });
+  for (const id of ["inline", "script"]) {
+    for (const value of ["--eval=console.log(123)", "--", "a b; 'quoted' 中文"]) {
+      const resolved = await store.resolve(id, { target: value });
+      const result = await service.execute({ sessionId, ...resolved.steps[0].input });
+      assert.deepEqual(result.command, { kind: "exited", exitCode: 0 });
+      assert.equal(result.stdout.toString(), value);
+      assert.equal(result.stderr.toString(), "");
+    }
+  }
+});
+
 test("task manifests enforce strict shapes, bounds, step identity and declared templates", async (context) => {
   const { runtime } = await runtimeFixture(context);
   const store = new ProjectTaskStore(new PosixLoomService(runtime));

@@ -183,7 +183,7 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     else if (url.pathname === "/api/v1/tasks") payload = { tasks: [] };
     else if (url.pathname === "/api/v1/jobs" && method === "POST") {
       await submitGate;
-      storedJob = { jobId: "job-1", sessionId: body.sessionId, label: "test job", status: "failed", createdAt: "2026-09-09T00:00:00Z", updatedAt: "2026-09-09T00:00:01Z", steps: [{ id: "command", input: body.input, status: "failed", outcome: { kind: "exited", exitCode: 7 } }], artifacts: [{ artifactId: "output", name: "output.ndjson", size: 24 }], artifactErrors: [{ virtualPath: "/workspace/<missing>.json", error: { code: "ARTIFACT_NOT_FOUND", message: "Missing report " + "x".repeat(2000) } }] };
+      storedJob = { jobId: "job-1", sessionId: body.sessionId, label: "test job", status: "failed", createdAt: "2026-09-09T00:00:00Z", updatedAt: "2026-09-09T00:00:01Z", terminal: body.terminal, steps: [{ id: "command", input: body.input, status: "failed", outcome: { kind: "exited", exitCode: 7 } }], artifacts: [{ artifactId: "output", name: "output.ndjson", size: 24 }], artifactErrors: [{ virtualPath: "/workspace/<missing>.json", error: { code: "ARTIFACT_NOT_FOUND", message: "Missing report " + "x".repeat(2000) } }] };
       payload = { job: storedJob };
     } else if (url.pathname === "/api/v1/jobs") payload = { jobs: storedJob && (url.searchParams.get("sessionId") === storedJob.sessionId || !url.searchParams.has("sessionId")) ? [storedJob] : [] };
     else if (url.pathname === "/api/v1/jobs/job-1") payload = { job: storedJob };
@@ -216,8 +216,27 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   assert.match(node("jobArtifacts").textContent, /output\.ndjson.*未归档：\/workspace\/<missing>\.json.*ARTIFACT_NOT_FOUND: Missing report/);
   assert.ok(node("jobArtifacts").textContent.length < 1200, "Archive error messages remain bounded and retain the original failed command outcome");
   node("commandInput").value = "changed";
+  node("interactiveMode").checked = true;
   node("jobSteps").children[0].children[2].fire("click");
   assert.equal(node("commandInput").value, "printf hello");
+  assert.equal(node("interactiveMode").checked, false, "Loading a plain command clears the prior terminal selection");
+  await context.test("terminal jobs remain interactive when loaded from details or history and submitted again", async () => {
+    const submissions = () => requests.filter((request) => request.path === "/api/v1/jobs" && request.method === "POST");
+    node("interactiveMode").checked = true;
+    node("runButton").fire("click");
+    await until(() => submissions().length === 2 && !node("runButton").disabled);
+    assert.deepEqual(storedJob!.terminal, { columns: 100, rows: 24 });
+    assert.equal(Object.hasOwn((storedJob!.steps as Array<Record<string, unknown>>)[0], "terminal"), false, "The HTTP contract stores terminal settings on the job, outside its steps");
+    node("interactiveMode").checked = false;
+    node("jobSteps").children[0].children[2].fire("click");
+    assert.equal(node("interactiveMode").checked, true, "The detail action restores the job terminal mode");
+    node("interactiveMode").checked = false;
+    node("jobList").children[0].children[2].fire("click");
+    assert.equal(node("interactiveMode").checked, true, "The history action restores the job terminal mode");
+    node("runButton").fire("click");
+    await until(() => submissions().length === 3 && !node("runButton").disabled);
+    assert.deepEqual(submissions()[2].body.terminal, { columns: 100, rows: 24 }, "Rerunning the loaded command requests an interactive terminal");
+  });
   node("saveCheckpointButton").fire("click");
   await until(() => requests.some((request) => request.path.endsWith("/checkpoint")));
   assert.deepEqual(requests.find((request) => request.path.endsWith("/checkpoint"))!.body, { envKeys: [] });

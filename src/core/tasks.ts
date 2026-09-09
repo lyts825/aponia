@@ -33,19 +33,51 @@ function virtualPath(value: string): void {
   if (!value.startsWith("/") || value !== normalizeVirtual(value)) invalid("Task paths must be normalized absolute virtual paths");
 }
 function checkInterpreterArguments(argv: string[]): void {
-  if ([...argv[0].matchAll(placeholder)].length) invalid("The executable name must be fixed in a task definition");
+  const parameterIndexes = argv.flatMap((argument, index) => [...argument.matchAll(placeholder)].length ? [index] : []);
+  if (parameterIndexes.includes(0)) invalid("The executable name must be fixed in a task definition");
+  if (!parameterIndexes.length) return;
   const executable = posix.basename(argv[0].replaceAll("\\", "/")).toLowerCase().replace(/\.exe$/, "");
   const shell = ["sh", "bash", "dash", "zsh", "ksh", "fish"].includes(executable);
   const windowsShell = ["cmd", "powershell", "pwsh"].includes(executable);
   const interpreter = ["node", "python", "python3", "perl", "ruby"].includes(executable);
   if (!shell && !windowsShell && !interpreter) return;
-  for (let index = 1; index < argv.length - 1; index += 1) {
-    const flag = argv[index].toLowerCase();
-    const codeFlag = shell ? /^-[a-z]*c[a-z]*$/.test(flag)
-      : windowsShell ? ["/c", "/k", "-c", "-command", "-encodedcommand", "-enc"].includes(flag)
-        : ["-e", "-p", "-c", "--eval", "--print"].includes(flag);
-    if (codeFlag && [...argv[index + 1].matchAll(placeholder)].length) invalid("Task parameters cannot supply interpreter source code; use a fixed script and data arguments");
+
+  // A complete argv item can still be an interpreter option or source file.
+  // Accept only forms whose data boundary is explicit; unfamiliar startup
+  // options can stay in a fixed script and receive task values through envDelta.
+  const reject = (): never => invalid("Interpreter task parameters require a fixed script or fixed source code followed by data arguments; Node, Perl and Ruby inline code require -- before data");
+  let dataStart: number;
+  if (windowsShell) {
+    // cmd /c and PowerShell -Command parse the command tail as source. Only
+    // PowerShell's explicit -File mode establishes a script argument boundary.
+    if (executable === "cmd" || argv[1]?.toLowerCase() !== "-file" || !argv[2] || argv[2].startsWith("-")) return reject();
+    dataStart = 3;
+  } else {
+    const selection = argv[1] === "--" ? 2 : 1;
+    const flag = argv[selection] ?? "";
+    const python = executable === "python" || executable === "python3";
+    // Do not accept arbitrary shell flag clusters: -co/-oc consume an -o
+    // operand before the -c source and would move our assumed data boundary.
+    const inline = selection === 1 && (shell ? ["-c", "-lc", "-cl", "-ic", "-ci"].includes(flag)
+      : python ? flag === "-c" || flag === "-m"
+        : executable === "node" ? ["-e", "-p", "--eval", "--print", "-pe", "-ep"].includes(flag)
+          : flag === "-e");
+    if (inline) {
+      if (argv[2] === undefined) return reject();
+      dataStart = 3;
+      if (!shell && !python) {
+        // These interpreters continue parsing options after their inline code.
+        if (argv[dataStart] !== "--") return reject();
+        dataStart++;
+      }
+    } else {
+      // A fixed script consumes all remaining items as its own arguments.
+      // Node's debugger subcommands instead continue parsing Node options.
+      if (!flag || flag.startsWith("-") || (executable === "node" && ["inspect", "debug"].includes(flag))) return reject();
+      dataStart = selection + 1;
+    }
   }
+  if (parameterIndexes.some((index) => index < dataStart)) reject();
 }
 
 export function parseTaskDefinition(value: unknown): TaskDefinition {

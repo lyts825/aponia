@@ -7,6 +7,7 @@ import { inspect } from "node:util";
 import { RuntimeManager } from "../src/core/runtime.js";
 import { PosixLoomService } from "../src/core/service.js";
 import { buildNativeEnv } from "../src/core/env.js";
+import { InteractiveProcessController } from "../src/core/process.js";
 import { runtimeFixture } from "./helpers/runtime-fixture.js";
 
 test("native execution respects one-command removals of inherited environment variables", async (context) => {
@@ -41,6 +42,113 @@ test("Shell unset remains absent in the next native execution", async (context) 
   assert.deepEqual(native.command, { kind: "exited", exitCode: 0 }, native.stderr.toString());
   assert.equal(native.stdout.toString().trim(), "missing");
   assert.equal(process.env[key], "host-value");
+});
+
+test("batch Shell stdin readers see EOF without consuming the state-report wrapper", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime);
+  for (const statePolicy of ["cwd-env", "isolated"] as const) {
+    const sessionId = service.createSession();
+    const cat = await service.execute({ kind: "argv", argv: ["cat"], sessionId, statePolicy });
+    assert.deepEqual(cat.command, { kind: "exited", exitCode: 0 }, cat.stderr.toString());
+    assert.equal(cat.stdout.toString(), "");
+    assert.equal(cat.state.kind, statePolicy === "cwd-env" ? "committed" : "not-applicable", inspect(cat.state));
+    const read = await service.execute({ sessionId, statePolicy, raw: "export POSIXLOOM_BEFORE_READ=yes; read -r VALUE" });
+    assert.deepEqual(read.command, { kind: "exited", exitCode: 1 }, read.stderr.toString());
+    assert.equal(read.stdout.toString(), "");
+    assert.equal(read.state.kind, statePolicy === "cwd-env" ? "committed" : "not-applicable", inspect(read.state));
+    assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_BEFORE_READ, statePolicy === "cwd-env" ? "yes" : undefined);
+  }
+});
+
+test("batch Shell preserves heredoc, pipeline and explicit file input", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const completion = await service.execute({ sessionId, raw: [
+    "cat <<'POSIXLOOM_INPUT'",
+    "literal $HOME 'quotes'",
+    "POSIXLOOM_INPUT",
+    "printf 'pipeline\\n' | cat",
+    "printf 'redirect\\n' >/tmp/stdin-fixture",
+    "read -r VALUE </tmp/stdin-fixture",
+    "printf 'read:%s\\n' \"$VALUE\"",
+    "export POSIXLOOM_INPUT_RESULT=\"$VALUE\"",
+  ].join("\n") });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.stdout.toString(), "literal $HOME 'quotes'\npipeline\nread:redirect\n");
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_INPUT_RESULT, "redirect");
+});
+
+test("batch Shell scripts exceeding the Windows command-line limit still finish and commit", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const raw = `#${"x".repeat(40000)}\ncat; printf 'long-command\\n'; export POSIXLOOM_LONG_COMMAND=yes`;
+  const completion = await service.execute({ sessionId, raw });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.stdout.toString(), "long-command\n");
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_LONG_COMMAND, "yes");
+});
+
+test("terminal Shell commands retain interactive stdin", { skip: process.platform !== "win32" }, async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const interactive = new InteractiveProcessController();
+  const pending = service.execute({ sessionId, interactive, terminal: { columns: 80, rows: 24 }, timeoutMs: 10000,
+    raw: "read -r VALUE; printf 'heard:%s\\n' \"$VALUE\"; export POSIXLOOM_TERMINAL_INPUT=\"$VALUE\"",
+  });
+  const [completion] = await Promise.all([pending, interactive.write("interactive input\r")]);
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.match(completion.stdout.toString(), /heard:interactive input/);
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_TERMINAL_INPUT, "interactive input");
+});
+
+test("TEMP deletion survives Shell bootstrap and subsequent native execution", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { TEMP: "original-temp" }, removeEnv: [] }, "cwd-env");
+  const removed = await service.execute({ sessionId, raw: "unset TEMP" });
+  assert.deepEqual(removed.command, { kind: "exited", exitCode: 0 }, removed.stderr.toString());
+  assert.equal(removed.state.kind, "committed", inspect(removed.state));
+  assert.equal(Object.hasOwn(service.sessionSnapshot(sessionId).exportedEnv, "TEMP"), false);
+  const shell = await service.execute({ sessionId, raw: "test -d /tmp && printf '%s|%s|%s' \"${TEMP-unset}\" \"$TMP\" \"$TMPDIR\"" });
+  assert.deepEqual(shell.command, { kind: "exited", exitCode: 0 }, shell.stderr.toString());
+  assert.equal(shell.stdout.toString(), "unset|/tmp|/tmp");
+  assert.equal(shell.state.kind, "committed", inspect(shell.state));
+  assert.equal(Object.hasOwn(service.sessionSnapshot(sessionId).exportedEnv, "TEMP"), false);
+  const native = await service.execute({ kind: "argv", argv: ["node", "-p", "process.env.TEMP ?? 'unset'"], sessionId });
+  assert.deepEqual(native.command, { kind: "exited", exitCode: 0 }, native.stderr.toString());
+  assert.equal(native.stdout.toString().trim(), "unset");
+});
+
+test("Shell TEMP deltas restore absence, empty and explicit values after MSYS startup", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime);
+  for (const value of [null, "", "/tmp/explicit 'quoted' $value"] as const) {
+    const sessionId = service.createSession();
+    service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { TEMP: "original-temp" }, removeEnv: [] }, "cwd-env");
+    const envDelta = { TEMP: value };
+    const native = await service.execute({ kind: "argv", argv: ["node", "-p", "JSON.stringify(process.env.TEMP ?? null)"], sessionId, envDelta });
+    assert.deepEqual(native.command, { kind: "exited", exitCode: 0 }, native.stderr.toString());
+    assert.equal(JSON.parse(native.stdout.toString()), value);
+    const shell = await service.execute({ sessionId, envDelta, raw: "test -d /tmp && printf '%s|%s' \"${TEMP+present}\" \"${TEMP-}\"" });
+    assert.deepEqual(shell.command, { kind: "exited", exitCode: 0 }, shell.stderr.toString());
+    assert.equal(shell.stdout.toString(), value === null ? "|" : `present|${value}`);
+    assert.equal(shell.state.kind, "committed", inspect(shell.state));
+    assert.equal(Object.hasOwn(service.sessionSnapshot(sessionId).exportedEnv, "TEMP"), value !== null);
+    assert.equal(service.sessionSnapshot(sessionId).exportedEnv.TEMP, value ?? undefined);
+    const next = await service.execute({ kind: "argv", argv: ["node", "-p", "JSON.stringify(process.env.TEMP ?? null)"], sessionId });
+    assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+    assert.equal(JSON.parse(next.stdout.toString()), value);
+  }
 });
 
 test("one-shot shell preserves cwd and exported env in a SessionState", { skip: !existsSync("C:\\Program Files\\Git\\usr\\bin\\bash.exe") }, async () => {

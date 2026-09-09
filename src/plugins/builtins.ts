@@ -187,7 +187,7 @@ const shellBackend: ExecutionBackend = {
         // MSYS initializes its fixed /tmp mount BEFORE the wrapper runs. A POSIX
         // '/tmp' here would resolve against the current drive (e.g. C:\\tmp).
         // Supply the real host directory for bootstrap; the wrapper then restores
-        // the declared POSIX environment so user commands still see TMP=/tmp.
+        // the declared POSIX environment, including TEMP's presence or absence.
         env: { ...plan.envPosix, TMP: temporaryDirectory, TEMP: temporaryDirectory, TMPDIR: temporaryDirectory },
         timeoutMs: plan.timeoutMs,
         cancelGraceMs: runtime.config.runtime.process.cancelGraceMs,

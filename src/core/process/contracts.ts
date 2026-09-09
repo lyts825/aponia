@@ -8,7 +8,7 @@ import type { InteractiveProcessController } from "./interactive.js";
  * - timeoutMs：硬超时；到期终止进程树（native 路径由宿主执行，node 路径本地执行）。
  * - cancelGraceMs：取消/超时后先温和终止，超过宽限期仍存活则强杀；默认 2000ms。
  * - input：写入子进程 stdin 的内容，写完即关闭写入端（EOF）。
- * - reportFd：为子进程开放 fd=3 作为报告通道（state-report 用，仅 Node 路径支持）。
+ * - reportFd：为子进程开放 fd=3 作为报告通道（state-report 用，仅 Node 路径支持，不兼容 terminal）。
  * - reportPath：报告文件路径（部分命令把报告落盘而非走 fd），结束时读取并删除。
  * - hostPath：Rust Native Host 可执行文件路径；提供且无需 reportFd 时走原生路径。
  * - signal：外部取消信号，触发即取消整次执行。
@@ -38,7 +38,7 @@ export interface ProcessRunOptions {
    * 从而把下游写入速度作为背压传回进程管道。
    */
   onOutput?: (event: ProcessOutputEvent) => void | Promise<void>;
-  /** 伪终端初始大小；提供时必须同时提供 Native Host。 */
+  /** 伪终端初始大小；必须提供 Native Host，且不能与 reportFd 同时使用。 */
   terminal?: TerminalSize;
   /** 运行期标准输入/EOF/窗口大小控制通道。 */
   interactive?: InteractiveProcessController;

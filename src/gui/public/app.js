@@ -589,11 +589,21 @@ function loadHistoryCommand(step, job) {
   toast("已载入历史命令，可编辑后执行。");
 }
 
+let jobsRequestVersion = 0;
 async function loadJobs() {
+  const version = ++jobsRequestVersion;
+  const sessionVersion = state.sessionVersion;
   const sessionId = state.sessionId;
   const all = elements.allHistory.checked;
-  const payload = await api(`/api/v1/jobs${all || !sessionId ? "" : `?sessionId=${encodeURIComponent(sessionId)}`}`);
-  if (sessionId !== state.sessionId || all !== elements.allHistory.checked) return;
+  const isCurrent = () => version === jobsRequestVersion && sessionVersion === state.sessionVersion && sessionId === state.sessionId && all === elements.allHistory.checked;
+  let payload;
+  try {
+    payload = await api(`/api/v1/jobs${all || !sessionId ? "" : `?sessionId=${encodeURIComponent(sessionId)}`}`, {}, state, isCurrent);
+  } catch (error) {
+    if (isCurrent()) throw error;
+    return;
+  }
+  if (!isCurrent()) return;
   state.jobs = [...(payload.jobs || [])].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   elements.jobList.replaceChildren();
   if (!state.jobs.length) elements.jobList.append(createElement("p", "list-empty", "此会话还没有任务。"));
@@ -1172,10 +1182,12 @@ async function main() {
   bindEvents();
   const configuration = await fetch("/config.json", { cache: "no-store" }).then((response) => response.json());
   state.apiBaseUrl = configuration.apiBaseUrl.replace(/\/$/, "");
-  const saved = readSessionState(sessionStorage, state.apiBaseUrl);
-  state.sessions = saved.sessions;
-  state.sessionId = saved.selected;
-  try { state.token = sessionStorage.getItem(storageKey(state.apiBaseUrl, "token")) || ""; } catch { /* Memory-only authentication remains available. */ }
+  try {
+    const saved = readSessionState(sessionStorage, state.apiBaseUrl);
+    state.sessions = saved.sessions;
+    state.sessionId = saved.selected;
+    state.token = sessionStorage.getItem(storageKey(state.apiBaseUrl, "token")) || "";
+  } catch { /* Memory-only sessions and authentication remain available. */ }
   elements.apiAddress.textContent = state.apiBaseUrl;
   elements.apiAddress.title = state.apiBaseUrl;
   const initialView = location.hash.slice(1);

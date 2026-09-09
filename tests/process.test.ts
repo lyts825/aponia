@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import childProcess, { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -92,6 +93,94 @@ test("process output observer streams binary-safe chunks before completion", asy
   assert.deepEqual(result.stdout, Buffer.from([0, 1, 2, 3]));
   assert.deepEqual(result.stderr, Buffer.from([255, 254]));
 });
+
+test("process validation rejects terminal reportFd fallback and settles queued controls", async () => {
+  const fixture = mkdtempSync(join(tmpdir(), "posixloom-terminal-validation-"));
+  const marker = join(fixture, "launched.txt");
+  try {
+    for (const [overrides, code] of [[{ reportFd: true }, "PTY_UNAVAILABLE"], [{ maxOutputBytes: 0 }, "OUTPUT_LIMIT_INVALID"]] as const) {
+      const interactive = new InteractiveProcessController();
+      const controls = Promise.allSettled([interactive.write("queued"), interactive.resize(100, 30), interactive.end()]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await assert.rejects(runProcess({
+          program: process.execPath, args: ["-e", "require('fs').writeFileSync(process.argv[1],'launched')", marker],
+          cwd: fixture, env: { ...process.env } as Record<string, string>, hostPath: process.execPath,
+          terminal: { columns: 80, rows: 24 }, interactive, timeoutMs: 5000, maxOutputBytes: 1024, ...overrides,
+        }), { code });
+        assert.equal(existsSync(marker), false, "invalid combinations must not start a nonterminal command");
+        const settled = await Promise.race([controls, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("Validation left interactive controls pending")), 1000);
+        })]);
+        assert.equal(settled.length, 3);
+        for (const result of settled) {
+          assert.equal(result.status, "rejected");
+          if (result.status === "rejected") assert.equal(result.reason.code, "TERMINAL_CLOSED");
+        }
+      } finally { clearTimeout(timer); interactive.terminate(); await controls; }
+    }
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
+
+for (const failure of ["output", "input"] as const) {
+  test(`Node fallback ${failure} failure terminates detached descendants`, { skip: process.platform !== "win32", timeout: 20000 }, async () => {
+    const fixture = mkdtempSync(join(tmpdir(), "posixloom-failed-process-tree-"));
+    const pidPath = join(fixture, "descendant.pid"), marker = join(fixture, "writes.txt");
+    const descendant = "require('fs').writeFileSync(process.argv[1],'ready');setInterval(()=>require('fs').appendFileSync(process.argv[1],'x'),25)";
+    const parent = `
+      const fs = require('fs');
+      const child = require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}, process.argv[2]], { detached: true, stdio: 'ignore', windowsHide: true });
+      fs.writeFileSync(process.argv[1], String(child.pid));
+      const ready = setInterval(() => {
+        if (!fs.existsSync(process.argv[2])) return;
+        clearInterval(ready);
+        process.stdout.write('ready');
+      }, 10);
+      setInterval(() => {}, 1000);
+    `;
+    const originalSpawn = childProcess.spawn;
+    let childInput: import("node:stream").Writable | undefined;
+    try {
+      if (failure === "input") {
+        // Windows keeps additional stdin handles open; inject the pipe error after the real tree is ready.
+        childProcess.spawn = ((...args: Parameters<typeof originalSpawn>) => {
+          const child = Reflect.apply(originalSpawn, childProcess, args) as childProcess.ChildProcess;
+          childInput ??= child.stdin ?? undefined;
+          return child;
+        }) as typeof originalSpawn;
+        syncBuiltinESMExports();
+      }
+      const result = await runProcess({
+        program: process.execPath, args: ["-e", parent, pidPath, marker], cwd: fixture,
+        env: { ...process.env } as Record<string, string>, timeoutMs: 10000, cancelGraceMs: 5000, maxOutputBytes: 1024,
+        ...(failure === "input" ? { input: Buffer.alloc(8 * 1024 * 1024) } : {}),
+        onOutput: () => {
+          if (failure === "output") throw new Error("Output consumer failed");
+          assert.ok(childInput);
+          childInput.destroy(new Error("Injected stdin pipe failure"));
+        },
+      });
+      assert.deepEqual(result.outcome, { kind: "crashed", errorCode: failure === "input" ? "INPUT_WRITE_FAILED" : "OUTPUT_SINK_FAILED" });
+      const pid = Number(readFileSync(pidPath, "utf8"));
+      assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+      assert.throws(() => process.kill(pid, 0), (error: any) => error.code === "ESRCH", "failure must stop the whole command tree before returning");
+      const writes = readFileSync(marker, "utf8");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(readFileSync(marker, "utf8"), writes, "no descendant may keep changing files after completion");
+    } finally {
+      childProcess.spawn = originalSpawn;
+      syncBuiltinESMExports();
+      // A failed assertion must only clean up the descendant created by this fixture.
+      if (existsSync(pidPath)) {
+        const pid = Number(readFileSync(pidPath, "utf8"));
+        if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) {
+          try { process.kill(pid); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+        }
+      }
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+}
 
 test("output delivery records every rejection value and stops queued and subsequent events", async () => {
   for (const reason of [undefined, null, false, 0, "", new Error("sink failed")]) {

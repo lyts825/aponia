@@ -3,11 +3,55 @@ import test from "node:test";
 import { mkdir } from "node:fs/promises";
 import { traceFilePath } from "../src/core/trace.js";
 import { PosixLoomService } from "../src/core/service.js";
+import { InteractiveProcessController } from "../src/core/process.js";
 import { EXECUTION_BACKENDS, EXECUTION_HOOKS, NATIVE_COMMANDS } from "../src/plugins/contracts.js";
 import type { RuntimePlugin } from "../src/plugins/kernel.js";
 import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
 
 const result = { outcome: { kind: "exited" as const, exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" as const };
+
+for (const scenario of ["empty", "invalid", "cwd", "observer", "backend", "success"] as const) {
+  test(`SDK execution closes queued terminal controls after ${scenario} completion`, async (context) => {
+    let calls = 0;
+    const failure = new Error("Injected execution failure");
+    const plugin: RuntimePlugin = {
+      manifest: { id: "test.terminal-lifetime", version: "1.0.0", description: "Terminal lifetime fixture", provides: [EXECUTION_BACKENDS.id] },
+      activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "terminal-lifetime", mode: "native", async execute() {
+        calls += 1;
+        if (scenario === "backend") throw failure;
+        return result;
+      } }, { priority: 10000 }); },
+    };
+    const { runtime } = await runtimeFixture(context, {}, [plugin]);
+    const service = new PosixLoomService(runtime), sessionId = service.createSession();
+    const interactive = new InteractiveProcessController();
+    const settled: Array<{ code?: string }> = [];
+    const controls = [interactive.write("queued input"), interactive.resize(100, 30), interactive.end()].map((request) => request.then(
+      () => { settled.push({}); },
+      (error: NodeJS.ErrnoException) => { settled.push({ code: error.code }); },
+    ));
+    try {
+      const execution = service.execute({
+        sessionId, kind: "argv", argv: scenario === "empty" ? [] : ["node"],
+        terminal: { columns: 80, rows: 24 }, interactive,
+        ...(scenario === "invalid" ? { timeoutMs: -1 } : {}),
+        ...(scenario === "cwd" ? { cwd: "/workspace/absent" } : {}),
+      }, { onStarted() { if (scenario === "observer") throw failure; } });
+      if (scenario === "invalid") await assert.rejects(execution, { code: "EXECUTE_REQUEST_INVALID" });
+      else if (scenario === "cwd") await assert.rejects(execution, { code: "CWD_NOT_FOUND" });
+      else if (scenario === "observer" || scenario === "backend") await assert.rejects(execution, (error) => error === failure);
+      else assert.deepEqual((await execution).command, { kind: "exited", exitCode: 0 });
+      // Do not await unresolved controls: the execution's completed promise must
+      // already imply all undeliverable input has been rejected.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(settled, Array(3).fill({ code: "TERMINAL_CLOSED" }));
+      assert.equal(calls, scenario === "backend" || scenario === "success" ? 1 : 0);
+      assert.equal(runtime.admission.snapshot().active, 0);
+      assert.equal(service.sessionSnapshot(sessionId).version, 0n);
+      service.sessions.close(sessionId);
+    } finally { interactive.terminate(); await Promise.all(controls); }
+  });
+}
 
 test("cancellation in the start observer skips backend execution and releases admission", async (context) => {
   let calls = 0;

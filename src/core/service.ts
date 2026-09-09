@@ -86,7 +86,7 @@ interface ExecuteBaseOptions {
   signal?: AbortSignal;
   /** 创建伪终端并使命令以交互模式运行。 */
   terminal?: TerminalSize;
-  /** terminal 模式的运行期输入/缩放通道。 */
+  /** terminal 模式的输入/缩放通道；执行结束时拒绝所有未交付的控制请求。 */
   interactive?: InteractiveProcessController;
 }
 
@@ -234,7 +234,6 @@ export class PosixLoomService {
     } catch (error) {
       errorCode = asPosixLoomError(error, "EXECUTION_FAILED").code;
       if (errorCode === "EXECUTION_CANCELLED") {
-        options.interactive?.terminate();
         errorCode = undefined;
         timing.metadata.cancelledBeforeStart = true;
         completion = { ...this.emptyCompletion(), command: { kind: "cancelled" }, state: { kind: "not-produced", reason: "Cancelled before process start" }, planId: "not-started" };
@@ -242,6 +241,9 @@ export class PosixLoomService {
       }
       throw error;
     } finally {
+      // Preparation, admission and empty commands can finish before a backend
+      // attaches the controller. Every execution owns its pending input lifetime.
+      options?.interactive?.terminate();
       const trace = await this.traceRecorder.record(timing.finish(options?.sessionId ?? "invalid", "execute", completion, errorCode));
       if (completion) completion.trace = trace;
     }

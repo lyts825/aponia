@@ -54,12 +54,17 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     "set +e",
     mountFunction,
     mounts,
+    // TEMP is injected for MSYS startup but, unlike TMP/TMPDIR, is user-owned.
+    // Restore its absence as well as any explicit value in the planned exports.
+    ...(!Object.hasOwn(plan.envPosix, "TEMP") ? ["builtin unset TEMP"] : []),
     exports,
     `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
     "__posixloom_user_command() {",
     plan.commandBody,
     "}",
-    "__posixloom_user_command",
+    // In batch mode stdin carries this script, not user input. Keep the script
+    // stream private while leaving terminal input and explicit redirects usable.
+    plan.terminal ? "__posixloom_user_command" : "__posixloom_user_command </dev/null",
     "__posixloom_command_code=$?",
     `source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,
     "",

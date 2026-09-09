@@ -154,7 +154,9 @@ test("GUI input queues isolate API origins, pin queued destinations and release 
   } finally { release(); await Promise.allSettled([a, b]); }
 });
 
-test("GUI bindings submit once, reconcile sessions after restart, save checkpoints and retain history", async (context) => {
+for (const storageUnavailable of [false, true]) test(storageUnavailable
+  ? "GUI initializes and keeps sessions and authentication in memory when the storage getter throws"
+  : "GUI bindings submit once, reconcile sessions after restart, save checkpoints and retain history", async (context) => {
   // Exercise the actual app module with deterministic DOM/network boundaries.
   // Real terminal layout and browser rendering are validated separately in the GUI.
   let activeElement: Element | undefined;
@@ -219,6 +221,7 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   define("window", { addEventListener() {} });
   define("location", { hash: "" });
   define("sessionStorage", { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value), removeItem: (key: string) => saved.delete(key) });
+  if (storageUnavailable) Object.defineProperty(globalThis, "sessionStorage", { configurable: true, get() { throw new DOMException("Browser storage is disabled", "SecurityError"); } });
   define("requestAnimationFrame", (callback: () => void) => { frames.set(++frameId, callback); return frameId; });
   define("cancelAnimationFrame", (id: number) => frames.delete(id));
   const screens: MockTerminal[] = [];
@@ -253,7 +256,7 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   type RequestDelay = { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> };
   let taskDelay: (RequestDelay & { method: string }) | undefined;
   let inputDelay: RequestDelay | undefined;
-  let jobsDelay: RequestDelay | undefined;
+  let jobsDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
   let requestDelay: (RequestDelay & { path: string; method: string }) | undefined;
   let previewDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
   let jobEvents: Array<Record<string, unknown>> | undefined;
@@ -322,7 +325,13 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     } else if (url.pathname === "/api/v1/jobs") {
       payload = { jobs: availableJobs().filter((job) => !url.searchParams.has("sessionId") || url.searchParams.get("sessionId") === job.sessionId) };
       const delay = jobsDelay;
-      if (delay) { jobsDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
+      if (delay) {
+        jobsDelay = undefined;
+        delay.entered.resolve();
+        await delay.release.promise;
+        if (delay.networkError) throw new Error("Delayed history network failure");
+        if (delay.status) return Response.json({ error: { code: "HISTORY_FAILED", message: "Delayed history error" } }, { status: delay.status });
+      }
     }
     else if (/^\/api\/v1\/jobs\/[^/]+$/.test(url.pathname)) payload = { job: availableJobs().find((job) => job.jobId === url.pathname.split("/").at(-1)) };
     else if (/^\/api\/v1\/jobs\/[^/]+\/events$/.test(url.pathname)) payload = { events: (jobEvents || [{ type: "output", sequence: 0, stream: "stdout", dataBase64: textToBase64("persisted output") }]).filter((event) => Number(event.sequence) > Number(url.searchParams.get("after"))), nextSequence: 0, hasMore: false };
@@ -346,8 +355,25 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     for (let attempt = 0; attempt < 100 && !predicate(); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
     assert.ok(predicate(), node("toast").textContent || "Timed out waiting for UI action");
   };
-  await import(new URL("../src/gui/public/app.js", import.meta.url).href);
+  await import(new URL(`../src/gui/public/app.js${storageUnavailable ? "?storage-disabled" : ""}`, import.meta.url).href);
   await until(() => requests.some((request) => request.path === "/api/v1/tasks"));
+  if (storageUnavailable) {
+    await until(() => !node("runButton").disabled);
+    assert.equal(node("connectionLabel").textContent, "已连接");
+    assert.equal(node("apiAddress").textContent, "http://api.test");
+    assert.equal(node("sessionSelect").value, "session-1");
+    node("newSessionButton").fire("click");
+    await until(() => node("sessionSelect").value === "session-2" && !node("runButton").disabled);
+    node("tokenInput").value = "memory-only-token";
+    node("authForm").fire("submit");
+    await until(() => requests.some((request) => request.path === "/api/v1/tasks" && request.headers.get("authorization") === "Bearer memory-only-token") && !node("runButton").disabled);
+    assert.equal(node("sessionSelect").value, "session-2", "Reconnecting preserves the session selected in memory");
+    assert.equal(node("connectionLabel").textContent, "已连接");
+    assert.equal(node("authDialog").open, false);
+    assert.equal(saved.size, 1, "No token is persisted while storage is unavailable");
+    assert.match(saved.get(storageKey("http://api.test"))!, /expired-2/, "Session persistence failures leave the stored data untouched");
+    return;
+  }
   assert.deepEqual(node("sessionSelect").children.map((option) => option.value), ["session-1"]);
   assert.equal(saved.get(storageKey("http://api.test"))!.includes("expired-"), false);
   node("newSessionButton").fire("click");
@@ -1025,5 +1051,37 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     currentFailure.release.resolve();
     await until(() => node("toast").textContent.includes("PREVIEW_FAILED"));
     assert.equal(node("authDialog").open, false, "An ordinary current preview error still surfaces without requesting authorization");
+  });
+  await context.test("old history responses and errors cannot replace a newly submitted job or its connection state", async () => {
+    const snapshot = () => ({ history: node("jobList").textContent, title: node("jobTitle").textContent, status: node("jobStatus").textContent, connection: node("connectionLabel").textContent, authorization: node("authDialog").open, authError: node("authError").textContent, toast: node("toast").textContent });
+    for (const outcome of ["success", "http", "unauthorized", "network"]) {
+      storedJob = { ...storedJob, label: `Old history snapshot: ${outcome}` };
+      const delay = { entered: deferred(), release: deferred(), ...(outcome === "http" ? { status: 400 } : outcome === "unauthorized" ? { status: 401 } : outcome === "network" ? { networkError: true } : {}) };
+      jobsDelay = delay;
+      node("refreshHistoryButton").fire("click");
+      try {
+        await delay.entered.promise;
+        node("commandInput").value = `printf new-${outcome}`;
+        node("interactiveMode").checked = false;
+        node("runButton").fire("click");
+        await until(() => !node("runButton").disabled && node("jobList").textContent.includes("test job") && node("jobStatus").textContent === "失败");
+        const expected = snapshot();
+        assert.equal(node("connectionLabel").textContent, "已连接");
+        assert.equal(node("authDialog").open, false);
+        delay.release.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(snapshot(), expected, `An obsolete ${outcome} response cannot undo the current history, connection or authorization state`);
+        assert.equal(node("jobList").textContent.includes("Old history snapshot"), false);
+      } finally { delay.release.resolve(); jobsDelay = undefined; }
+    }
+    const currentFailure = { entered: deferred(), release: deferred(), status: 400 };
+    jobsDelay = currentFailure;
+    node("refreshHistoryButton").fire("click");
+    try {
+      await currentFailure.entered.promise;
+      currentFailure.release.resolve();
+      await until(() => node("toast").textContent.includes("HISTORY_FAILED"));
+      assert.match(node("jobList").textContent, /test job/, "A current failed refresh reports its error without discarding the last successful list");
+    } finally { currentFailure.release.resolve(); jobsDelay = undefined; }
   });
 });

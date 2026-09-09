@@ -49,10 +49,10 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
     let reportBytes = 0;
     let reportFailure: unknown;
     const grace = options.cancelGraceMs ?? 2000;
-    // finished 保证 Promise 只 resolve 一次；forced 记录是被取消还是超时强制
-    // 终止，供 close 事件决定最终 outcome；graceTimer 为宽限期强杀定时器。
+    // finished 保证 Promise 只 resolve 一次；forced 保留首次取消、超时或管道
+    // 故障的终态，供 close 事件使用；graceTimer 为宽限期强杀定时器。
     let finished = false;
-    let forced: "cancelled" | "timed-out" | undefined;
+    let forced: CommandOutcome | undefined;
     let inputFailure: unknown;
     let graceTimer: NodeJS.Timeout | undefined;
     const outputForwarder = new ProcessOutputForwarder(
@@ -65,7 +65,7 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
         if (!child.stdout.destroyed) child.stdout.resume();
         if (!child.stderr.destroyed) child.stderr.resume();
       },
-      () => child.kill(),
+      () => terminate({ kind: "crashed", errorCode: "OUTPUT_SINK_FAILED" }),
     );
     // 统一收口：清两个定时器、解绑 abort 监听、组装结果（报告文件优先，
     // 不存在则回退 fd 管道收集到的内容），幂等。
@@ -90,25 +90,25 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
     };
     // 两级终止：先温和终止（Windows: taskkill 杀整棵进程树；其他平台:
     // SIGTERM），宽限期后仍未退出则 SIGKILL 强杀并按触发原因收场。
-    const terminate = (reason: "cancelled" | "timed-out"): void => {
+    const terminate = (outcome: CommandOutcome): void => {
       if (finished || forced) return;
-      forced = reason;
+      forced = outcome;
       // Windows：/T 递归终止整棵进程树、/F 强制（child.kill 杀不掉孙进程）；
       // taskkill 自身启动失败时退回 child.kill()，至少杀掉直接子进程。
       if (process.platform === "win32" && child.pid) {
         const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
         killer.once("error", () => child.kill());
       } else child.kill("SIGTERM");
-      // 宽限期兜底：SIGKILL 无法被进程捕获/忽略，之后直接按取消/超时收场。
+      // 宽限期兜底：SIGKILL 无法被进程捕获/忽略，之后按首次终止原因收场。
       graceTimer = setTimeout(() => {
         child.kill("SIGKILL");
-        finish({ kind: reason });
+        finish(outcome);
       }, grace);
     };
     // 超时定时器。
-    const timer = setTimeout(() => terminate("timed-out"), options.timeoutMs);
+    const timer = setTimeout(() => terminate({ kind: "timed-out" }), options.timeoutMs);
     // 外部取消信号。
-    const abort = (): void => terminate("cancelled");
+    const abort = (): void => terminate({ kind: "cancelled" });
     if (options.signal?.aborted) abort();
     else options.signal?.addEventListener("abort", abort, { once: true });
     // 三个输出通道分流：stdout/stderr 进截断收集器，报告 fd 原样收集。
@@ -141,12 +141,12 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
     child.stdin.on("error", (error) => {
       if (options.input === undefined) return;
       inputFailure ??= error;
-      if (!finished) child.kill();
+      terminate({ kind: "crashed", errorCode: "INPUT_WRITE_FAILED" });
     });
     // spawn 失败（程序不存在、权限不足等）：收敛为 spawn-failed，错误码取系统 errno。
     child.once("error", (error) => finish({ kind: "spawn-failed", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED" }));
     // 正常退出：若是被强制终止（forced）则 outcome 取终止原因而非退出码。
-    child.once("close", (code) => finish(forced ? { kind: forced } : { kind: "exited", exitCode: code ?? 1 }));
+    child.once("close", (code) => finish(forced ?? { kind: "exited", exitCode: code ?? 1 }));
     // 注入 stdin 后关闭写入端，让子进程读到 EOF。
     child.stdin.end(options.input);
   });

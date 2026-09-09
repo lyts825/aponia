@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, type FSWatcher } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type ServerResponse } from "node:http";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { RuntimeManager } from "../src/core/runtime.js";
 import { canonicalJson, compareRuntimeRelease, compareSemver, resolveUpdateResource, RuntimeUpdater, verifyUpdateFeed, type RuntimeUpdateFeed } from "../src/core/updater.js";
 import type { RuntimeComponentManifest, RuntimeManifest } from "../src/core/types.js";
@@ -163,6 +166,69 @@ test("Runtime selection restores the prior pointer when update state commit fail
     else process.env.POSIXLOOM_DATA_ROOT = previousDataRoot;
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+test("concurrent update checks coordinate live state file readers with atomic writers", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const statePath = join(runtime.config.dataRoot, "updates", "state.json");
+  const feedPath = join(root, "feed.json");
+  writeFileSync(feedPath, JSON.stringify({ feedVersion: 1, signed: { channel: "stable", generatedAt: new Date().toISOString(), runtimes: [] }, signatures: [] }));
+  Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: feedPath, requireSignature: false });
+  const updater = new RuntimeUpdater(runtime);
+  await updater.check({ force: true });
+  const entered = deferred(), release = deferred();
+  const readFile = fs.readFile;
+  let armed = true;
+  const reader = context.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+    if (armed && args[0] === statePath) {
+      armed = false;
+      const handle = await fs.open(statePath, "r");
+      try {
+        const contents = await handle.readFile(args[1]);
+        entered.resolve();
+        await release.promise;
+        return contents;
+      } finally { await handle.close(); }
+    }
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  const first = updater.check({ force: true });
+  let second: Promise<unknown> | undefined;
+  try {
+    await Promise.race([entered.promise, first.then(() => assert.fail("Reader did not reach its barrier"))]);
+    let settled = false;
+    second = new RuntimeUpdater(runtime).check({ force: true }).finally(() => { settled = true; });
+    void second.catch(() => undefined);
+    await delay(100);
+    assert.equal(settled, false, "The second check must wait for the live read handle to close");
+    release.resolve();
+    assert.deepEqual(await Promise.all([first, second]), [{ status: "up-to-date" }, { status: "up-to-date" }]);
+    assert.deepEqual(JSON.parse(readFileSync(statePath, "utf8")).history, []);
+    assert.equal(existsSync(join(runtime.config.dataRoot, "updates", "update.lock")), false);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, second]);
+    reader.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("update metadata waits expire without stealing an active transaction lock", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: join(root, "feed.json"), requireSignature: false });
+  const lockPath = join(runtime.config.dataRoot, "updates", "update.lock");
+  const held = await acquireUpdateLock(lockPath);
+  const owner = readdirSync(lockPath);
+  let clock = 0;
+  const now = context.mock.method(performance, "now", () => clock += 30_000);
+  try {
+    await assert.rejects(new RuntimeUpdater(runtime).check({ force: true }), { code: "UPDATE_ALREADY_RUNNING" });
+    assert.deepEqual(readdirSync(lockPath), owner);
+  } finally { now.mock.restore(); await held.release(); }
+  writeFileSync(join(root, "feed.json"), "{");
+  await assert.rejects(new RuntimeUpdater(runtime).check({ force: true }), { code: "UPDATE_FEED_INVALID" });
+  assert.equal(existsSync(lockPath), false, "Failed checks must release their metadata transaction");
 });
 
 for (const outcome of ["success", "failure"] as const) {

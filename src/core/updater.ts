@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { PosixLoomError } from "./errors.js";
 import { isSafeRuntimeId, selectRuntime } from "./config.js";
 import { readJsonSafe, REQUIRED_RUNTIME_COMPONENTS, RuntimeManager, validateRuntimeManifest } from "./runtime.js";
@@ -97,7 +98,7 @@ export class RuntimeUpdater {
     if ((this.runtime.snapshot.source !== "development" || this.runtime.snapshot.manifest.mode === "release") && !config.requireSignature) {
       throw new PosixLoomError("UPDATE_SIGNATURE_REQUIRED", "Release Runtime updates cannot disable feed signature verification");
     }
-    const state = await readState(this.statePath);
+    const state = await this.withMetadataLock(() => readState(this.statePath));
     // 间隔门控：距上次检查不足 checkIntervalMs 则跳过本次拉取（force 可强制）。
     if (!options.force && state.lastCheckedAt && Date.now() - Date.parse(state.lastCheckedAt) < config.checkIntervalMs) {
       return { status: "interval-not-elapsed" };
@@ -117,7 +118,7 @@ export class RuntimeUpdater {
         .filter((release) => isRuntimeRelease(release))
         .filter((release) => release.platform === platformId())
         .sort((left, right) => compareRuntimeRelease(right, left));
-      const current = await this.selectionForUpdate();
+      const current = await this.withMetadataLock(() => this.selectionForUpdate());
       // 正常模式：取第一个严格大于当前版本的候选（semver+updateSequence 双比较）；
       // 恢复模式：当前 data 源 Runtime 已损坏，任何 id 不同的候选都可接受，
       // 借更新通道修复本地损坏的版本。
@@ -150,7 +151,7 @@ export class RuntimeUpdater {
    */
   async update(options: { force?: boolean } = {}): Promise<UpdateApplyResult> {
     const checked = await this.check(options);
-    if (checked.status !== "available") return { status: checked.status, runtimeId: checked.status === "up-to-date" ? (await this.currentSelection()).runtimeId : this.runtime.snapshot.runtimeId };
+    if (checked.status !== "available") return { status: checked.status, runtimeId: checked.status === "up-to-date" ? (await this.withMetadataLock(() => this.currentSelection())).runtimeId : this.runtime.snapshot.runtimeId };
     try {
       return await this.install(checked.release);
     } catch (error) {
@@ -163,13 +164,27 @@ export class RuntimeUpdater {
     }
   }
 
+  /** Short reads and writes share the installer lock; network work stays outside. */
+  private async withMetadataLock<T>(operation: () => Promise<T>): Promise<T> {
+    const deadline = performance.now() + 30_000;
+    let lock: UpdateLock;
+    for (;;) {
+      try { lock = await this.acquireLock(join(this.updateRoot, "update.lock")); break; }
+      catch (error) {
+        if (!(error instanceof PosixLoomError) || error.code !== "UPDATE_ALREADY_RUNNING" || performance.now() >= deadline) throw error;
+        await delay(25);
+      }
+    }
+    try { return await operation(); }
+    finally { await lock.release(); }
+  }
+
   /** Merge check metadata with the latest selection under the transaction lock. */
   private async recordStatus(status: Pick<UpdateState, "lastCheckedAt" | "lastError">): Promise<void> {
-    const lock = await this.acquireLock(join(this.updateRoot, "update.lock"));
-    try {
+    return this.withMetadataLock(async () => {
       const state = await readState(this.statePath);
       await atomicWrite(this.statePath, `${JSON.stringify({ ...state, ...status }, null, 2)}\n`);
-    } finally { await lock.release(); }
+    });
   }
 
   /** Resolve under the update lock: snapshots and saved metadata can both lag the actual pointer. */

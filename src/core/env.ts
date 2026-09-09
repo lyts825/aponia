@@ -275,6 +275,7 @@ export function diffExportedEnv(before: Record<string, string>, after: Record<st
 export function validateStatePatch(patch: StatePatch, state: SessionState, policy: StatePolicy): void {
   if (policy === "isolated") return;
   if (patch.baseStateVersion !== state.version) throw new PosixLoomError("STATE_CONFLICT", "StatePatch base version is stale", { expected: state.version.toString(), actual: patch.baseStateVersion.toString() });
+  const normalized = normalizeEnv(patch.setEnv);
   for (const key of [...Object.keys(patch.setEnv), ...patch.removeEnv]) {
     const mutation = envMutationClass(key);
     if (mutation === "runtime-immutable" || mutation === "backend-controlled" || mutation === "runtime-derived") {
@@ -282,8 +283,7 @@ export function validateStatePatch(patch: StatePatch, state: SessionState, polic
     }
   }
   if (patch.removeEnv.some((key) => canonicalEnvKey(key) === "PATH")) throw new PosixLoomError("STATE_PATCH_REJECTED", "PATH cannot be removed");
-  const pathEntry = Object.entries(patch.setEnv).find(([key]) => canonicalEnvKey(key) === "PATH");
-  validateSessionPath(pathEntry?.[1]);
+  validateSessionPath(normalized.PATH);
 }
 
 /**

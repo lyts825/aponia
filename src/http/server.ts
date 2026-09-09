@@ -390,9 +390,9 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         catch (error) {
           if (key !== undefined) {
             const normalized = asPosixLoomError(error, "HTTP_WORKBENCH_FAILED");
-            // Submission rejects capacity failures before accepting a job. Once
-            // accepted, background failures belong to its stored job result.
-            if (normalized.code === "JOB_LIMIT_REACHED" || normalized.code === "JOB_STORAGE_FULL") receipts.retryAfterRejection(key);
+            // Store ownership and submission capacity failures occur before a
+            // job is accepted. Background failures belong to its stored result.
+            if (["JOB_STORE_LOCKED", "JOB_LIMIT_REACHED", "JOB_STORAGE_FULL"].includes(normalized.code)) receipts.retryAfterRejection(key);
             else receipts.complete(key, { status: statusFor(normalized), body: { error: { code: normalized.code, message: normalized.message, details: normalized.details } } });
           }
           throw error;

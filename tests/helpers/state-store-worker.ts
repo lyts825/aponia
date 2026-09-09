@@ -6,9 +6,11 @@ interface WorkerOptions {
   dataRoot: string;
   kind: "tasks" | "checkpoints";
   taskId?: string;
-  action?: "save" | "delete" | "list" | "resolve";
+  checkpointId?: string;
+  action?: "save" | "delete" | "list" | "resolve" | "restore";
   pauseAfterRead?: boolean;
   pauseDuringRead?: boolean;
+  pauseAfterListing?: boolean;
 }
 export interface StateWorkerMessage { type: string; ids?: string[]; count?: number; ok?: boolean; code?: string; label?: string }
 
@@ -17,6 +19,7 @@ export function stateStoreWorker(context: TestContext, options: WorkerOptions) {
   const source = `
     import fs from "node:fs/promises";
     import { syncBuiltinESMExports } from "node:module";
+    import { join } from "node:path";
     import { RuntimeManager } from ${JSON.stringify(new URL("../../src/core/runtime.js", import.meta.url).href)};
     import { PosixLoomService } from ${JSON.stringify(new URL("../../src/core/service.js", import.meta.url).href)};
     import { ProjectTaskStore } from ${JSON.stringify(new URL("../../src/core/tasks.js", import.meta.url).href)};
@@ -26,7 +29,7 @@ export function stateStoreWorker(context: TestContext, options: WorkerOptions) {
     try {
       const service = new PosixLoomService(runtime);
       const store = options.kind === "tasks" ? new ProjectTaskStore(service) : new SessionCheckpointStore(service);
-      const readMethod = options.kind === "tasks" ? "readManifest" : "list";
+      const readMethod = options.kind === "tasks" ? "readManifest" : "readList";
       const list = store[readMethod].bind(store);
       store[readMethod] = async () => {
         const records = await list();
@@ -36,10 +39,11 @@ export function stateStoreWorker(context: TestContext, options: WorkerOptions) {
       };
       if (options.pauseDuringRead) {
         const open = fs.open;
+        const target = options.kind === "tasks" ? store.manifestPath : join(store.directory, options.checkpointId + ".json");
         let armed = true;
         fs.open = async (...args) => {
           const handle = await open(...args);
-          if (armed && args[0] === store.manifestPath) {
+          if (armed && args[0] === target) {
             armed = false;
             const read = handle.read.bind(handle);
             handle.read = async (...readArgs) => {
@@ -54,13 +58,28 @@ export function stateStoreWorker(context: TestContext, options: WorkerOptions) {
         };
         syncBuiltinESMExports();
       }
+      if (options.pauseAfterListing) {
+        const readdir = fs.readdir;
+        let armed = true;
+        fs.readdir = async (...args) => {
+          const names = await readdir(...args);
+          if (armed && args[0] === store.directory) {
+            armed = false;
+            process.send({ type: "listed" });
+            await new Promise(resolve => process.once("message", resolve));
+          }
+          return names;
+        };
+        syncBuiltinESMExports();
+      }
       process.send({ type: "started" });
       try {
         let result;
         if (options.action === "list") result = { ids: (await store.list()).map(record => record.id ?? record.checkpointId) };
         else if (options.action === "resolve") result = { label: (await store.resolve(options.taskId)).label };
+        else if (options.action === "restore") result = { label: service.sessionSnapshot(await store.restore(options.checkpointId)).cwd };
+        else if (options.action === "delete") await store.delete(options.kind === "tasks" ? options.taskId : options.checkpointId);
         else if (options.kind === "checkpoints") await store.save(service.createSession());
-        else if (options.action === "delete") await store.delete(options.taskId);
         else await store.save({ id: options.taskId, steps: [{ id: "step", input: { kind: "argv", argv: ["node", "-e", "0"] } }] });
         process.send({ type: "result", ok: true, ...result });
       } catch (error) { process.send({ type: "result", ok: false, code: error.code ?? error.message }); }

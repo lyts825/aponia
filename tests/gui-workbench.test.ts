@@ -108,6 +108,8 @@ test("GUI input queues isolate API origins, pin queued destinations and release 
     document: { getElementById: () => ({}) },
     createTerminalView: () => ({ clear() {}, append() {} }),
     Headers,
+    atob,
+    btoa,
     fetch: async (input: string, options: RequestInit) => {
       const text = Buffer.from(JSON.parse(String(options.body)).dataBase64, "base64").toString();
       requests.push({ origin: new URL(input).origin, text, token: new Headers(options.headers).get("authorization") });
@@ -516,6 +518,93 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
         controller.terminate();
         controller = undefined;
       }
+    }
+  });
+  await context.test("large terminal pastes preserve UTF-8 bytes and stay ahead of later input, replies and EOF", async () => {
+    const terminals: PasteTerminal[] = [];
+    class PasteTerminal extends xterm.Terminal {
+      constructor(options: ConstructorParameters<typeof xterm.Terminal>[0]) { super(options); terminals.push(this); }
+      override open(): void {
+        // Only the DOM textarea is stubbed; xterm's parser, paste framing and
+        // onData delivery are real, including its newline and bracketed-paste handling.
+        const core = Reflect.get(this, "_core") as { textarea: unknown };
+        core.textarea = { value: "", focus() {}, blur() {}, remove() {} };
+      }
+    }
+    Object.assign(globalThis, { Terminal: PasteTerminal });
+    const reopen = () => node("jobList").children[0].children[0].fire("click");
+    const cases = [
+      { text: "x".repeat(65535) },
+      { text: "x".repeat(65536) },
+      { text: "x".repeat(65537) },
+      { text: "x".repeat(3 * 65536 + 17) },
+      { text: "x".repeat(65536), bracketed: true },
+      { text: "x".repeat(65535) + "汉" },
+      { text: "汉😀\n".repeat(20000), bracketed: true },
+      { text: "x".repeat(65536), form: true },
+    ];
+    try {
+      for (const scenario of cases) {
+        controller = new InteractiveProcessController();
+        const delivered: Buffer[] = [];
+        const ended = deferred();
+        controller.attach((event) => { if (event.type === "input") delivered.push(event.data); else if (event.type === "eof") ended.resolve(); });
+        const delay = { entered: deferred(), release: deferred() };
+        inputDelay = delay;
+        const controls = () => requests.filter((request) => /\/jobs\/job-1\/(input|eof)$/.test(request.path));
+        const before = controls().length;
+        const normalized = scenario.text.replace(/\r?\n/g, "\r");
+        const pasted = Buffer.from(scenario.form ? `${scenario.text}\r` : scenario.bracketed ? `\u001b[200~${normalized}\u001b[201~` : normalized);
+        const chunks = Math.ceil(pasted.length / 65536);
+        try {
+          node("interactiveMode").checked = true;
+          node("runButton").fire("click");
+          await until(() => node("jobStatus").textContent === "运行中" && node("terminalOutput").textContent.includes("persisted output"));
+          const screen = terminals.at(-1)!;
+          if (scenario.bracketed) await new Promise<void>((resolve) => screen.write("\u001b[?2004h", resolve));
+          if (scenario.form) {
+            node("terminalInput").value = scenario.text;
+            node("terminalInput").fire("input");
+            node("terminalInputForm").fire("submit");
+          } else screen.paste(scenario.text);
+          await delay.entered.promise;
+          screen.input("old keyboard", true);
+          const previous = terminals.length;
+          reopen();
+          await until(() => terminals.length > previous && node("terminalOutput").textContent.includes("persisted output"));
+          const current = terminals.at(-1)!;
+          current.input("new keyboard", true);
+          let reply = "";
+          const response = current.onData((data) => { reply += data; });
+          await new Promise<void>((resolve) => current.write("\u001b[6n", resolve));
+          response.dispose();
+          assert.match(reply, /^\u001b\[\d+;\d+R$/);
+          node("terminalEofButton").fire("click");
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(controls().length, before + 1, "The entire paste owns the shared lane until its first response is released");
+          assert.deepEqual(Buffer.concat(delivered), pasted.subarray(0, 65536));
+          delay.release.resolve();
+          await ended.promise;
+          assert.deepEqual(Buffer.concat(delivered.slice(0, chunks)), pasted, "Concatenated chunks retain every byte, including split UTF-8 characters and paste framing");
+          assert.deepEqual(Buffer.concat(delivered), Buffer.concat([pasted, Buffer.from(`old keyboardnew keyboard${reply}`)]));
+          assert.ok(delivered.every((data) => data.length <= 65536));
+          const sent = controls().slice(before);
+          assert.deepEqual(sent.map((request) => request.path.split("/").at(-1)), [...Array(chunks + 3).fill("input"), "eof"]);
+          assert.ok(sent.filter((request) => request.path.endsWith("/input")).every((request) => String(request.body.dataBase64).length <= 87384), "Every request fits the actual HTTP Base64 limit");
+        } finally {
+          delay.release.resolve();
+          inputDelay = undefined;
+          storedJob!.status = "failed";
+          storedJob!.updatedAt = "2026-09-09T00:00:02Z";
+          reopen();
+          await until(() => node("jobStatus").textContent === "失败");
+          controller.terminate();
+          controller = undefined;
+        }
+      }
+    } finally {
+      Object.assign(globalThis, { Terminal: MockTerminal });
+      for (const screen of terminals) screen.dispose();
     }
   });
   node("saveCheckpointButton").fire("click");

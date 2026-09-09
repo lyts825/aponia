@@ -73,20 +73,23 @@ export class SessionCheckpointStore {
     if (!Array.isArray(value.envKeys) || value.envKeys.some((key) => typeof key !== "string") || JSON.stringify(value.envKeys) !== JSON.stringify(Object.keys(exportedEnv).sort())) return invalid("Checkpoint environment metadata does not match stored values");
     return { schemaVersion: 1, checkpointId, workspaceId: this.workspaceId, name: value.name, createdAt: value.createdAt, cwd: value.cwd, runtimeId: value.runtimeId, snapshotId: value.snapshotId, envKeys: Object.keys(exportedEnv).sort(), exportedEnv };
   }
-  private async read(checkpointId: string): Promise<StoredCheckpoint> {
+  private async readUnlocked(checkpointId: string): Promise<StoredCheckpoint> {
     const path = this.filename(checkpointId);
     if (!await this.prepare()) throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
     const value = await readBoundedJson(path, CHECKPOINT_LIMITS.maxFileBytes);
     if (value === undefined) throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
     return this.validate(value, checkpointId);
   }
-  async list(): Promise<SessionCheckpoint[]> {
+  private async readList(): Promise<SessionCheckpoint[]> {
     if (!await this.prepare()) return [];
     const files = (await readdir(this.directory)).filter((name) => name.endsWith(".json") && checkpointIdPattern.test(name.slice(0, -5)));
     if (files.length > CHECKPOINT_LIMITS.maxCheckpoints) throw new PosixLoomError("CHECKPOINT_LIMIT_REACHED", "Checkpoint storage exceeds its entry limit");
     const entries: SessionCheckpoint[] = [];
-    for (const name of files) entries.push(metadata(await this.read(name.slice(0, -5))));
+    for (const name of files) entries.push(metadata(await this.readUnlocked(name.slice(0, -5))));
     return entries.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  }
+  async list(): Promise<SessionCheckpoint[]> {
+    return inFileLane(this.directory, () => this.readList(), { readOnly: true, ifMissing: () => [] });
   }
   async save(sessionId: string, options: SaveCheckpointOptions = {}): Promise<SessionCheckpoint> {
     if (!isRecord(options) || Object.keys(options).some((key) => key !== "name" && key !== "envKeys")) return invalid("Invalid checkpoint save options");
@@ -108,13 +111,17 @@ export class SessionCheckpointStore {
     this.validate(value, checkpointId);
     return inFileLane(this.directory, async () => {
       await this.prepare(true);
-      if ((await this.list()).length >= CHECKPOINT_LIMITS.maxCheckpoints) throw new PosixLoomError("CHECKPOINT_LIMIT_REACHED", "Delete a checkpoint before saving another");
+      if ((await this.readList()).length >= CHECKPOINT_LIMITS.maxCheckpoints) throw new PosixLoomError("CHECKPOINT_LIMIT_REACHED", "Delete a checkpoint before saving another");
       await writeAtomicJson(this.filename(checkpointId), value, CHECKPOINT_LIMITS.maxFileBytes);
       return metadata(value);
     });
   }
   async restore(checkpointId: string): Promise<string> {
-    const checkpoint = await this.read(checkpointId);
+    this.filename(checkpointId);
+    const checkpoint = await inFileLane(this.directory, () => this.readUnlocked(checkpointId), {
+      readOnly: true,
+      ifMissing: () => { throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint"); },
+    });
     const exportedEnv = { ...normalizeEnv(mutableEnvironment(initialSessionEnv())), ...checkpoint.exportedEnv };
     // createSession revalidates cwd against current mounts, policy and filesystem.
     return this.service.createSession(checkpoint.cwd, exportedEnv);

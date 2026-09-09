@@ -88,6 +88,28 @@ test("PATH preserves complete runtime entries and cannot be removed", () => {
   assert.throws(() => store.commit(id, { baseStateVersion: 0n, setEnv: {}, removeEnv: ["PATH"] }, "cwd-env"), /cannot be removed/);
 });
 
+test("SDK state commits reject case-colliding environment keys before changing state", () => {
+  const store = new SessionStateStore();
+  const path = "/posixloom/bin:/usr/bin";
+  const id = store.create("/workspace", { PATH: path, KEEP: "original" });
+  const initial = store.snapshot(id);
+  const collisions: Array<Record<string, string>> = [
+    { PATH: path, Path: "/invalid" },
+    { Path: "/invalid", PATH: path },
+    { PATH: path, path: `${path}:/workspace/bin` },
+    { Value: "first", VALUE: "second" },
+  ];
+  for (const setEnv of collisions) {
+    assert.throws(() => store.commit(id, { baseStateVersion: 0n, cwd: "/workspace/changed", setEnv, removeEnv: ["KEEP"] }, "cwd-env"), { code: "ENV_KEY_COLLISION" });
+    assert.deepEqual(store.snapshot(id), initial, "Rejected patches must preserve cwd, environment and version");
+  }
+  const committed = store.commit(id, { baseStateVersion: 0n, setEnv: { Path: `${path}:/workspace/bin`, Value: "accepted" }, removeEnv: [] }, "cwd-env");
+  assert.equal(committed.version, 1n);
+  assert.equal(committed.exportedEnv.PATH, `${path}:/workspace/bin`);
+  assert.equal(committed.exportedEnv.VALUE, "accepted");
+  assert.doesNotThrow(() => buildNativeEnv(committed, undefined, "C:\\runtime", "C:\\data", "C:\\workspace"));
+});
+
 test("session store expires idle records and evicts the least recently used inactive session", () => {
   let now = 0;
   const store = new SessionStateStore({ maxSessions: 2, idleTimeoutMs: 10, now: () => now });

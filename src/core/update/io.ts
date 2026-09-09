@@ -36,26 +36,31 @@ export async function readResource(resource: string, timeoutMs: number, maxBytes
     if (contents.length > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: contents.length, maxBytes });
     return contents;
   }
-  const signal = AbortSignal.timeout(timeoutMs);
-  const response = await fetch(resource, { signal, redirect: "follow" });
-  if (!response.ok) throw new PosixLoomError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
-  const declared = Number(response.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: declared, maxBytes });
-  if (!response.body) throw new PosixLoomError("UPDATE_HTTP_FAILED", "Update server returned an empty response body", { resource });
-  const stream = Readable.fromWeb(response.body as any);
-  const chunks: Buffer[] = [];
-  let bytes = 0;
+  const controller = new AbortController();
   try {
-    for await (const chunk of stream) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      bytes += buffer.length;
-      if (bytes > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes, maxBytes });
-      chunks.push(buffer);
+    const response = await fetch(resource, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]), redirect: "follow" });
+    if (!response.ok) throw new PosixLoomError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
+    const declared = Number(response.headers.get("content-length") ?? 0);
+    if (declared > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: declared, maxBytes });
+    if (!response.body) throw new PosixLoomError("UPDATE_HTTP_FAILED", "Update server returned an empty response body", { resource });
+    const stream = Readable.fromWeb(response.body as any);
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    try {
+      for await (const chunk of stream) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buffer.length;
+        if (bytes > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes, maxBytes });
+        chunks.push(buffer);
+      }
+    } finally {
+      stream.destroy();
     }
+    return Buffer.concat(chunks, bytes);
   } finally {
-    stream.destroy();
+    // Header/status rejection happens before a stream exists to own the body.
+    controller.abort();
   }
-  return Buffer.concat(chunks, bytes);
 }
 
 /**
@@ -76,11 +81,14 @@ export async function downloadAndHash(resource: string, target: string, timeoutM
     },
   });
   if (/^https?:\/\//i.test(resource)) {
-    const response = await fetch(resource, { signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
-    if (!response.ok || !response.body) throw new PosixLoomError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
-    const declared = Number(response.headers.get("content-length") ?? 0);
-    if (declared > maxBytes) throw new PosixLoomError("UPDATE_ARCHIVE_TOO_LARGE", "Runtime archive exceeds the configured size limit", { declared, maxBytes });
-    await pipeline(Readable.fromWeb(response.body as any), meter, createWriteStream(target, { flags: "wx" }));
+    const controller = new AbortController();
+    try {
+      const response = await fetch(resource, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]), redirect: "follow" });
+      if (!response.ok || !response.body) throw new PosixLoomError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
+      const declared = Number(response.headers.get("content-length") ?? 0);
+      if (declared > maxBytes) throw new PosixLoomError("UPDATE_ARCHIVE_TOO_LARGE", "Runtime archive exceeds the configured size limit", { declared, maxBytes });
+      await pipeline(Readable.fromWeb(response.body as any), meter, createWriteStream(target, { flags: "wx" }));
+    } finally { controller.abort(); }
   } else {
     const source = resource.startsWith("file:") ? new URL(resource) : resource;
     await pipeline(createReadStream(source), meter, createWriteStream(target, { flags: "wx" }));

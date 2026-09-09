@@ -316,12 +316,24 @@ function terminalRequest(jobId, action, body = {}, connection = state) {
 }
 
 const terminalInputQueues = new Map();
+const terminalInputChunkBytes = 64 * 1024;
 function terminalInputSender(jobId) {
   const target = { apiBaseUrl: state.apiBaseUrl, token: state.token };
   const key = JSON.stringify([target.apiBaseUrl, jobId]);
   return (action, body = {}) => {
     const connection = { ...target, ...(state.apiBaseUrl === target.apiBaseUrl ? { token: state.token } : {}) };
-    const request = (terminalInputQueues.get(key) || Promise.resolve()).then(() => terminalRequest(jobId, action, body, connection));
+    const request = (terminalInputQueues.get(key) || Promise.resolve()).then(async () => {
+      if (action !== "input") return terminalRequest(jobId, action, body, connection);
+      const bytes = atob(body.dataBase64);
+      if (bytes.length <= terminalInputChunkBytes) return terminalRequest(jobId, action, body, connection);
+      // Keep the complete byte stream in one queue entry so later keystrokes or
+      // EOF cannot overtake any part of a paste, even after reopening the terminal.
+      let delivered;
+      for (let offset = 0; offset < bytes.length; offset += terminalInputChunkBytes) {
+        delivered = await terminalRequest(jobId, action, { ...body, dataBase64: btoa(bytes.slice(offset, offset + terminalInputChunkBytes)) }, connection);
+      }
+      return delivered;
+    });
     const pending = request.catch(() => undefined);
     terminalInputQueues.set(key, pending);
     void pending.then(() => { if (terminalInputQueues.get(key) === pending) terminalInputQueues.delete(key); });

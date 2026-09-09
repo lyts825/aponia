@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { SessionCheckpointStore } from "../src/core/checkpoints.js";
 import { PosixLoomService } from "../src/core/service.js";
@@ -148,4 +149,103 @@ test("checkpoint transactions enforce the entry quota across processes", { timeo
   await Promise.all([first.exited, second.exited]);
   assert.equal((await store.list()).length, 128);
   assert.equal((await readdir(store.directory)).length, 128, "Transaction lock files must not become checkpoint entries");
+});
+
+for (const phase of ["listing", "list-file", "restore-file"] as const) {
+  test(`checkpoint deletion waits for another process at the ${phase} read boundary`, { timeout: 15_000 }, async (context) => {
+    const { runtime, root } = await runtimeFixture(context);
+    const service = new PosixLoomService(runtime), store = new SessionCheckpointStore(service);
+    const saved = await store.save(service.createSession());
+    const reader = stateStoreWorker(context, {
+      root, dataRoot: runtime.config.dataRoot, kind: "checkpoints", checkpointId: saved.checkpointId,
+      action: phase === "restore-file" ? "restore" : "list",
+      pauseAfterListing: phase === "listing", pauseDuringRead: phase !== "listing",
+    });
+    await reader.waitFor(phase === "listing" ? "listed" : "reading");
+    let deleted = false;
+    const deletion = store.delete(saved.checkpointId).then(() => { deleted = true; });
+    void deletion.catch(() => undefined);
+    try {
+      await delay(100);
+      assert.equal(deleted, false, "Deleting must wait for the complete checkpoint read transaction");
+    } finally { reader.release(); }
+    const result = await reader.waitFor("result");
+    assert.equal(result.ok, true);
+    if (phase === "restore-file") assert.equal(result.label, "/workspace");
+    else assert.deepEqual(result.ids, [saved.checkpointId]);
+    await Promise.all([deletion, reader.exited]);
+    assert.deepEqual(await store.list(), []);
+  });
+}
+
+test("public checkpoint lists wait for a writing process without reentering its transaction", { timeout: 15_000 }, async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), store = new SessionCheckpointStore(service);
+  const saved = await store.save(service.createSession());
+  const writer = stateStoreWorker(context, { root, dataRoot: runtime.config.dataRoot, kind: "checkpoints", pauseAfterRead: true });
+  assert.equal((await writer.waitFor("read")).count, 1);
+  let finished = false;
+  const listed = store.list().finally(() => { finished = true; });
+  void listed.catch(() => undefined);
+  try {
+    await delay(100);
+    assert.equal(finished, false);
+  } finally { writer.release(); }
+  assert.equal((await writer.waitFor("result")).ok, true);
+  const entries = await listed;
+  assert.equal(entries.length, 2);
+  assert.ok(entries.some((entry) => entry.checkpointId === saved.checkpointId));
+  await writer.exited;
+});
+
+test("checkpoint lists remain valid while same-process deletions change the directory", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), store = new SessionCheckpointStore(service), sessionId = service.createSession();
+  const ids: string[] = [];
+  for (let index = 0; index < 20; index += 1) ids.push((await store.save(sessionId)).checkpointId);
+  await Promise.all([
+    (async () => { for (const id of ids) await store.delete(id); })(),
+    (async () => { for (let index = 0; index < 50; index += 1) await store.list(); })(),
+  ]);
+  assert.deepEqual(await store.list(), []);
+});
+
+test("missing checkpoint reads do not create storage directories or locks", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const store = new SessionCheckpointStore(new PosixLoomService(runtime));
+  assert.deepEqual(await store.list(), []);
+  await assert.rejects(store.restore(randomUUID()), { code: "CHECKPOINT_NOT_FOUND" });
+  assert.equal((await readdir(runtime.config.dataRoot)).includes("checkpoints"), false);
+  await mkdir(dirname(store.directory));
+  assert.deepEqual(await store.list(), []);
+  await assert.rejects(store.restore(randomUUID()), { code: "CHECKPOINT_NOT_FOUND" });
+  assert.deepEqual(await readdir(dirname(store.directory)), []);
+});
+
+test("checkpoints remain listable and restorable without permission to create transaction locks", async (context) => {
+  if (process.platform !== "win32" && process.getuid?.() === 0) { context.skip("Root bypasses directory write permissions"); return; }
+  const { runtime } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), store = new SessionCheckpointStore(service);
+  const saved = await store.save(service.createSession());
+  const directory = dirname(store.directory);
+  assert.equal(directory, join(runtime.config.dataRoot, "checkpoints"));
+  let restore: () => Promise<void>;
+  if (process.platform === "win32") {
+    const system32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const sid = execFileSync(join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).match(/S-1-(?:\d+-)+\d+/)?.[0];
+    assert.ok(sid);
+    const icacls = join(system32, "icacls.exe");
+    execFileSync(icacls, [directory, "/deny", `*${sid}:(WD,AD,DC)`], { windowsHide: true, stdio: "pipe" });
+    restore = async () => { execFileSync(icacls, [directory, "/remove:d", `*${sid}`], { windowsHide: true, stdio: "pipe" }); };
+  } else {
+    await chmod(directory, 0o555);
+    restore = () => chmod(directory, 0o700);
+  }
+  try {
+    assert.equal((await store.list())[0].checkpointId, saved.checkpointId);
+    assert.equal(service.sessionSnapshot(await store.restore(saved.checkpointId)).cwd, "/workspace");
+    await assert.rejects(store.delete(saved.checkpointId), (error: NodeJS.ErrnoException) => error.code === "EACCES" || error.code === "EPERM");
+    assert.deepEqual(await readdir(directory), [store.directory.slice(directory.length + 1)]);
+  } finally { await restore(); }
+  await store.delete(saved.checkpointId);
 });

@@ -73,6 +73,65 @@ for (const rejection of ["JOB_LIMIT_REACHED", "JOB_STORAGE_FULL"] as const) {
   });
 }
 
+test("HTTP job retries recover after another service releases its job store lock", async (context) => {
+  let calls = 0;
+  const plugin: RuntimePlugin = {
+    manifest: { id: "test.http-job-store-retry", version: "1.0.0", description: "Shared job store retry fixture", provides: [EXECUTION_BACKENDS.id] },
+    activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "test.store-retry", mode: "native", async execute() {
+      if (++calls > 1) throw new PosixLoomError("JOB_STORE_LOCKED", "Backend failed after a side effect");
+      return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+    } }, { priority: 10000 }); },
+  };
+  const { runtime } = await runtimeFixture(context, {}, [plugin]);
+  const owner = await startRemoteHttpServer(runtime, { port: 0 });
+  let server: Awaited<ReturnType<typeof startRemoteHttpServer>> | undefined;
+  try {
+    server = await startRemoteHttpServer(runtime, { port: 0 });
+    const locked = await fetch(owner.origin + "/api/v1/jobs");
+    assert.equal(locked.status, 200);
+    assert.deepEqual((await locked.json()).jobs, []);
+    const created = await fetch(server.origin + "/api/v1/sessions", { method: "POST", headers, body: "{}" });
+    const { sessionId } = await created.json();
+    const request = { sessionId, input: { kind: "argv", argv: ["node"] } };
+    const send = (key: string, body: unknown = request) => fetch(server!.origin + "/api/v1/jobs", { method: "POST", headers: { ...headers, "idempotency-key": key }, body: JSON.stringify(body) });
+    const readJob = async (id: string) => (await (await fetch(`${server!.origin}/api/v1/jobs/${id}`)).json()).job;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const rejected = await send("store-retry");
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.headers.get("idempotency-replayed"), null);
+      assert.equal((await rejected.json()).error.code, "JOB_STORE_LOCKED");
+    }
+    const conflict = await send("store-retry", { ...request, label: "changed request" });
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).error.code, "IDEMPOTENCY_CONFLICT");
+    assert.equal(calls, 0);
+    await owner.close();
+    const accepted = await send("store-retry");
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.headers.get("idempotency-replayed"), null);
+    const original = (await accepted.json()).job;
+    assert.equal((await until(() => readJob(original.jobId), done)).status, "completed");
+    const replay = await send("store-retry");
+    assert.equal(replay.status, 202);
+    assert.equal(replay.headers.get("idempotency-replayed"), "true");
+    assert.deepEqual((await replay.json()).job, original);
+    assert.equal(calls, 1);
+
+    // The same error code after acceptance belongs to a job and cannot reopen its key.
+    const failing = await send("admitted-failure");
+    assert.equal(failing.status, 202);
+    const submitted = (await failing.json()).job;
+    const failed = await until(() => readJob(submitted.jobId), done);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.error.code, "JOB_STORE_LOCKED");
+    const failedReplay = await send("admitted-failure");
+    assert.equal(failedReplay.status, 202);
+    assert.equal(failedReplay.headers.get("idempotency-replayed"), "true");
+    assert.deepEqual((await failedReplay.json()).job, submitted);
+    assert.equal(calls, 2);
+  } finally { await owner.close(); await server?.close(); }
+});
+
 test("HTTP jobs survive client disconnect, deduplicate submission, archive binary artifacts and resume output after restart", async (context) => {
   const { runtime } = await runtimeFixture(context);
   let server = await startRemoteHttpServer(runtime, { port: 0 });

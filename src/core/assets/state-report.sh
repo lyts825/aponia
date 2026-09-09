@@ -10,22 +10,35 @@ if [[ "${2:-cwd-env}" == isolated ]]; then
     builtin exit 240
   fi
 fi
-# Exported functions use Bash's BASH_FUNC_name%% environment metadata, not
-# session variables. Filter only those entries; the decoder still rejects all
-# other invalid environment names. NUL framing preserves multiline values.
-__posixloom_emit_environment() (
-  /usr/bin/env -0 | while IFS= builtin read -r -d '' __posixloom_entry; do
+# Serialize the same filtered snapshot for both byte counting and report output.
+__posixloom_emit_environment() {
+  if (( ${#__posixloom_environment[@]} )); then
+    builtin printf '%s\0' "${__posixloom_environment[@]}"
+  fi
+}
+# User functions may shadow ordinary command names. Explicit builtins/tool paths
+# also keep collection independent of user-defined read, mapfile, and printf.
+__posixloom_emit_report() (
+  # Capture before changing any options or assigning exported scalar temporaries.
+  # mapfile uses NUL framing without IFS splitting or tracing each environment
+  # value. Process substitution retains errexit in an exported SHELLOPTS value.
+  builtin local -a __posixloom_entries
+  __posixloom_entries=()
+  builtin mapfile -d '' -t __posixloom_entries < <(/usr/bin/env -0) || builtin return 1
+  builtin wait "$!" || builtin return 1
+  # These changes are private to this subshell; the snapshot still contains the
+  # user's original SHELLOPTS, including xtrace/allexport, when it was exported.
+  builtin set +x +a
+  builtin local -a __posixloom_environment
+  __posixloom_environment=()
+  builtin local __posixloom_entry
+  for __posixloom_entry in "${__posixloom_entries[@]}"; do
     case "${__posixloom_entry%%=*}" in
-      BASH_FUNC_*%%) ;;
-      *) builtin printf '%s\0' "$__posixloom_entry" || builtin return 1 ;;
+      # Functions are Bash metadata; the wrapper's code variable is not user state.
+      BASH_FUNC_*%%|__posixloom_command_code) ;;
+      *) __posixloom_environment+=("$__posixloom_entry") ;;
     esac
   done
-  [[ ${PIPESTATUS[0]} == 0 && ${PIPESTATUS[1]} == 0 ]]
-)
-# User functions may shadow ordinary command names. Collect in a subshell with
-# explicit builtins/tool paths. Check pipeline statuses without changing shell
-# options, which may themselves be exported through SHELLOPTS.
-__posixloom_emit_report() (
   builtin local __posixloom_code="$1"
   builtin local __posixloom_cwd64 __posixloom_env_bytes
   __posixloom_cwd64="$(

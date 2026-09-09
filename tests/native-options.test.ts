@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+import { PosixLoomService } from "../src/core/service.js";
+import { runtimeFixture } from "./helpers/runtime-fixture.js";
+
+test("native ripgrep searches path-like patterns after separate option values", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  if ((await service.explain({ kind: "argv", sessionId, argv: ["rg", "--version"] })).backend !== "native") {
+    context.skip("Native ripgrep is unavailable"); return;
+  }
+  await writeFile(join(root, "input.txt"), "literal /workspace marker\n");
+  for (const options of [[], ["--color", "never"], ["--color=never"], ["--engine", "auto", "--color", "never"]]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv: ["rg", ...options, "/workspace", "/workspace/input.txt"] });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.equal(completion.stdout.toString().trim(), "literal /workspace marker");
+  }
+});
+
+test("native node executes virtual scripts after separate condition values", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  await writeFile(join(root, "app.cjs"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
+  for (const options of [[], ["--conditions", "development"], ["--conditions=development"], ["-C", "development", "--unhandled-rejections", "strict"]]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv: ["node", ...options, "/workspace/app.cjs", "/workspace/argument"] });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.deepEqual(JSON.parse(completion.stdout.toString()), ["/workspace/argument"]);
+  }
+});
+
+test("native node preserves virtual env-file support for inline commands", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  await writeFile(join(root, "options.env"), "POSIXLOOM_OPTION_FIXTURE=loaded\n");
+  const completion = await service.execute({ kind: "argv", sessionId, argv: ["node", "--conditions", "development", "--env-file", "/workspace/options.env", "-p", "process.env.POSIXLOOM_OPTION_FIXTURE"] });
+  assert.equal(completion.backend, "native");
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.stdout.toString().trim(), "loaded");
+});

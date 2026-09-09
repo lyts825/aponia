@@ -325,12 +325,12 @@ export class JobManager {
     }
   }
 
-  private persist(job: StoredJob): void {
+  private persist(job: StoredJob, plannedReclamation = 0): void {
     const bytes = Buffer.from(JSON.stringify(job.record));
     if (bytes.length > MAX_METADATA_BYTES) fail("JOB_STORAGE_FULL", "Job metadata exceeds its limit");
     const delta = bytes.length - job.metadataBytes;
     const reservationUsed = Math.min(job.reserve, Math.max(0, delta));
-    if (this.totalBytes + delta - reservationUsed > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Job storage quota was reached");
+    if (this.totalBytes + delta - reservationUsed - plannedReclamation > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Job storage quota was reached");
     const directory = this.jobDirectory(job.record.jobId);
     noLinks(directory);
     const temporary = join(directory, `${randomUUID()}.tmp`);
@@ -438,19 +438,25 @@ export class JobManager {
     const reserve = 4096 + steps.length * 2048 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
     const reclaimedBytes = evictions.reduce((bytes, job) => bytes + job.diskBytes + job.reserve, 0);
     if (metadataBytes + reserve > MAX_METADATA_BYTES || this.totalBytes - reclaimedBytes + metadataBytes + reserve > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Insufficient space to retain this job and its final result");
-    for (const job of evictions) this.remove(job);
     const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map() };
     const directory = this.jobDirectory(record.jobId);
-    mkdirSync(join(directory, "artifacts"), { recursive: true, mode: 0o700 });
     this.totalBytes += reserve;
     try {
+      mkdirSync(join(directory, "artifacts"), { recursive: true, mode: 0o700 });
       writeFileSync(join(directory, "output.ndjson"), "", { flag: "wx", mode: 0o600 });
-      // Initial metadata is accounted separately from the final-result reservation.
+      // Keep the old history until every initial file is in place. This brief,
+      // synchronous staging phase may use its planned reclamation as quota credit.
       job.reserve = 0;
-      this.persist(job);
+      this.persist(job, reclaimedBytes);
       job.reserve = reserve;
+      for (const retained of evictions) this.remove(retained);
       this.jobs.set(record.jobId, job);
-    } catch (error) { this.totalBytes -= reserve + job.diskBytes; this.removeDirectory(directory); throw error; }
+    } catch (error) {
+      this.totalBytes -= reserve + job.diskBytes;
+      job.interactive?.terminate();
+      if (existsSync(directory)) this.removeDirectory(directory);
+      throw error;
+    }
     const submitted = clone(record);
     // withLease enters synchronously, keeping the session alive before submit resolves.
     job.done = this.service.sessions.withLease(record.sessionId, async () => {

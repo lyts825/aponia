@@ -487,6 +487,90 @@ test("a rejected replacement preserves the retained record, log and artifacts", 
   } finally { await restored.close(); }
 });
 
+for (const failure of ["directory", "log", "metadata-write", "metadata-rename"] as const) {
+  test(`replacement ${failure} failure preserves durable history and permits a correctly accounted retry`, () => {
+    const source = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { basename, dirname, join } from 'node:path';
+      import { JobManager } from ${JSON.stringify(new URL("../src/core/jobs.js", import.meta.url).href)};
+      import { PosixLoomService } from ${JSON.stringify(new URL("../src/core/service.js", import.meta.url).href)};
+      import { runtimeFixture } from ${JSON.stringify(new URL("./helpers/runtime-fixture.js", import.meta.url).href)};
+      const cleanup = [], originalMkdir = fs.mkdirSync, originalWrite = fs.writeFileSync, originalRename = fs.renameSync;
+      const failure = ${JSON.stringify(failure)}, options = {maxJobs:1,maxTotalBytes:30000};
+      let manager, service, injected = false;
+      const restore = () => { fs.mkdirSync = originalMkdir; fs.writeFileSync = originalWrite; fs.renameSync = originalRename; syncBuiltinESMExports(); };
+      try {
+        const {runtime, root} = await runtimeFixture({after(fn){cleanup.push(fn);}});
+        service = new PosixLoomService(runtime);
+        manager = await JobManager.create(service, options);
+        const sessionId = service.createSession();
+        const first = await manager.submit({sessionId, artifacts:['/workspace/report.txt'], steps:[{id:'first',input:{kind:'argv',argv:['node','-e','console.log("x".repeat(11000));require("fs").writeFileSync("report.txt","retained artifact")']}}]});
+        const saved = await manager.wait(first.jobId);
+        assert.equal(saved.status, 'completed');
+        const oldDirectory = join(manager.directory, first.jobId);
+        const record = fs.readFileSync(join(oldDirectory, 'record.json'));
+        const log = await manager.readArtifact(first.jobId, 'output');
+        const artifactId = saved.artifacts.find(item => item.virtualPath === '/workspace/report.txt').artifactId;
+        const artifact = await manager.readArtifact(first.jobId, artifactId);
+        const events = await manager.events(first.jobId);
+        const beforeBytes = manager.totalBytes;
+        const marker = join(root, 'replacement.txt');
+        const replacement = {sessionId,steps:[{id:'replacement',input:{kind:'argv',argv:['node','-e','/*' + 'x'.repeat(15000) + '*/require("fs").appendFileSync("replacement.txt","once")']}}]};
+        assert.ok(beforeBytes + Buffer.byteLength(JSON.stringify(replacement)) > options.maxTotalBytes, 'Retry must require the planned eviction quota credit');
+        await manager.close(); manager = await JobManager.create(service, options);
+        const isNew = path => String(path).startsWith(manager.directory) && !String(path).startsWith(oldDirectory);
+        const fail = () => { injected = true; throw Object.assign(new Error('Injected initialization ENOSPC at ' + failure), {code:'ENOSPC'}); };
+        fs.mkdirSync = (path, ...args) => {
+          const result = originalMkdir(path, ...args);
+          if (failure === 'directory' && isNew(path) && basename(String(path)) === 'artifacts') fail();
+          return result;
+        };
+        fs.writeFileSync = (path, data, ...args) => {
+          if (isNew(path) && failure === 'log' && basename(String(path)) === 'output.ndjson') fail();
+          if (isNew(path) && failure === 'metadata-write' && String(path).endsWith('.tmp')) {
+            originalWrite(path, Buffer.from(data).subarray(0, 16), ...args); fail();
+          }
+          return originalWrite(path, data, ...args);
+        };
+        fs.renameSync = (from, to) => {
+          if (isNew(to) && failure === 'metadata-rename' && basename(String(to)) === 'record.json') fail();
+          return originalRename(from, to);
+        };
+        syncBuiltinESMExports();
+        await assert.rejects(manager.submit(replacement), {code:'ENOSPC',message:'Injected initialization ENOSPC at ' + failure});
+        restore();
+        assert.equal(injected, true);
+        assert.equal(fs.existsSync(marker), false);
+        assert.equal(manager.totalBytes, beforeBytes);
+        assert.deepEqual(manager.list(), [saved]);
+        assert.deepEqual(fs.readdirSync(manager.directory).sort(), ['.lock', first.jobId].sort(), 'No rejected replacement directory or metadata remains');
+        assert.deepEqual(fs.readFileSync(join(oldDirectory, 'record.json')), record);
+        assert.deepEqual(await manager.events(first.jobId), events);
+        assert.deepEqual(await manager.readArtifact(first.jobId, 'output'), log);
+        assert.deepEqual(await manager.readArtifact(first.jobId, artifactId), artifact);
+        await manager.close(); manager = await JobManager.create(service, options);
+        assert.deepEqual(manager.get(first.jobId), saved);
+        assert.deepEqual(await manager.readArtifact(first.jobId, 'output'), log);
+        assert.deepEqual(await manager.readArtifact(first.jobId, artifactId), artifact);
+        assert.equal(manager.totalBytes, beforeBytes);
+        const accepted = await manager.submit(replacement);
+        assert.equal((await manager.wait(accepted.jobId)).status, 'completed');
+        assert.equal(fs.readFileSync(marker, 'utf8'), 'once');
+        assert.equal(fs.existsSync(oldDirectory), false);
+        assert.deepEqual(manager.list().map(job => job.jobId), [accepted.jobId]);
+        const directory = join(manager.directory, accepted.jobId);
+        assert.equal(manager.totalBytes, fs.statSync(join(directory, 'record.json')).size + fs.statSync(join(directory, 'output.ndjson')).size);
+      } finally {
+        restore(); await manager?.close(); await service?.flushTraces(); for (const fn of cleanup.reverse()) await fn();
+      }
+    `;
+    const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8", timeout: 15_000, windowsHide: true });
+    assert.equal(probe.status, 0, probe.stderr || String(probe.error));
+  });
+}
+
 test("an accepted replacement can use the storage released by its planned eviction", async (context) => {
   const { manager, sessionId } = await fixture(context, { maxJobs: 1, maxTotalBytes: 20_000 });
   const first = await manager.submit({ sessionId, steps: [nodeStep("print", 'process.stdout.write("x".repeat(7000))')] });

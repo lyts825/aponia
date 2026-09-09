@@ -240,13 +240,22 @@ async function ensureSession(replace = false) {
   } finally { finishSessionChange(version); }
 }
 
+let cwdEditVersion = 0;
+let cwdDirty = false;
+function setCommandCwd(value, dirty = false) {
+  elements.cwdInput.value = value;
+  cwdDirty = dirty;
+  cwdEditVersion += 1;
+}
+
 async function refreshSession() {
   if (!state.sessionId) return;
   const id = state.sessionId;
   const version = state.sessionVersion;
+  const editVersion = cwdEditVersion;
   try {
     const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`);
-    if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId) adoptSession({ ...payload, sessionId: id });
+    if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId) adoptSession({ ...payload, sessionId: id }, true, !cwdDirty && editVersion === cwdEditVersion);
   } catch (error) {
     if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId && error instanceof ApiError && error.status === 404) await ensureSession(true);
   }
@@ -256,13 +265,13 @@ function persistSessions() {
   try { sessionStorage.setItem(storageKey(state.apiBaseUrl), JSON.stringify({ sessions: state.sessions, selected: state.sessionId })); } catch { /* Private storage may be unavailable. */ }
 }
 
-function adoptSession(payload, select = true) {
+function adoptSession(payload, select = true, updateCwd = select) {
   const remembered = rememberSession({ sessions: state.sessions }, payload);
   state.sessions = remembered.sessions;
   if (select || !state.sessionId) state.sessionId = remembered.selected;
   elements.sessionLabel.textContent = state.sessionId;
   elements.sessionLabel.title = state.sessionId;
-  if (select) elements.cwdInput.value = payload.state?.cwd || payload.cwd || "/workspace";
+  if (updateCwd) setCommandCwd(payload.state?.cwd || payload.cwd || "/workspace");
   elements.sessionSelect.replaceChildren();
   for (const item of state.sessions) {
     const option = createElement("option", "", `${item.cwd} · ${item.sessionId.slice(0, 12)}`);
@@ -472,6 +481,7 @@ async function runCommand() {
   setExecuting(state.executing);
   try {
     const { stream: _stream, ...body } = commandRequest();
+    const editVersion = cwdEditVersion;
     const timeout = elements.timeoutInput.value.trim();
     if (timeout && (!Number.isSafeInteger(Number(timeout)) || Number(timeout) < 1)) throw new Error("超时需要填写正整数毫秒。");
     const artifacts = elements.artifactPaths.value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
@@ -480,7 +490,12 @@ async function runCommand() {
     const version = state.sessionVersion;
     elements.runButton.disabled = true;
     const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ ...body, sessionId, ...(timeout ? { timeoutMs: Number(timeout) } : {}), ...(artifacts.length ? { artifacts } : {}), ...(elements.interactiveMode.checked ? { terminal: { columns: 100, rows: 24 } } : {}) }) });
-    if (version === state.sessionVersion) await selectJob(payload.job?.jobId || payload.jobId);
+    if (version === state.sessionVersion) {
+      // An accepted command consumes this draft. Later edits remain independent,
+      // while the completed command may update an untouched cwd (for example cd).
+      if (editVersion === cwdEditVersion) { cwdDirty = false; cwdEditVersion += 1; }
+      await selectJob(payload.job?.jobId || payload.jobId);
+    }
     else { setExecuting(activeJob(state.selectedJob)); toast("任务已在原会话启动，可在全部会话历史中查看。"); }
     await loadJobs();
   } catch (error) {
@@ -617,7 +632,7 @@ function loadHistoryCommand(step, job) {
   if (!input) return;
   setMode(input.kind);
   elements.commandInput.value = input.kind === "text" ? input.raw : JSON.stringify(input.argv, null, 2);
-  if (request.cwd) elements.cwdInput.value = request.cwd;
+  if (request.cwd) setCommandCwd(request.cwd, true);
   elements.interactiveMode.checked = Boolean(job.terminal || request.terminal);
   elements.timeoutInput.value = request.timeoutMs || "";
   elements.artifactPaths.value = "";
@@ -993,7 +1008,7 @@ function commandLabel(command) {
 function usePluginCommand(command) {
   setMode(command.input.kind);
   elements.commandInput.value = command.input.kind === "text" ? command.input.raw : JSON.stringify(command.input.argv, null, 2);
-  if (command.cwd) elements.cwdInput.value = command.cwd;
+  if (command.cwd) setCommandCwd(command.cwd, true);
   navigate("console");
   elements.commandInput.focus();
   toast(`已载入“${command.title}”，确认后再执行。`);
@@ -1140,6 +1155,7 @@ function bindEvents() {
     renderPlugins();
   }));
   elements.runButton.addEventListener("click", () => void runCommand());
+  elements.cwdInput.addEventListener("input", () => { cwdDirty = true; cwdEditVersion += 1; });
   elements.explainButton.addEventListener("click", () => void explainCommand());
   elements.cancelButton.addEventListener("click", () => {
     if (!state.selectedJob) return;

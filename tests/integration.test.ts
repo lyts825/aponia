@@ -5,7 +5,7 @@ import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { RuntimeManager } from "../src/core/runtime.js";
-import { PosixLoomService } from "../src/core/service.js";
+import { PosixLoomService, quotePosix } from "../src/core/service.js";
 import { buildNativeEnv } from "../src/core/env.js";
 import { InteractiveProcessController } from "../src/core/process.js";
 import { runtimeFixture } from "./helpers/runtime-fixture.js";
@@ -101,7 +101,7 @@ test("Shell reports use runtime tools while preserving the user's command functi
   const completion = await service.execute({ sessionId, raw: [
     "pwd() { builtin printf '/tmp\\n'; }; printf() { builtin printf 'user:%s\\n' \"$*\"; }",
     "env() { return 99; }; tr() { return 99; }; base64() { return 99; }; wc() { return 99; }",
-    "source() { return 99; }; local() { return 99; }; read() { return 99; }; set() { return 99; }; exit() { return 99; }",
+    "source() { return 99; }; local() { return 99; }; read() { return 99; }; mapfile() { return 99; }; wait() { return 99; }; set() { return 99; }; exit() { return 99; }",
     "builtin pwd -P; printf visible; export POSIXLOOM_REPORT_VALUE=kept",
   ].join("\n") });
   assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
@@ -112,6 +112,66 @@ test("Shell reports use runtime tools while preserving the user's command functi
   const next = await service.execute({ sessionId, raw: "builtin pwd -P; printf '%s\\n' \"$POSIXLOOM_REPORT_VALUE\"" });
   assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
   assert.equal(next.stdout.toString(), "/workspace\nkept\n");
+});
+
+test("Shell xtrace preserves user traces without exposing collected environment values", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const secret = "private-state-report-sentinel-4c29";
+  service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { POSIXLOOM_PRIVATE_VALUE: secret }, removeEnv: [] }, "cwd-env");
+  const streamed: Buffer[] = [];
+  const completion = await service.execute({ sessionId, raw: "set -x; true" }, { onOutput(event) { streamed.push(event.data); } });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  assert.match(completion.stderr.toString(), /\+ true/);
+  assert.equal(completion.stdout.includes(Buffer.from(secret)), false);
+  assert.equal(completion.stderr.includes(Buffer.from(secret)), false);
+  assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false);
+  assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_PRIVATE_VALUE, secret);
+});
+
+test("Shell reports preserve exact environment values when IFS is readonly", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), value = "  首行\t=value\nnext line  \t\n";
+  for (const separator of [" ", "\n\t", "="]) {
+    const sessionId = service.createSession();
+    const completion = await service.execute({ sessionId, raw: `readonly IFS=${quotePosix(separator)}; export POSIXLOOM_IFS_VALUE=${quotePosix(value)}; builtin printf '%s' "$POSIXLOOM_IFS_VALUE"` });
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.equal(completion.stdout.toString(), value);
+    assert.equal(completion.stderr.toString(), "");
+    assert.equal(completion.state.kind, "committed", inspect(completion.state));
+    assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_IFS_VALUE, value);
+    const next = await service.execute({ kind: "argv", sessionId, argv: ["node", "-p", "JSON.stringify(process.env.POSIXLOOM_IFS_VALUE)"] });
+    assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+    assert.equal(JSON.parse(next.stdout.toString()), value);
+  }
+});
+
+test("Shell uses one environment snapshot while retaining exported shell options", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime);
+  for (const options of ["-a", "-eu", "-axu"]) {
+    const sessionId = service.createSession();
+    const completion = await service.execute({ sessionId, raw: [
+      `set ${options}; shopt -s lastpipe; export SHELLOPTS BASHOPTS`,
+      "POSIXLOOM_OPTION_VALUE=kept; export POSIXLOOM_OPTION_VALUE",
+      "builtin printf '%s\\n%s\\n' \"$SHELLOPTS\" \"$BASHOPTS\"",
+    ].join("\n") });
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.equal(completion.state.kind, "committed", inspect(completion.state));
+    const [shellopts, bashopts] = completion.stdout.toString().trim().split("\n");
+    const snapshot = service.sessionSnapshot(sessionId);
+    assert.equal(snapshot.exportedEnv.POSIXLOOM_OPTION_VALUE, "kept");
+    assert.equal(snapshot.exportedEnv.SHELLOPTS, shellopts);
+    assert.equal(snapshot.exportedEnv.BASHOPTS, bashopts);
+    assert.deepEqual(Object.keys(snapshot.exportedEnv).filter((key) => key.startsWith("__POSIXLOOM_")), []);
+    const next = await service.execute({ kind: "argv", sessionId, argv: ["node", "-p", "JSON.stringify([process.env.POSIXLOOM_OPTION_VALUE,process.env.SHELLOPTS,process.env.BASHOPTS])"] });
+    assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+    assert.deepEqual(JSON.parse(next.stdout.toString()), ["kept", shellopts, bashopts]);
+  }
 });
 
 test("Shell keeps top-level and sourced declare/typeset exports at script scope", async (context) => {

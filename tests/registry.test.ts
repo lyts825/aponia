@@ -95,3 +95,49 @@ test("node translates an entrypoint after options without rewriting script argum
   assert.equal(stdin.adapter.argv[2], "/workspace/stdin-argument");
   assert.deepEqual(stdin.adapter.decisions, []);
 });
+
+test("ripgrep consumes separate option values before locating a path-like pattern", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "rg" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  for (const options of [
+    ["--color", "never"], ["--colors", "match:fg:red"], ["--engine", "auto"], ["-d", "3"],
+    ["--iglob", "/workspace/*.txt"], ["--context-separator", "/workspace/separator"],
+    ["--color=never"], ["--color", "never", "--"],
+  ]) {
+    const argv = ["rg", ...options, "/workspace", "/workspace/input.txt"];
+    const resolved = registry.resolve("rg", argv, runtime.snapshot, runtime.mountTable, gate);
+    assert.ok(resolved);
+    assert.deepEqual(resolved.adapter.argv, [...argv.slice(0, -1), join(runtime.config.workspace, "input.txt")]);
+    assert.deepEqual(resolved.adapter.decisions.map((decision) => decision.argumentIndex), [argv.length - 1]);
+  }
+});
+
+test("node consumes required option values and preserves arguments after the entrypoint", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  for (const options of [
+    ["--conditions", "development"], ["-C", "development"], ["--title", "/workspace/title"],
+    ["--unhandled-rejections", "strict"], ["--max-old-space-size", "128"], ["--conditions=development"],
+    ["--inspect"], ["--conditions", "development", "--"],
+  ]) {
+    const argv = ["node", ...options, "/workspace/app.cjs", "/workspace/argument", "--conditions", "/workspace/script-condition"];
+    const resolved = runtime.registry.resolve("node", argv, runtime.snapshot, runtime.mountTable, gate);
+    assert.ok(resolved);
+    const expected = [...argv];
+    expected[options.length + 1] = join(runtime.config.workspace, "app.cjs");
+    assert.deepEqual(resolved.adapter.argv, expected);
+    assert.deepEqual(resolved.adapter.decisions.map((decision) => decision.argumentIndex), [options.length + 1]);
+  }
+  for (const options of [["--eval", "console.log('ok')"], ["--run", "build"], ["--run=build"]]) {
+    const argv = ["node", ...options, "/workspace/argument"];
+    const resolved = runtime.registry.resolve("node", argv, runtime.snapshot, runtime.mountTable, gate);
+    assert.ok(resolved);
+    assert.deepEqual(resolved.adapter.argv, argv);
+    assert.deepEqual(resolved.adapter.decisions, []);
+  }
+});

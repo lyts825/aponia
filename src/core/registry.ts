@@ -112,8 +112,10 @@ function rgAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapter
   // 会"吞掉"下一个 token 作为值的选项集合（上下文行数、glob、线程数、编码等），这些值不是路径。
   const valueOptions = new Set([
     "-A", "--after-context", "-B", "--before-context", "-C", "--context", "-E", "--encoding", "-M", "--max-columns", "-m", "--max-count",
-    "--max-depth", "--max-filesize", "--path-separator", "--pre", "--pre-glob", "--regex-size-limit", "--sort", "--sortr", "--type-add", "--type-clear",
-    "-g", "--glob", "-j", "--threads", "-r", "--replace", "-t", "--type", "-T", "--type-not",
+    "-d", "--max-depth", "--max-filesize", "--path-separator", "--pre", "--pre-glob", "--regex-size-limit", "--sort", "--sortr", "--type-add", "--type-clear",
+    "-g", "--glob", "--iglob", "-j", "--threads", "-r", "--replace", "-t", "--type", "-T", "--type-not",
+    "--color", "--colors", "--context-separator", "--dfa-size-limit", "--engine", "--field-context-separator", "--field-match-separator",
+    "--generate", "--hostname-bin", "--hyperlink-format",
   ]);
   // 值为路径的选项（pattern 来源文件 / 忽略规则文件），其值需要做路径翻译。
   const pathValueOptions = new Set(["-f", "--file", "--ignore-file"]);
@@ -180,7 +182,19 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
   const output = [...argv];
   const decisions: PathDecision[] = [];
   const moduleOptions = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader"]);
-  const inlineCodeOptions = new Set(["-e", "--eval", "-p", "--print"]);
+  const inlineCodeOptions = new Set(["-e", "--eval", "-p", "--print", "--run"]);
+  // Scalar option values are not entrypoints. Path-valued options retain their
+  // existing path handling; optional --inspect values require an equals sign.
+  const valueOptions = new Set([
+    "-C", "--conditions", "--cpu-prof-interval", "--disable-proto", "--disable-warning", "--dns-result-order", "--experimental-default-type",
+    "--heap-prof-interval", "--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--input-type",
+    "--debug-port", "--inspect-port", "--inspect-publish-uid", "--max-http-header-size",
+    "--max-old-space-size", "--max-old-space-size-percentage", "--max-semi-space-size", "--network-family-autoselection-attempt-timeout",
+    "--policy-integrity", "--report-signal", "--secure-heap", "--secure-heap-min", "--stack-size", "--test-concurrency", "--test-coverage-branches",
+    "--test-coverage-functions", "--test-coverage-lines", "--experimental-test-isolation", "--test-isolation",
+    "--test-name-pattern", "--test-shard", "--test-skip-pattern", "--test-timeout", "--title", "--tls-cipher-list", "--trace-event-categories",
+    "--trace-require-module", "--unhandled-rejections", "--use-largepages", "--v8-pool-size", "--watch-kill-signal",
+  ]);
   let afterSeparator = false;
   let entrypointSeen = false;
 
@@ -221,7 +235,7 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
       continue;
     }
 
-    // eval/print 的下一个 token 是代码而不是脚本路径；组合形式同样终止入口搜索。
+    // eval/print/run 的下一个 token 是代码或 npm script 名称；组合形式同样终止入口搜索。
     if (!afterSeparator && inlineCodeOptions.has(token)) {
       entrypointSeen = true;
       index += 1;
@@ -232,6 +246,7 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
       continue;
     }
     if (!afterSeparator && token === "-") { entrypointSeen = true; continue; }
+    if (!afterSeparator && valueOptions.has(token)) { index += 1; continue; }
     if (!afterSeparator && token.startsWith("-")) continue;
 
     // 第一个非选项 token 是脚本入口（相对入口无需翻译，但仍会结束入口搜索）。

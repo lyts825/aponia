@@ -1194,4 +1194,86 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       for (const screen of terminals) screen.dispose();
     }
   });
+  await context.test("background session refresh preserves cwd drafts while submitted and explicitly selected cwd can update", async () => {
+    const createSession = async () => {
+      const previous = node("sessionSelect").value;
+      node("newSessionButton").fire("click");
+      await until(() => node("sessionSelect").value !== previous && !node("runButton").disabled);
+      return node("sessionSelect").value;
+    };
+    const explicitSession = await createSession();
+    liveSessions.set(explicitSession, "/workspace/explicit-session");
+    const sessionId = await createSession();
+    const held: Array<RequestDelay> = [];
+    const holdRefresh = () => {
+      const delay = { path: `/api/v1/sessions/${sessionId}`, method: "GET", entered: deferred(), release: deferred() };
+      held.push(delay);
+      requestDelay = delay;
+      return delay;
+    };
+    const releaseRefresh = async (delay: RequestDelay) => {
+      delay.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const edit = (value: string) => { node("cwdInput").value = value; node("cwdInput").fire("input"); };
+    const submissions = () => requests.filter((request) => request.path === "/api/v1/jobs" && request.method === "POST");
+    const reopen = () => node("jobList").children.find((row) => row.children[0]?.textContent.includes("test job"))!.children[0].fire("click");
+    node("interactiveMode").checked = false;
+    node("commandInput").value = "echo cwd draft";
+    try {
+      const completing = holdRefresh();
+      node("runButton").fire("click");
+      await completing.entered.promise;
+      await until(() => !node("runButton").disabled);
+      edit("/workspace/next-command");
+      await releaseRefresh(completing);
+      assert.equal(node("cwdInput").value, "/workspace/next-command", "An edit made during the completion refresh survives");
+
+      const laterRefresh = holdRefresh();
+      reopen();
+      await laterRefresh.entered.promise;
+      await releaseRefresh(laterRefresh);
+      assert.equal(node("cwdInput").value, "/workspace/next-command", "A draft also survives refreshes started after the edit");
+      liveSessions.set(sessionId, "/workspace/after-command");
+      node("runButton").fire("click");
+      await until(() => node("cwdInput").value === "/workspace/after-command" && !node("runButton").disabled);
+      assert.equal(submissions().at(-1)!.body.cwd, "/workspace/next-command", "The next actual job uses the preserved draft");
+
+      const submission = { path: "/api/v1/jobs", method: "POST", entered: deferred(), release: deferred() };
+      held.push(submission);
+      requestDelay = submission;
+      edit("/workspace/submitted");
+      node("runButton").fire("click");
+      await submission.entered.promise;
+      edit("/workspace/edited-during-submit");
+      liveSessions.set(sessionId, "/workspace/server-after-submit");
+      submission.release.resolve();
+      await until(() => node("sessionSelect").children.some((option) => option.value === sessionId && option.textContent.includes("/workspace/server-after-submit")) && !node("runButton").disabled);
+      assert.equal(submissions().at(-1)!.body.cwd, "/workspace/submitted");
+      assert.equal(node("cwdInput").value, "/workspace/edited-during-submit", "Accepting an older submission does not consume a later cwd edit");
+
+      // Loading a historical command changes cwd programmatically, without an
+      // input event, and must receive the same protection as a typed draft.
+      (storedJob!.steps as Array<Record<string, unknown>>)[0].cwd = "/workspace/from-history";
+      const historyRefresh = holdRefresh();
+      reopen();
+      await historyRefresh.entered.promise;
+      node("jobSteps").children[0].children[2].fire("click");
+      await releaseRefresh(historyRefresh);
+      assert.equal(node("cwdInput").value, "/workspace/from-history");
+      const count = submissions().length;
+      node("runButton").fire("click");
+      await until(() => submissions().length === count + 1 && !node("runButton").disabled);
+      assert.equal(submissions().at(-1)!.body.cwd, "/workspace/from-history");
+
+      edit("/workspace/unsubmitted");
+      node("sessionSelect").value = explicitSession;
+      node("sessionSelect").fire("change");
+      await until(() => node("sessionLabel").textContent === explicitSession && !node("runButton").disabled);
+      assert.equal(node("cwdInput").value, "/workspace/explicit-session", "An explicit session selection replaces the previous session's cwd draft");
+    } finally {
+      for (const delay of held) delay.release.resolve();
+      requestDelay = undefined;
+    }
+  });
 });

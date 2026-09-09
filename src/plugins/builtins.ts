@@ -200,6 +200,7 @@ const shellBackend: ExecutionBackend = {
         maxReportBytes: runtime.config.runtime.process.maxReportBytes,
         onOutput,
         terminal: plan.terminal,
+        terminalEof: plan.terminal ? "posix" : undefined,
         interactive,
       });
     } finally {

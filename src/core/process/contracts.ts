@@ -40,6 +40,8 @@ export interface ProcessRunOptions {
   onOutput?: (event: ProcessOutputEvent) => void | Promise<void>;
   /** 伪终端初始大小；必须提供 Native Host，且不能与 reportFd 同时使用。 */
   terminal?: TerminalSize;
+  /** EOF convention for a terminal: Windows Ctrl+Z by default, POSIX Ctrl+D for MSYS shells. */
+  terminalEof?: "windows" | "posix";
   /** 运行期标准输入/EOF/窗口大小控制通道。 */
   interactive?: InteractiveProcessController;
 }

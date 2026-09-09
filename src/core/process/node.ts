@@ -11,6 +11,27 @@ import type { Readable } from "node:stream";
 import { pipeReadable } from "./output.js";
 import { reportTooLarge } from "./report.js";
 
+/** /F already forces termination; its tree enumeration must finish before killing the parent. */
+function terminateWindowsTree(child: ChildProcessWithoutNullStreams): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let deadline: NodeJS.Timeout | undefined;
+    const complete = (success: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (!success) child.kill("SIGKILL");
+      resolve(success);
+    };
+    try {
+      const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      killer.once("error", () => complete(false));
+      killer.once("close", (code) => complete(code === 0));
+      deadline = setTimeout(() => { killer.kill(); complete(false); }, 5000);
+    } catch { complete(false); }
+  });
+}
+
 /**
  * Node 回退执行路径：直接用 node:child_process 启动目标程序。
  *
@@ -55,6 +76,7 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
     let forced: CommandOutcome | undefined;
     let inputFailure: unknown;
     let graceTimer: NodeJS.Timeout | undefined;
+    let treeTermination: Promise<boolean> | undefined;
     const outputForwarder = new ProcessOutputForwarder(
       options.onOutput,
       () => {
@@ -75,11 +97,14 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       options.signal?.removeEventListener("abort", abort);
-      void outputForwarder.drain(options.outputDrainTimeoutMs ?? DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS).then(() => {
+      void Promise.resolve(treeTermination).then(async (treeStopped) => {
+        await outputForwarder.drain(options.outputDrainTimeoutMs ?? DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS);
         const report = readAndRemoveReport(options.reportPath, Buffer.concat(reportChunks), maximumReportBytes, reportFailure);
         const processOutcome = inputFailure && outcome.kind === "exited"
           ? { kind: "crashed" as const, errorCode: "INPUT_WRITE_FAILED" }
-          : outcome;
+          : treeStopped === false && outcome.kind !== "crashed"
+            ? { kind: "crashed" as const, errorCode: "PROCESS_TREE_TERMINATION_FAILED" }
+            : outcome;
         const finalOutcome = outputForwarder.failed
           ? { kind: "crashed" as const, errorCode: "OUTPUT_SINK_FAILED" }
           : report.error
@@ -93,12 +118,18 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
     const terminate = (outcome: CommandOutcome): void => {
       if (finished || forced) return;
       forced = outcome;
-      // Windows：/T 递归终止整棵进程树、/F 强制（child.kill 杀不掉孙进程）；
-      // taskkill 自身启动失败时退回 child.kill()，至少杀掉直接子进程。
+      // Windows /F has no graceful phase. Wait for taskkill even when grace=0;
+      // killing its target sooner prevents it from discovering descendants.
       if (process.platform === "win32" && child.pid) {
-        const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-        killer.once("error", () => child.kill());
-      } else child.kill("SIGTERM");
+        treeTermination = terminateWindowsTree(child);
+        void treeTermination.then(() => {
+          if (finished) return;
+          // Bound close-event/pipe teardown after the tree operation itself settled.
+          graceTimer = setTimeout(() => { child.kill("SIGKILL"); finish(outcome); }, 5000);
+        });
+        return;
+      }
+      child.kill("SIGTERM");
       // 宽限期兜底：SIGKILL 无法被进程捕获/忽略，之后按首次终止原因收场。
       graceTimer = setTimeout(() => {
         child.kill("SIGKILL");

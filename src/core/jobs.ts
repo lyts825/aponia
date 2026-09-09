@@ -102,6 +102,8 @@ interface StoredJob {
   interactive?: InteractiveProcessController;
   done?: Promise<JobRecord>;
   logHash: ReturnType<typeof createHash>;
+  /** A failed tail rollback must complete before another log record is appended. */
+  logRepair?: { error: unknown };
   /** Sparse byte offsets keep reconnect reads independent of prior log volume. */
   logOffsets: Map<number, number>;
 }
@@ -353,11 +355,33 @@ export class JobManager {
       job.record.truncated = true;
       fail("JOB_STORAGE_FULL", "Job output reached the total storage quota");
     }
-    const fd = secureFile(join(this.jobDirectory(job.record.jobId), "output.ndjson"), constants.O_WRONLY | constants.O_APPEND);
+    // Windows append-only handles cannot truncate. The exclusive store owner
+    // serializes these synchronous writes at the committed end of the log.
+    const fd = secureFile(join(this.jobDirectory(job.record.jobId), "output.ndjson"), constants.O_RDWR);
+    let failed = false;
     try {
+      if (job.logRepair) {
+        const repair = job.logRepair;
+        try { ftruncateSync(fd, job.record.logBytes); job.logRepair = undefined; }
+        catch { throw repair.error; }
+      }
       let offset = 0;
-      while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
-    } finally { closeSync(fd); }
+      while (offset < bytes.length) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset, job.record.logBytes + offset);
+        if (written <= 0) fail("JOB_LOG_WRITE_FAILED", "Job log write made no progress");
+        offset += written;
+      }
+    } catch (error) {
+      failed = true;
+      // The hash, sequence and quota still describe this committed prefix only.
+      try { ftruncateSync(fd, job.record.logBytes); job.logRepair = undefined; }
+      catch { job.logRepair ??= { error }; }
+      throw error;
+    } finally {
+      try { closeSync(fd); } catch (error) {
+        if (!failed) { job.logRepair = { error }; throw error; }
+      }
+    }
     job.logHash.update(bytes);
     if (job.record.nextSequence % 64 === 0) job.logOffsets.set(job.record.nextSequence, job.record.logBytes);
     job.record.nextSequence++;

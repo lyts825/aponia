@@ -55,6 +55,9 @@ test("state report parser rejects ambiguous metadata, trailing bytes and environ
   assert.throws(() => parseStateReport(Buffer.concat([valid, Buffer.from("extra")])), /trailing data/);
   assert.throws(() => parseStateReport(stateReport("/workspace", ["Foo=one", "FOO=two", "PATH=/posixloom/bin:/usr/bin"])), /collide/);
   assert.throws(() => parseStateReport(stateReport("/workspace", ["FOO=one", "FOO=two", "PATH=/posixloom/bin:/usr/bin"])), /duplicated/);
+  for (const entry of ["INVALID-NAME=value", "BASH_FUNC_reusable%%=() { :; }"]) {
+    assert.throws(() => parseStateReport(stateReport("/workspace", [entry])), /Invalid environment key/);
+  }
   assert.throws(() => parseStateReport(Buffer.from("not-a-state-report")), /header/);
 });
 

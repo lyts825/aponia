@@ -1084,4 +1084,114 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       assert.match(node("jobList").textContent, /test job/, "A current failed refresh reports its error without discarding the last successful list");
     } finally { currentFailure.release.resolve(); jobsDelay = undefined; }
   });
+  await context.test("terminal replies confirm delivery, retry failures and bound pending positions across replay", async () => {
+    let painted = deferred();
+    const terminals: ReplyTerminal[] = [];
+    class ReplyTerminal extends xterm.Terminal {
+      constructor(options: ConstructorParameters<typeof xterm.Terminal>[0]) { super(options); terminals.push(this); }
+      override open(): void {}
+      override write(data: string | Uint8Array, callback?: () => void): void {
+        super.write(data, () => { callback?.(); if (Buffer.from(data).toString() === "reply page painted") painted.resolve(); });
+      }
+    }
+    const originalFetch = globalThis.fetch;
+    const firstResponse = { entered: deferred(), release: deferred() };
+    const inputAttempts: string[] = [];
+    globalThis.fetch = async (input, options) => {
+      if (String(input).endsWith("/input")) {
+        inputAttempts.push(Buffer.from(JSON.parse(String(options?.body)).dataBase64, "base64").toString());
+        if (inputAttempts.length === 1) {
+          firstResponse.entered.resolve();
+          await firstResponse.release.promise;
+          return Response.json({ error: { code: "AUTH_REQUIRED", message: "Token expired before input delivery" } }, { status: 401 });
+        }
+      }
+      return originalFetch(input, options);
+    };
+    Object.assign(globalThis, { Terminal: ReplyTerminal });
+    controller = new InteractiveProcessController();
+    const delivered: string[] = [];
+    const markers = new Map<string, ReturnType<typeof deferred>>();
+    controller.attach((event) => {
+      if (event.type === "input") {
+        const text = event.data.toString();
+        delivered.push(text);
+        markers.get(text)?.resolve();
+      }
+    });
+    const marker = (text: string) => {
+      const seen = deferred();
+      markers.set(text, seen);
+      terminals.at(-1)!.input(text, true);
+      return seen.promise;
+    };
+    const output = (sequence: number, data: string) => ({ type: "output", sequence, stream: "stdout", dataBase64: textToBase64(data) });
+    const key = storageKey("http://api.test", "terminal-replies:job-1");
+    const previousProgress = saved.get(key);
+    jobEvents = [output(100, "\u001b[6n".repeat(300)), output(101, "reply page painted")];
+    const reopen = () => node("jobList").children.find((row) => row.children[0]?.textContent.includes("test job"))!.children[0].fire("click");
+    try {
+      node("interactiveMode").checked = true;
+      node("runButton").fire("click");
+      await firstResponse.entered.promise;
+      await painted.promise;
+      assert.equal(saved.get(key), previousProgress, "Pending replies do not advance the confirmed cursor");
+      assert.match(node("toast").textContent, /自动回复等待过多/, "Reply metadata has a bounded backlog");
+      painted = deferred();
+      reopen();
+      await painted.promise;
+      assert.equal(inputAttempts.length, 1, "A new terminal does not queue duplicates of pending replies");
+      const afterPending = marker("keyboard behind pending replies");
+      firstResponse.release.resolve();
+      await afterPending;
+      assert.equal(node("authDialog").open, true);
+      assert.equal(inputAttempts.length, 257, "Only 256 reply positions are queued, while normal keyboard input still proceeds");
+      assert.deepEqual(delivered, [...Array<string>(255).fill("\u001b[1;1R"), "keyboard behind pending replies"]);
+      assert.deepEqual(JSON.parse(saved.get(key)!), { sequence: 100, count: 256, retry: [{ sequence: 100, count: 1 }] }, "Later confirmed replies retain the earlier failure as a retry exception");
+
+      painted = deferred();
+      node("tokenInput").value = "updated-valid-token";
+      node("authForm").fire("submit");
+      await painted.promise;
+      await marker("keyboard behind retried replies");
+      assert.equal(node("authDialog").open, false);
+      assert.deepEqual(delivered.slice(256), [...Array<string>(45).fill("\u001b[1;1R"), "keyboard behind retried replies"], "Reconnect retries the failed reply and the 44 replies deferred by the capacity limit");
+      assert.deepEqual(JSON.parse(saved.get(key)!), { sequence: 100, count: 300 });
+      const confirmedCount = inputAttempts.length;
+      painted = deferred();
+      reopen();
+      await painted.promise;
+      await marker("keyboard after confirmed replay");
+      assert.equal(inputAttempts.length, confirmedCount + 1, "Confirmed replies remain suppressed on later replay");
+
+      // A fresh tracker restores retry exceptions after a page reload, without
+      // resending the later reply whose successful delivery was already saved.
+      const restoredKey = storageKey("http://api.test", "terminal-replies:job-retry-restored");
+      saved.set(restoredKey, JSON.stringify({ sequence: 200, count: 2, retry: [{ sequence: 200, count: 1 }] }));
+      otherJobs.push({ ...storedJob, jobId: "job-retry-restored", label: "Restored failed reply" });
+      jobEvents = [output(200, "\u001b[6n\u001b[6n"), output(201, "reply page painted")];
+      node("refreshHistoryButton").fire("click");
+      await until(() => node("jobList").textContent.includes("Restored failed reply"));
+      const beforeRestored = delivered.length;
+      painted = deferred();
+      node("jobList").children.find((row) => row.children[0]?.textContent.includes("Restored failed reply"))!.children[0].fire("click");
+      await painted.promise;
+      await marker("keyboard after restored reply");
+      assert.deepEqual(delivered.slice(beforeRestored), ["\u001b[1;1R", "keyboard after restored reply"]);
+      assert.deepEqual(JSON.parse(saved.get(restoredKey)!), { sequence: 200, count: 2 });
+    } finally {
+      firstResponse.release.resolve();
+      globalThis.fetch = originalFetch;
+      Object.assign(globalThis, { Terminal: MockTerminal });
+      jobEvents = undefined;
+      storedJob!.status = "failed";
+      storedJob!.updatedAt = "2026-09-10T00:00:00Z";
+      reopen();
+      await until(() => node("jobStatus").textContent === "失败");
+      controller.terminate();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      controller = undefined;
+      for (const screen of terminals) screen.dispose();
+    }
+  });
 });

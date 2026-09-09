@@ -102,8 +102,9 @@ pub(super) fn execute_pipe(
     let mut stream = stdin_write.into_file();
     let (stdin_finished_tx, stdin_finished_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = stream.write_all(&input);
-        let _ = stdin_finished_tx.send(());
+        let result = stream.write_all(&input);
+        drop(stream);
+        let _ = stdin_finished_tx.send(result);
     });
     // stdout/stderr 各起一个排水线程，边读边转发为流式事件。
     let stdout_finished = emit_stream(stdout_read.into_file(), "stdout");
@@ -111,16 +112,35 @@ pub(super) fn execute_pipe(
     // 主循环：50ms 轮询一次，兼顾取消/超时的响应速度与 CPU 占用。
     // 四种结局：正常退出（WAIT_OBJECT_0）、协作取消、超时、等待调用本身失败。
     // 取消/超时用 TerminateJobObject 强杀整棵进程树（对齐退出码 130/124）。
-    let outcome = loop {
+    let mut input_result = None;
+    let mut outcome = loop {
         if let Some(outcome) = job.poll(child.handle.0, started, request.timeout_ms, &cancelled) {
             break outcome;
+        }
+        if let Ok(result) = stdin_finished_rx.try_recv() {
+            let failed = result.is_err();
+            input_result = Some(result);
+            if failed {
+                unsafe { TerminateJobObject(job.handle(), 1) };
+                break "crashed";
+            }
         }
     };
     job.finish(child.handle.0, outcome)?;
     // A child may leave a descendant holding the inherited read handle or
     // never consume a large stdin payload. Never let that writer prevent
     // the host from reaching the terminal event and dropping its Job.
-    let _ = stdin_finished_rx.recv_timeout(Duration::from_secs(2));
+    if input_result.is_none() {
+        input_result = Some(
+            stdin_finished_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string()))),
+        );
+    }
+    // Cancellation/timeout can break stdin as a consequence; preserve that original outcome.
+    if outcome == "exited" && input_result.is_some_and(|result| result.is_err()) {
+        outcome = "crashed";
+    }
     // Some Windows console helpers keep inherited pipe handles open briefly. Do not let
     // output-drain bookkeeping outlive the CommandJob indefinitely.
     let _ = stdout_finished.recv_timeout(Duration::from_secs(2));

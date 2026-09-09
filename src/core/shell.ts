@@ -59,14 +59,15 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     ...(!Object.hasOwn(plan.envPosix, "TEMP") ? ["builtin unset TEMP"] : []),
     exports,
     `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
-    "__posixloom_user_command() {",
+    // Keep declarations at script scope: a function would make declare/typeset
+    // local and discard exported values before the report is collected.
+    "{",
     plan.commandBody,
-    "}",
     // In batch mode stdin carries this script, not user input. Keep the script
     // stream private while leaving terminal input and explicit redirects usable.
-    plan.terminal ? "__posixloom_user_command" : "__posixloom_user_command </dev/null",
+    plan.terminal ? "}" : "} </dev/null",
     "__posixloom_command_code=$?",
-    `source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,
+    `builtin source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,
     "",
   ].join("\n");
 }

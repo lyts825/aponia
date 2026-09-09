@@ -94,6 +94,72 @@ test("batch Shell scripts exceeding the Windows command-line limit still finish 
   assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_LONG_COMMAND, "yes");
 });
 
+test("Shell reports use runtime tools while preserving the user's command functions", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const completion = await service.execute({ sessionId, raw: [
+    "pwd() { builtin printf '/tmp\\n'; }; printf() { builtin printf 'user:%s\\n' \"$*\"; }",
+    "env() { return 99; }; tr() { return 99; }; base64() { return 99; }; wc() { return 99; }",
+    "source() { return 99; }; local() { return 99; }; read() { return 99; }; set() { return 99; }; exit() { return 99; }",
+    "builtin pwd -P; printf visible; export POSIXLOOM_REPORT_VALUE=kept",
+  ].join("\n") });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.stdout.toString(), "/workspace\nuser:visible\n");
+  assert.equal(completion.stderr.toString(), "");
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  assert.equal(service.sessionSnapshot(sessionId).cwd, "/workspace");
+  const next = await service.execute({ sessionId, raw: "builtin pwd -P; printf '%s\\n' \"$POSIXLOOM_REPORT_VALUE\"" });
+  assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+  assert.equal(next.stdout.toString(), "/workspace\nkept\n");
+});
+
+test("Shell keeps top-level and sourced declare/typeset exports at script scope", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  await writeFile(join(root, "declared-env.sh"), "declare -x POSIXLOOM_SOURCED_DECLARE='sourced declaration'\ntypeset -x POSIXLOOM_SOURCED_TYPESET='sourced typeset'\n");
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const values = ["顶层 declaration", "top-level typeset", "sourced declaration", "sourced typeset"];
+  const keys = ["POSIXLOOM_DECLARE", "POSIXLOOM_TYPESET", "POSIXLOOM_SOURCED_DECLARE", "POSIXLOOM_SOURCED_TYPESET"];
+  const completion = await service.execute({ sessionId, raw: [
+    "declare -x POSIXLOOM_DECLARE='顶层 declaration'; typeset -x POSIXLOOM_TYPESET='top-level typeset'",
+    "source /workspace/declared-env.sh",
+    "user_scope() { declare -x POSIXLOOM_LOCAL_DECLARE=private; }; user_scope",
+  ].join("\n") });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  const snapshot = service.sessionSnapshot(sessionId);
+  assert.deepEqual(keys.map((key) => snapshot.exportedEnv[key]), values);
+  assert.equal(Object.hasOwn(snapshot.exportedEnv, "POSIXLOOM_LOCAL_DECLARE"), false);
+  const next = await service.execute({ kind: "argv", sessionId, argv: ["node", "-p", `JSON.stringify(${JSON.stringify(keys)}.map(key => process.env[key]))`] });
+  assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+  assert.deepEqual(JSON.parse(next.stdout.toString()), values);
+});
+
+test("exported Bash functions remain callable without invalidating unrelated session state", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const completion = await service.execute({ sessionId, raw: [
+    "cd /tmp; export POSIXLOOM_FUNCTION_VALUE='line one",
+    "line two=value'; export BASH_FUNC_ORDINARY='kept%%=literal",
+    "second=more%%=value'",
+    "reusable() { printf 'child function\\n'; }; export -f reusable",
+    "/usr/bin/bash --noprofile --norc -c reusable",
+  ].join("\n") });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.stdout.toString(), "child function\n");
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  const snapshot = service.sessionSnapshot(sessionId);
+  assert.equal(snapshot.cwd, "/tmp");
+  assert.equal(snapshot.exportedEnv.POSIXLOOM_FUNCTION_VALUE, "line one\nline two=value");
+  assert.equal(snapshot.exportedEnv.BASH_FUNC_ORDINARY, "kept%%=literal\nsecond=more%%=value");
+  assert.ok(Object.keys(snapshot.exportedEnv).every((key) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)));
+  const next = await service.execute({ sessionId, raw: "builtin pwd -P; printf '%s\\n' \"$POSIXLOOM_FUNCTION_VALUE\"" });
+  assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+  assert.equal(next.stdout.toString(), "/tmp\nline one\nline two=value\n");
+});
+
 test("terminal Shell commands retain interactive stdin", { skip: process.platform !== "win32" }, async (context) => {
   const { runtime } = await runtimeFixture(context);
   if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }

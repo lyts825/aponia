@@ -180,6 +180,88 @@ for (const failure of ["fstat", "realpath"] as const) {
   });
 }
 
+for (const failure of ["short-write", "rollback-failure", "zero-write", "close-failure"] as const) {
+  test(`job log ${failure} preserves readable records, hashes and storage accounting`, () => {
+    // Exercise real job execution and filesystem writes; isolate fault injection in a child.
+    const source = `
+      import assert from 'node:assert/strict';
+      import fs from 'node:fs';
+      import { createHash } from 'node:crypto';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { join } from 'node:path';
+      import { JobManager } from ${JSON.stringify(new URL("../src/core/jobs.js", import.meta.url).href)};
+      import { PosixLoomService } from ${JSON.stringify(new URL("../src/core/service.js", import.meta.url).href)};
+      import { runtimeFixture } from ${JSON.stringify(new URL("./helpers/runtime-fixture.js", import.meta.url).href)};
+      const cleanup = [], originalWrite = fs.writeSync, originalTruncate = fs.ftruncateSync, originalClose = fs.closeSync;
+      const failure = ${JSON.stringify(failure)};
+      let manager, service, failFd, closeFd, injected = false, rollbackFailed = false, closeFailed = false;
+      try {
+        const {runtime} = await runtimeFixture({after(fn){cleanup.push(fn);}});
+        service = new PosixLoomService(runtime);
+        manager = await JobManager.create(service);
+        fs.writeSync = (fd, buffer, ...args) => {
+          if (fd === failFd) {
+            failFd = undefined;
+            throw Object.assign(new Error('Original log write failed after 16 bytes'), {code:'EIO'});
+          }
+          if (!injected && Buffer.isBuffer(buffer) && buffer.toString().startsWith('{"type":"output"')) {
+            injected = true;
+            if (failure === 'zero-write') return 0;
+            if (failure === 'close-failure') { closeFd = fd; return originalWrite(fd, buffer, ...args); }
+            failFd = fd;
+            return originalWrite(fd, buffer, args[0], 16, args[2]);
+          }
+          return originalWrite(fd, buffer, ...args);
+        };
+        fs.ftruncateSync = (fd, ...args) => {
+          if (failure === 'rollback-failure' && injected && !rollbackFailed) {
+            rollbackFailed = true;
+            throw Object.assign(new Error('Rollback temporarily unavailable'), {code:'EIO'});
+          }
+          return originalTruncate(fd, ...args);
+        };
+        fs.closeSync = (fd) => {
+          originalClose(fd);
+          if (fd === closeFd && !closeFailed) {
+            closeFailed = true;
+            throw Object.assign(new Error('Original log close failed'), {code:'EIO'});
+          }
+        };
+        syncBuiltinESMExports();
+        const submitted = await manager.submit({sessionId:service.createSession(), steps:[{id:'print',input:{kind:'argv',argv:['node','-e','console.log("output")']}}]});
+        const result = await manager.wait(submitted.jobId);
+        assert.equal(injected, true);
+        assert.equal(rollbackFailed, failure === 'rollback-failure');
+        assert.equal(closeFailed, failure === 'close-failure');
+        assert.equal(result.status, 'failed');
+        assert.equal(result.truncated, true);
+        assert.equal(result.error.message, failure === 'zero-write' ? 'Job log write made no progress' : failure === 'close-failure' ? 'Original log close failed' : 'Original log write failed after 16 bytes');
+        const page = await manager.events(result.jobId);
+        assert.deepEqual(page.events.map(event => event.sequence), Array.from({length:result.nextSequence}, (_, index) => index));
+        assert.equal(page.events.at(-1).type, 'completed');
+        assert.equal(page.events.at(-1).status, 'failed');
+        assert.equal(page.events.at(-1).error.message, result.error.message);
+        const artifact = await manager.readArtifact(result.jobId, 'output');
+        assert.equal(artifact.eof, true);
+        const output = fs.readFileSync(join(manager.directory, result.jobId, 'output.ndjson'));
+        assert.equal(output.length, result.logBytes);
+        assert.deepEqual(artifact.data, output);
+        assert.equal(artifact.sha256, createHash('sha256').update(output).digest('hex'));
+        assert.equal(manager.totalBytes, output.length + fs.statSync(join(manager.directory, result.jobId, 'record.json')).size);
+        await manager.close();
+        manager = await JobManager.create(service);
+        assert.deepEqual((await manager.events(result.jobId)).events, page.events);
+        assert.equal((await manager.readArtifact(result.jobId, 'output')).sha256, artifact.sha256);
+      } finally {
+        fs.writeSync = originalWrite; fs.ftruncateSync = originalTruncate; fs.closeSync = originalClose; syncBuiltinESMExports();
+        await manager?.close(); await service?.flushTraces(); for (const fn of cleanup.reverse()) await fn();
+      }
+    `;
+    const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8", timeout: 15_000, windowsHide: true });
+    assert.equal(probe.status, 0, probe.stderr || String(probe.error));
+  });
+}
+
 test("a log quota cancels producers and preserves an explicit truncated final result", async (context) => {
   const { manager, sessionId } = await fixture(context, { maxLogBytes: 4096 });
   const request = await manager.submit({ sessionId, steps: [nodeStep("flood", 'process.stdout.write("x".repeat(100000));setInterval(()=>{},1000)')] });

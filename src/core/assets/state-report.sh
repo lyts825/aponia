@@ -5,19 +5,39 @@
 # env/base64/wc/tr or serializing state that will never be committed.
 if [[ "${2:-cwd-env}" == isolated ]]; then
   if builtin printf '__POSIXLOOM_COMPLETION_V1\nexit-code=%s\n__POSIXLOOM_REPORT_END\n' "$1" > "$POSIXLOOM_STATE_REPORT_PATH"; then
-    exit "$1"
+    builtin exit "$1"
   else
-    exit 240
+    builtin exit 240
   fi
 fi
-__posixloom_emit_report() {
-  local __posixloom_code="$1"
-  local __posixloom_cwd64 __posixloom_env_bytes
-  __posixloom_cwd64="$(pwd -P | tr -d '\n' | base64 -w 0 2>/dev/null)" || return 1
-  __posixloom_env_bytes="$(env -0 | wc -c | tr -d '[:space:]')" || return 1
-  : > "$POSIXLOOM_STATE_REPORT_PATH" || return 1
-  printf '__POSIXLOOM_REPORT_V1\nexit-code=%s\ncwd-b64=%s\nenv-bytes=%s\n' "$__posixloom_code" "$__posixloom_cwd64" "$__posixloom_env_bytes" > "$POSIXLOOM_STATE_REPORT_PATH"
-  env -0 >> "$POSIXLOOM_STATE_REPORT_PATH" || return 1
-  printf '__POSIXLOOM_REPORT_END\n' >> "$POSIXLOOM_STATE_REPORT_PATH"
-}
-if __posixloom_emit_report "$1"; then exit "$1"; else exit 240; fi
+# Exported functions use Bash's BASH_FUNC_name%% environment metadata, not
+# session variables. Filter only those entries; the decoder still rejects all
+# other invalid environment names. NUL framing preserves multiline values.
+__posixloom_emit_environment() (
+  /usr/bin/env -0 | while IFS= builtin read -r -d '' __posixloom_entry; do
+    case "${__posixloom_entry%%=*}" in
+      BASH_FUNC_*%%) ;;
+      *) builtin printf '%s\0' "$__posixloom_entry" || builtin return 1 ;;
+    esac
+  done
+  [[ ${PIPESTATUS[0]} == 0 && ${PIPESTATUS[1]} == 0 ]]
+)
+# User functions may shadow ordinary command names. Collect in a subshell with
+# explicit builtins/tool paths. Check pipeline statuses without changing shell
+# options, which may themselves be exported through SHELLOPTS.
+__posixloom_emit_report() (
+  builtin local __posixloom_code="$1"
+  builtin local __posixloom_cwd64 __posixloom_env_bytes
+  __posixloom_cwd64="$(
+    builtin pwd -P | /usr/bin/tr -d '\n' | /usr/bin/base64 -w 0 2>/dev/null
+    [[ ${PIPESTATUS[0]} == 0 && ${PIPESTATUS[1]} == 0 && ${PIPESTATUS[2]} == 0 ]]
+  )" || builtin return 1
+  __posixloom_env_bytes="$(
+    __posixloom_emit_environment | /usr/bin/wc -c | /usr/bin/tr -d '[:space:]'
+    [[ ${PIPESTATUS[0]} == 0 && ${PIPESTATUS[1]} == 0 && ${PIPESTATUS[2]} == 0 ]]
+  )" || builtin return 1
+  builtin printf '__POSIXLOOM_REPORT_V1\nexit-code=%s\ncwd-b64=%s\nenv-bytes=%s\n' "$__posixloom_code" "$__posixloom_cwd64" "$__posixloom_env_bytes" > "$POSIXLOOM_STATE_REPORT_PATH" || builtin return 1
+  __posixloom_emit_environment >> "$POSIXLOOM_STATE_REPORT_PATH" || builtin return 1
+  builtin printf '__POSIXLOOM_REPORT_END\n' >> "$POSIXLOOM_STATE_REPORT_PATH"
+)
+if __posixloom_emit_report "$1"; then builtin exit "$1"; else builtin exit 240; fi

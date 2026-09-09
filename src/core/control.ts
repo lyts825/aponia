@@ -488,8 +488,11 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
         }
         // fire-and-forget：请求处理与读循环解耦，慢命令不会阻塞后续请求的接收。
         const requestType = (frame as ControlRequest).type;
-        const priority = typeof requestType === "string" && ["cancel", "shutdown", "terminal.input", "terminal.resize", "terminal.eof"].includes(requestType);
-        if (tasks.size >= limits.maxPendingRequests + (priority ? 16 : 0)) {
+        const urgent = requestType === "cancel" || requestType === "shutdown";
+        const terminalControl = typeof requestType === "string" && ["terminal.input", "terminal.resize", "terminal.eof"].includes(requestType);
+        // Pending terminal delivery must never consume the separate cancellation reserve.
+        const extraCapacity = urgent ? 32 : terminalControl ? 16 : 0;
+        if (tasks.size >= limits.maxPendingRequests + extraCapacity) {
           rejectedRequests += 1;
           const id = (frame as ControlRequest).id;
           await send({ type: "error", ...(validId(id) ? { id } : {}), code: "SERVER_BUSY", message: "Control request capacity exhausted" });

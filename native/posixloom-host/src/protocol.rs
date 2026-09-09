@@ -52,6 +52,15 @@ pub(crate) struct ExecRequest {
     /// 伪终端初始字符列/行数。
     pub(crate) columns: Option<u16>,
     pub(crate) rows: Option<u16>,
+    #[serde(rename = "terminalEof")]
+    pub(crate) terminal_eof: Option<TerminalEof>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TerminalEof {
+    Windows,
+    Posix,
 }
 
 /// 运行期间从 stdin 持续读取的控制帧；v1 只定义了 "cancel" 一种，
@@ -266,8 +275,9 @@ pub(crate) fn validate_exec_request(request: &ExecRequest) -> Result<(), String>
                 if columns > 0 && rows > 0 && columns <= 32767 && rows <= 32767 => {}
             _ => return Err("tty requires columns and rows between 1 and 32767".to_string()),
         }
-    } else if request.columns.is_some() || request.rows.is_some() {
-        return Err("columns and rows require tty=true".to_string());
+    } else if request.columns.is_some() || request.rows.is_some() || request.terminal_eof.is_some()
+    {
+        return Err("columns, rows and terminalEof require tty=true".to_string());
     }
     if request.args.iter().any(|argument| argument.contains('\0')) {
         return Err("arguments cannot contain NUL".to_string());

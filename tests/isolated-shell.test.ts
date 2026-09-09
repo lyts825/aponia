@@ -39,7 +39,7 @@ test("isolated shell preserves output and exit code without collecting cwd or en
   const result = await service.execute({ sessionId, statePolicy: "isolated", raw: [
     "env() { return 99; }; base64() { return 99; }; wc() { return 99; }; tr() { return 99; }; function [ { return 1; }",
     "export ISOLATED_VALUE='不应提交'; cd /tmp",
-    "builtin printf '你好 stdout'; builtin printf 'stderr' >&2; printf() { return 99; }; return 7",
+    "builtin printf '你好 stdout'; builtin printf 'stderr' >&2; printf() { return 99; }; finish() { return 7; }; finish",
   ].join("\n") });
   assert.deepEqual(result.command, { kind: "exited", exitCode: 7 });
   assert.deepEqual(result.state, { kind: "not-applicable" });

@@ -271,6 +271,42 @@ test("control reserves cancel/shutdown capacity and cancels queued plan previews
   assert.equal(runtime.admission.snapshot().active + runtime.admission.snapshot().queued, 0);
 });
 
+test("pending terminal inputs cannot exhaust cancel and shutdown capacity", async (context) => {
+  const entered = deferred();
+  const plugin: RuntimePlugin = {
+    manifest: { id: "test.control-terminal-capacity", version: "1.0.0", description: "Queued terminal cancellation fixture", provides: [EXECUTION_BACKENDS.id] },
+    activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "blocking", mode: "native", async execute({ signal }) {
+      entered.resolve();
+      await new Promise<void>((resolve) => { if (signal?.aborted) resolve(); else signal?.addEventListener("abort", () => resolve(), { once: true }); });
+      return { outcome: { kind: "cancelled" }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+    } }, { priority: 10000 }); },
+  };
+  const { runtime } = await runtimeFixture(context, { protocol: { maxPendingRequests: 2 }, process: { maxConcurrent: 1, maxQueued: 1 } }, [plugin]);
+  const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);
+  void server.catch(() => undefined);
+  try {
+    await within(peer.next());
+    peer.send({ type: "session.create", id: "session" });
+    const sessionId = (await within(peer.next())).result.sessionId;
+    peer.send({ type: "execute", id: "running", sessionId, input: { kind: "argv", argv: ["node"] } });
+    await within(entered.promise);
+    peer.send({ type: "execute", id: "terminal", sessionId, input: { kind: "argv", argv: ["node"] }, stream: true, terminal: { columns: 80, rows: 24 } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(runtime.admission.snapshot().queued, 1);
+    for (let index = 0; index < 16; index++) peer.send({ type: "terminal.input", id: `input-${index}`, targetId: "terminal", dataBase64: "eA==" });
+    peer.send({ type: "cancel", id: "cancel-running", targetId: "running" });
+    peer.send({ type: "shutdown", id: "shutdown" });
+    const frames: any[] = [];
+    while (!frames.some((frame) => frame.id === "shutdown") || !frames.some((frame) => frame.id === "cancel-running")) frames.push(await within(peer.next()));
+    assert.equal(frames.find((frame) => frame.id === "cancel-running").result?.cancelling, true);
+    assert.equal(frames.find((frame) => frame.id === "shutdown").result?.shuttingDown, true);
+    await within(server);
+    while (frames.filter((frame) => frame.id?.startsWith("input-")).length < 16) frames.push(await within(peer.next()));
+    for (const frame of frames.filter((frame) => frame.id?.startsWith("input-"))) assert.equal(frame.code, "TERMINAL_CLOSED");
+    assert.equal(runtime.admission.snapshot().active + runtime.admission.snapshot().queued, 0);
+  } finally { peer.input.end(); await server; }
+});
+
 test("unresponsive control output fails on a deadline instead of hanging shutdown", async (context) => {
   const { runtime } = await runtimeFixture(context, { process: { outputDrainTimeoutMs: 25 } });
   const output = new Writable({ write(_chunk, _encoding, _callback) {} }), input = new PassThrough();

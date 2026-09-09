@@ -28,6 +28,7 @@ fn exec_request_rejects_zero_timeout_and_invalid_environment() {
         tty: false,
         columns: None,
         rows: None,
+        terminal_eof: None,
     };
     assert!(validate_exec_request(&request).is_err());
     request.timeout_ms = 1;

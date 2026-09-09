@@ -47,6 +47,7 @@ export async function runViaNativeHost(options: ProcessRunOptions): Promise<Proc
     tty: Boolean(options.terminal),
     columns: options.terminal?.columns,
     rows: options.terminal?.rows,
+    terminalEof: options.terminalEof,
     shellNamespace: options.shellNamespace,
   });
   // 预先编码 cancel 帧，abort 时直接复用（提前编码也能在执行前暴露超限错误）。

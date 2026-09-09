@@ -204,10 +204,16 @@ pub(super) fn execute_pty(
                 RuntimeControl::Eof => {
                     // 不直接关闭 ConPTY 输入管道：Windows 会把连接断开解释为
                     // console close/CTRL_C，子进程可能以 0xC000013A 异常终止。
-                    // Ctrl+Z 是 Windows 控制台的文本 EOF 键，既能让行模式程序观测
-                    // EOF，又不会拆掉伪终端会话。
+                    // MSYS uses POSIX Ctrl+D; native Windows line-mode readers use Ctrl+Z.
+                    // The execution backend selects the convention, not the host OS alone.
+                    let eof = match request.terminal_eof {
+                        // The first EOT flushes a partial canonical line; the second
+                        // provides EOF. On an empty line the first already ends the read.
+                        Some(TerminalEof::Posix) => vec![0x04, 0x04],
+                        _ => vec![0x1a],
+                    };
                     if let Some(sender) = input_sender.as_ref() {
-                        match sender.try_send(vec![0x1a]) {
+                        match sender.try_send(eof) {
                             Ok(()) => {}
                             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                                 control_error = Some(

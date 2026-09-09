@@ -36,6 +36,9 @@ export async function runProcess(options: ProcessRunOptions): Promise<ProcessRun
       validateTerminalSize(options.terminal);
       if (!options.hostPath || options.reportFd) throw new PosixLoomError("PTY_UNAVAILABLE", "Interactive terminal execution requires the Native Host without reportFd");
     }
+    if (options.terminalEof !== undefined && (!options.terminal || !["windows", "posix"].includes(options.terminalEof))) {
+      throw new PosixLoomError("TERMINAL_EOF_INVALID", "terminalEof requires terminal mode and must be windows or posix");
+    }
     if (options.interactive && !options.terminal) throw new PosixLoomError("TERMINAL_MODE_REQUIRED", "Interactive input requires terminal mode");
     // An exec frame can launch a fast command before the host reads a later cancel frame.
     if (options.signal?.aborted) {

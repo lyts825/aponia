@@ -356,14 +356,51 @@ function showTerminal(visible) {
 }
 
 const terminalReplies = new Map();
+const maxTerminalReplyPositions = 256;
+const validTerminalReplyPosition = (position) => Number.isSafeInteger(position?.sequence) && position.sequence >= 0 && Number.isSafeInteger(position?.count) && position.count > 0;
+const terminalReplyAfter = (position, previous) => position.sequence > previous.sequence || (position.sequence === previous.sequence && position.count > previous.count);
+const terminalReplyKey = (position) => `${position.sequence}:${position.count}`;
 function terminalReplyState(jobId) {
   const key = storageKey(state.apiBaseUrl, `terminal-replies:${jobId}`);
   if (!terminalReplies.has(key)) {
     let saved;
     try { saved = JSON.parse(sessionStorage.getItem(key)); } catch { /* Reconnect tracking also works without browser storage. */ }
-    terminalReplies.set(key, Number.isSafeInteger(saved?.sequence) && saved.sequence >= 0 && Number.isSafeInteger(saved?.count) && saved.count > 0 ? { sequence: saved.sequence, count: saved.count } : { sequence: -1, count: 0 });
+    const confirmed = validTerminalReplyPosition(saved) ? { sequence: saved.sequence, count: saved.count } : { sequence: -1, count: 0 };
+    const attempts = new Map();
+    for (const position of Array.isArray(saved?.retry) ? saved.retry.slice(0, maxTerminalReplyPositions) : []) {
+      if (validTerminalReplyPosition(position) && !terminalReplyAfter(position, confirmed)) attempts.set(terminalReplyKey(position), { position: { sequence: position.sequence, count: position.count }, pending: false });
+    }
+    terminalReplies.set(key, { key, confirmed, attempts, deferred: null });
   }
-  return { key, progress: terminalReplies.get(key) };
+  return terminalReplies.get(key);
+}
+
+function beginTerminalReply(replies, position) {
+  const key = terminalReplyKey(position);
+  const previous = replies.attempts.get(key);
+  if (previous?.pending || (!previous && !terminalReplyAfter(position, replies.confirmed))) return false;
+  if (replies.deferred && terminalReplyAfter(position, replies.deferred)) return false;
+  if (!previous && replies.attempts.size >= maxTerminalReplyPositions) {
+    if (!replies.deferred) toast("终端自动回复等待过多，请在连接恢复后重新打开任务。", "error");
+    if (!replies.deferred || terminalReplyAfter(replies.deferred, position)) replies.deferred = position;
+    return false;
+  }
+  if (replies.deferred && terminalReplyKey(replies.deferred) === key) replies.deferred = null;
+  replies.attempts.set(key, { position, pending: true });
+  return true;
+}
+
+function finishTerminalReply(replies, position, succeeded) {
+  const key = terminalReplyKey(position);
+  if (succeeded) {
+    replies.attempts.delete(key);
+    if (terminalReplyAfter(position, replies.confirmed)) Object.assign(replies.confirmed, position);
+  } else replies.attempts.set(key, { position, pending: false });
+  // A later successful response must not hide an earlier failed response, even
+  // while that earlier response is being retried. Persist only bounded position
+  // exceptions below the confirmed cursor, never input bytes.
+  const retry = [...replies.attempts.values()].filter((attempt) => !terminalReplyAfter(attempt.position, replies.confirmed)).map((attempt) => attempt.position);
+  try { sessionStorage.setItem(replies.key, JSON.stringify({ ...replies.confirmed, ...(retry.length ? { retry } : {}) })); } catch { /* Keep reply delivery state in memory. */ }
 }
 
 function openInteractive(job) {
@@ -396,14 +433,14 @@ function openInteractive(job) {
   for (const id of [4, 10, 11, 12]) screen.parser.registerOscHandler(id, (data) => data.split(";").includes("?") ? markResponse() : false);
   screen.onData((text) => {
     if (!activeJob(state.selectedJob) || state.selectedJob.jobId !== job.jobId || state.interactive?.terminal !== screen) return;
-    if (responseContext) {
-      const { sequence } = responseContext;
-      const count = ++responseContext.count;
-      if (sequence < replies.progress.sequence || (sequence === replies.progress.sequence && count <= replies.progress.count)) return;
-      Object.assign(replies.progress, { sequence, count });
-      try { sessionStorage.setItem(replies.key, JSON.stringify(replies.progress)); } catch { /* Keep the response cursor in memory. */ }
-    }
-    void enqueueInput("input", { dataBase64: textToBase64(text) }).catch((error) => toast(errorText(error), "error"));
+    const position = responseContext ? { sequence: responseContext.sequence, count: ++responseContext.count } : null;
+    if (position && !beginTerminalReply(replies, position)) return;
+    void enqueueInput("input", { dataBase64: textToBase64(text) }).then(() => {
+      if (position) finishTerminalReply(replies, position, true);
+    }, (error) => {
+      if (position) finishTerminalReply(replies, position, false);
+      toast(errorText(error), "error");
+    });
   });
   const writeEvent = (bytes, sequence) => {
     writes.push({ sequence, count: 0 });

@@ -134,6 +134,11 @@ Terminal requests receive their own correlated success or error response. A clie
 must wait for the execute request's final response after `terminal.eof`; EOF is not
 itself a process-completion acknowledgement.
 
+EOF follows the command backend: MSYS Shell receives POSIX EOT (including an
+unfinished final line), while native Windows terminals receive Ctrl+Z. The SDK's
+`runProcess` accepts `terminalEof: "posix" | "windows"` for callers that select
+their own terminal program; the default is `"windows"`.
+
 ## Execute result
 
 The terminal result contains the normalized command outcome, state outcome, byte

@@ -63,6 +63,7 @@ const state = {
   selectedJob: null,
   followVersion: 0,
   sessionVersion: 0,
+  sessionChanging: false,
   pollTimer: null,
   interactive: null,
   terminalVisible: false,
@@ -194,36 +195,58 @@ function appendTerminal(text, className = "") {
 
 function setExecuting(executing) {
   state.executing = executing;
-  elements.runButton.disabled = executing || state.submitting;
-  elements.explainButton.disabled = executing || state.submitting;
+  elements.runButton.disabled = executing || state.submitting || state.sessionChanging;
+  elements.explainButton.disabled = executing || state.submitting || state.sessionChanging;
+  elements.runTaskButton.disabled = state.submitting || state.sessionChanging || !state.tasks.some((task) => task.id === elements.taskSelect.value);
   elements.cancelButton.hidden = !executing;
   elements.terminalInput.disabled = !executing;
   elements.terminalEofButton.disabled = !executing;
   elements.terminalInterruptButton.disabled = !executing;
 }
 
-async function ensureSession(replace = false) {
-  if (state.sessionId && !replace) return state.sessionId;
+function beginSessionChange() {
   const version = ++state.sessionVersion;
-  const payload = await api("/api/v1/sessions", {
-    method: "POST",
-    body: JSON.stringify({ cwd: elements.cwdInput.value || "/workspace" }),
-  });
-  if (version !== state.sessionVersion) { adoptSession(payload, false); return payload.sessionId; }
-  adoptSession(payload);
-  if (replace) resetSelectedJob();
-  await loadJobs();
-  return payload.sessionId;
+  state.sessionChanging = true;
+  setExecuting(state.executing);
+  return version;
+}
+
+function finishSessionChange(version) {
+  if (version !== state.sessionVersion) return;
+  state.sessionChanging = false;
+  setExecuting(state.executing);
+}
+
+function requireCurrentSession(id = state.sessionId) {
+  if (state.sessionChanging || id !== state.sessionId) throw new ApiError("SESSION_CHANGING", "会话正在切换，请稍后重试。");
+}
+
+async function ensureSession(replace = false) {
+  if (!replace) requireCurrentSession();
+  if (state.sessionId && !replace) return state.sessionId;
+  const version = beginSessionChange();
+  try {
+    const payload = await api("/api/v1/sessions", {
+      method: "POST",
+      body: JSON.stringify({ cwd: elements.cwdInput.value || "/workspace" }),
+    });
+    if (version !== state.sessionVersion) { adoptSession(payload, false); return payload.sessionId; }
+    adoptSession(payload);
+    if (replace) resetSelectedJob();
+    await loadJobs();
+    return payload.sessionId;
+  } finally { finishSessionChange(version); }
 }
 
 async function refreshSession() {
   if (!state.sessionId) return;
   const id = state.sessionId;
+  const version = state.sessionVersion;
   try {
     const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`);
-    if (id === state.sessionId) adoptSession({ ...payload, sessionId: id });
+    if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId) adoptSession({ ...payload, sessionId: id });
   } catch (error) {
-    if (id === state.sessionId && error instanceof ApiError && error.status === 404) await ensureSession(true);
+    if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId && error instanceof ApiError && error.status === 404) await ensureSession(true);
   }
 }
 
@@ -268,7 +291,7 @@ function resetSelectedJob() {
 }
 
 async function selectSession(id) {
-  const version = ++state.sessionVersion;
+  const version = beginSessionChange();
   try {
     const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`);
     if (version !== state.sessionVersion) return;
@@ -283,7 +306,7 @@ async function selectSession(id) {
     elements.sessionSelect.value = state.sessionId || "";
     if (error.status === 404) toast("此会话已失效，可从快照恢复或创建新会话。", "error");
     else toast(errorText(error), "error");
-  }
+  } finally { finishSessionChange(version); }
 }
 
 function terminalRequest(jobId, action, body = {}) {
@@ -304,6 +327,17 @@ function showTerminal(visible) {
   requestAnimationFrame(() => { fitTerminal(); if (visible) state.interactive?.terminal.focus(); });
 }
 
+const terminalReplies = new Map();
+function terminalReplyState(jobId) {
+  const key = storageKey(state.apiBaseUrl, `terminal-replies:${jobId}`);
+  if (!terminalReplies.has(key)) {
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem(key)); } catch { /* Reconnect tracking also works without browser storage. */ }
+    terminalReplies.set(key, Number.isSafeInteger(saved?.sequence) && saved.sequence >= 0 && Number.isSafeInteger(saved?.count) && saved.count > 0 ? { sequence: saved.sequence, count: saved.count } : { sequence: -1, count: 0 });
+  }
+  return { key, progress: terminalReplies.get(key) };
+}
+
 function openInteractive(job) {
   if (!globalThis.Terminal || !globalThis.FitAddon) {
     toast("终端组件未加载，请刷新页面。日志仍可查看。", "error");
@@ -320,10 +354,42 @@ function openInteractive(job) {
     inputQueue = request.catch(() => undefined);
     return request;
   };
+  const replies = terminalReplyState(job.jobId);
+  const writes = [];
+  let responseContext = null;
+  // xterm emits both keystrokes and protocol replies through onData. Its public
+  // parser hooks identify the synchronous query handler, without muting user
+  // input while an asynchronous write is waiting to be parsed.
+  const markResponse = () => {
+    const context = writes[0];
+    responseContext = context;
+    queueMicrotask(() => { if (responseContext === context) responseContext = null; });
+    return false;
+  };
+  for (const id of [{ final: "c" }, { prefix: ">", final: "c" }, { final: "n" }, { prefix: "?", final: "n" }, { intermediates: "$", final: "p" }, { prefix: "?", intermediates: "$", final: "p" }]) screen.parser.registerCsiHandler(id, markResponse);
+  screen.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) => params.includes(1004) ? markResponse() : false);
+  screen.parser.registerCsiHandler({ final: "t" }, (params) => [14, 16, 18, 20, 21].includes(params[0]) ? markResponse() : false);
+  screen.parser.registerDcsHandler({ intermediates: "$", final: "q" }, markResponse);
+  for (const id of [4, 10, 11, 12]) screen.parser.registerOscHandler(id, (data) => data.split(";").includes("?") ? markResponse() : false);
   screen.onData((text) => {
-    if (!activeJob(state.selectedJob) || state.selectedJob.jobId !== job.jobId) return;
+    if (!activeJob(state.selectedJob) || state.selectedJob.jobId !== job.jobId || state.interactive?.terminal !== screen) return;
+    if (responseContext) {
+      const { sequence } = responseContext;
+      const count = ++responseContext.count;
+      if (sequence < replies.progress.sequence || (sequence === replies.progress.sequence && count <= replies.progress.count)) return;
+      Object.assign(replies.progress, { sequence, count });
+      try { sessionStorage.setItem(replies.key, JSON.stringify(replies.progress)); } catch { /* Keep the response cursor in memory. */ }
+    }
     void enqueueInput("input", { dataBase64: textToBase64(text) }).catch((error) => toast(errorText(error), "error"));
   });
+  const writeEvent = (bytes, sequence) => {
+    writes.push({ sequence, count: 0 });
+    return new Promise((resolve) => screen.write(bytes, () => {
+      writes.shift();
+      responseContext = null;
+      resolve();
+    }));
+  };
   let resizeTimer;
   screen.onResize(({ cols, rows }) => {
     clearTimeout(resizeTimer);
@@ -333,7 +399,7 @@ function openInteractive(job) {
   });
   const observer = new ResizeObserver(() => fitTerminal());
   observer.observe(elements.interactiveTerminal);
-  state.interactive = { terminal: screen, fit, observer, enqueueInput, clearResize: () => clearTimeout(resizeTimer) };
+  state.interactive = { terminal: screen, fit, observer, enqueueInput, writeEvent, clearResize: () => clearTimeout(resizeTimer) };
   elements.terminalInputForm.hidden = false;
   elements.outputModeButton.hidden = false;
   showTerminal(true);
@@ -349,6 +415,7 @@ async function runCommand() {
     if (timeout && (!Number.isSafeInteger(Number(timeout)) || Number(timeout) < 1)) throw new Error("超时需要填写正整数毫秒。");
     const artifacts = elements.artifactPaths.value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
     const sessionId = await ensureSession();
+    requireCurrentSession(sessionId);
     const version = state.sessionVersion;
     elements.runButton.disabled = true;
     const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ ...body, sessionId, ...(timeout ? { timeoutMs: Number(timeout) } : {}), ...(artifacts.length ? { artifacts } : {}), ...(elements.interactiveMode.checked ? { terminal: { columns: 100, rows: 24 } } : {}) }) });
@@ -430,15 +497,15 @@ async function selectJob(id) {
   const cursor = new JobEventCursor();
   let failures = 0;
   async function consumePage(events) {
-    const screen = state.interactive?.terminal;
+    const interactive = state.interactive;
     let pendingBytes = 0;
     let painted = Promise.resolve();
     for (const event of events) {
       if (version !== state.followVersion) return;
       cursor.consume([event], appendTerminal, (bytes) => {
-        if (!screen) return;
+        if (!interactive) return;
         pendingBytes += bytes.length;
-        painted = new Promise((resolve) => screen.write(bytes, resolve));
+        painted = interactive.writeEvent(bytes, event.sequence);
       });
       // Keep xterm's asynchronous parser queue bounded during long archived replays.
       if (pendingBytes >= 256 * 1024) { await painted; pendingBytes = 0; }
@@ -555,8 +622,9 @@ async function downloadArtifact(jobId, artifact) {
 async function explainCommand() {
   try {
     const body = commandRequest(false);
-    await ensureSession();
-    const payload = await api(`/api/v1/sessions/${encodeURIComponent(state.sessionId)}/explain`, { method: "POST", body: JSON.stringify(body) });
+    const sessionId = await ensureSession();
+    requireCurrentSession(sessionId);
+    const payload = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/explain`, { method: "POST", body: JSON.stringify(body) });
     const plan = payload.preview;
     if (state.interactive) showTerminal(false);
     clearTerminal();
@@ -590,7 +658,7 @@ async function loadCheckpoints() {
     restore.type = "button";
     restore.addEventListener("click", async () => {
       restore.disabled = true;
-      const version = ++state.sessionVersion;
+      const version = beginSessionChange();
       try {
         const session = await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/restore`, { method: "POST", body: "{}" });
         if (version !== state.sessionVersion) { adoptSession(session, false); toast("快照已恢复，可从会话列表切换。"); return; }
@@ -599,7 +667,7 @@ async function loadCheckpoints() {
         await loadJobs();
         toast("快照已恢复为新会话。");
       } catch (error) { toast(errorText(error), "error"); }
-      finally { restore.disabled = false; }
+      finally { finishSessionChange(version); restore.disabled = false; }
     });
     const remove = createElement("button", "text-button", "删除");
     remove.type = "button";
@@ -619,10 +687,11 @@ async function loadCheckpoints() {
 async function saveCheckpoint() {
   elements.saveCheckpointButton.disabled = true;
   try {
-    await ensureSession();
+    const sessionId = await ensureSession();
+    requireCurrentSession(sessionId);
     const envKeys = [...new Set(elements.checkpointEnvKeys.value.split(/[,\s]+/).filter(Boolean))];
     const name = elements.checkpointName.value.trim();
-    await api(`/api/v1/sessions/${encodeURIComponent(state.sessionId)}/checkpoint`, { method: "POST", body: JSON.stringify({ ...(name ? { name } : {}), envKeys }) });
+    await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/checkpoint`, { method: "POST", body: JSON.stringify({ ...(name ? { name } : {}), envKeys }) });
     await loadCheckpoints();
     toast("会话快照已保存，可在服务重启后恢复。");
   } catch (error) { toast(errorText(error), "error"); }
@@ -631,9 +700,11 @@ async function saveCheckpoint() {
 
 async function forkSession() {
   elements.forkSessionButton.disabled = true;
+  let version;
   try {
     const sessionId = await ensureSession();
-    const version = ++state.sessionVersion;
+    requireCurrentSession(sessionId);
+    version = beginSessionChange();
     const session = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/fork`, { method: "POST", body: "{}" });
     if (version !== state.sessionVersion) { adoptSession(session, false); toast("已创建分叉，可从会话列表切换。"); return; }
     resetSelectedJob();
@@ -641,7 +712,7 @@ async function forkSession() {
     await loadJobs();
     toast("已从当前目录和环境创建独立会话。");
   } catch (error) { toast(errorText(error), "error"); }
-  finally { elements.forkSessionButton.disabled = false; }
+  finally { finishSessionChange(version); elements.forkSessionButton.disabled = false; }
 }
 
 let manifestDirty = false;
@@ -686,7 +757,7 @@ function renderTaskParameters() {
   const task = state.tasks.find((candidate) => candidate.id === elements.taskSelect.value);
   elements.taskParameters.replaceChildren();
   elements.taskStepsPreview.replaceChildren();
-  elements.runTaskButton.disabled = !task;
+  setExecuting(state.executing);
   elements.taskDescription.textContent = task?.description || "选择任务后填写参数，步骤将依次执行，失败时停止。";
   if (!task) return;
   for (const [name, definition] of Object.entries(task.parameters || {})) {
@@ -724,13 +795,14 @@ async function runTask(event) {
     elements.taskParameters.querySelectorAll("[data-parameter]").forEach((field) => { values[field.dataset.parameter] = field.value; });
     const parameters = taskParameters(task, values);
     const sessionId = await ensureSession();
+    requireCurrentSession(sessionId);
     const version = state.sessionVersion;
     const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ sessionId, taskId: task.id, parameters }) });
     if (version === state.sessionVersion) { navigate("console"); await selectJob(payload.job?.jobId || payload.jobId); }
     else toast("任务已在原会话启动，可在全部会话历史中查看。");
     await loadJobs();
   } catch (error) { toast(errorText(error), "error"); }
-  finally { state.submitting = false; setExecuting(activeJob(state.selectedJob)); elements.runTaskButton.disabled = false; }
+  finally { state.submitting = false; setExecuting(activeJob(state.selectedJob)); }
 }
 
 async function saveTasks() {
@@ -907,8 +979,7 @@ async function loadPlugins(force = false) {
   }
 }
 
-async function synchronizeSessions() {
-  const version = ++state.sessionVersion;
+async function synchronizeSessions(version) {
   const payload = await api("/api/v1/sessions");
   if (version !== state.sessionVersion) return false;
   const sessions = (payload.sessions || []).filter((session) => typeof session.sessionId === "string" && typeof session.state?.cwd === "string");
@@ -921,23 +992,23 @@ async function synchronizeSessions() {
     elements.sessionSelect.replaceChildren();
     elements.sessionLabel.textContent = "正在创建";
     persistSessions();
-    const created = await ensureSession();
-    if (state.sessionId !== created) return false;
+    const created = await api("/api/v1/sessions", { method: "POST", body: JSON.stringify({ cwd: elements.cwdInput.value || "/workspace" }) });
+    if (version !== state.sessionVersion) { adoptSession(created, false); return false; }
+    adoptSession(created);
   }
   return true;
 }
 
 async function connect() {
-  const sessionVersion = state.sessionVersion;
+  const version = beginSessionChange();
   setConnection("", "正在连接");
   try {
     const capabilities = await api("/api/v1/capabilities");
     state.capabilities = capabilities.capabilities || [];
     if (elements.authDialog.open) elements.authDialog.close();
     elements.authError.textContent = "";
-    if (sessionVersion !== state.sessionVersion) return;
-    if (!await synchronizeSessions()) return;
-    const version = state.sessionVersion;
+    if (version !== state.sessionVersion) return;
+    if (!await synchronizeSessions(version)) return;
     await Promise.all([loadRuntime(), loadJobs(), loadCheckpoints(), loadTasks()]);
     if (version !== state.sessionVersion) return;
     const latest = state.jobs.find((job) => job.sessionId === state.sessionId);
@@ -948,7 +1019,7 @@ async function connect() {
       setConnection("offline", "连接失败");
       toast(errorText(error), "error");
     }
-  }
+  } finally { finishSessionChange(version); }
 }
 
 function bindEvents() {

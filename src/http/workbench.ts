@@ -1,5 +1,5 @@
 import { PosixLoomError } from "../core/errors.js";
-import { parseExecutionRequest } from "../core/execution-request.js";
+import { parseJobRequest } from "../core/job-request.js";
 import { JobManager, type JobStep } from "../core/jobs.js";
 import { ProjectTaskStore } from "../core/tasks.js";
 import { SessionCheckpointStore } from "../core/checkpoints.js";
@@ -88,27 +88,23 @@ export class WorkbenchHttp {
       const jobs = await this.jobs();
       if (method === "GET") return ok({ jobs: jobs.list(url.searchParams.get("sessionId") ?? undefined) });
       if (method === "POST") {
-        if (typeof body.sessionId !== "string") return invalid("sessionId is required");
-        this.service.sessionSnapshot(body.sessionId);
-        if (body.label !== undefined && (typeof body.label !== "string" || body.label.length > 256)) return invalid("Job label must be at most 256 characters");
+        const parsed = parseJobRequest(body);
+        const sessionId = parsed.sessionId!;
+        this.service.sessionSnapshot(sessionId);
         let steps: JobStep[];
-        let artifacts = stringList(body.artifacts);
-        let label = body.label as string | undefined;
+        let { artifacts, label } = parsed;
         let terminal;
-        if (body.taskId !== undefined) {
-          if (typeof body.taskId !== "string" || body.input !== undefined || body.terminal !== undefined) return invalid("Task jobs require a taskId and cannot also specify input or terminal");
-          if (body.parameters !== undefined && (!body.parameters || typeof body.parameters !== "object" || Array.isArray(body.parameters))) return invalid("Task parameters must be an object");
-          const resolved = await this.tasks.resolve(body.taskId, body.parameters as Record<string, string> | undefined);
+        if (parsed.kind === "task") {
+          const resolved = await this.tasks.resolve(parsed.taskId, parsed.parameters);
           steps = resolved.steps;
           artifacts = artifacts ?? resolved.artifacts;
           label ??= resolved.label;
         } else {
-          const parsed = parseExecutionRequest(body, { code: "HTTP_WORKBENCH_INVALID" });
-          const { input, cwd, envDelta, statePolicy, timeoutMs } = parsed;
+          const { input, cwd, envDelta, statePolicy, timeoutMs } = parsed.execution;
           steps = [{ id: "command", input, cwd, envDelta, statePolicy, timeoutMs }];
-          terminal = parsed.terminal;
+          terminal = parsed.execution.terminal;
         }
-        return ok({ job: await jobs.submit({ sessionId: body.sessionId, label, steps, artifacts, terminal, clientId }) }, 202);
+        return ok({ job: await jobs.submit({ sessionId, label, steps, artifacts, terminal, clientId }) }, 202);
       }
     }
     const job = path.match(/^\/api\/v1\/jobs\/([^/]+)(?:\/(events|cancel|input|resize|eof|artifacts)(?:\/([^/]+))?)?$/);

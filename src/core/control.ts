@@ -273,8 +273,8 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
       await send({ type: "error", id, code: "CONTROL_PROTOCOL_MISMATCH", message: "Unsupported control protocol version" });
       return;
     }
-    if (!request.type) {
-      await send({ type: "error", id, code: "CONTROL_REQUEST_INVALID", message: "Request type is required" });
+    if (typeof request.type !== "string" || !request.type) {
+      await send({ type: "error", id, code: "CONTROL_REQUEST_INVALID", message: "Request type must be a nonempty string" });
       return;
     }
     try {
@@ -468,7 +468,8 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
           continue;
         }
         // fire-and-forget：请求处理与读循环解耦，慢命令不会阻塞后续请求的接收。
-        const priority = ["cancel", "shutdown", "terminal.input", "terminal.resize", "terminal.eof"].includes(String((frame as ControlRequest).type));
+        const requestType = (frame as ControlRequest).type;
+        const priority = typeof requestType === "string" && ["cancel", "shutdown", "terminal.input", "terminal.resize", "terminal.eof"].includes(requestType);
         if (tasks.size >= limits.maxPendingRequests + (priority ? 16 : 0)) {
           rejectedRequests += 1;
           const id = (frame as ControlRequest).id;

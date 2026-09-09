@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { appendFile, mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { JobManager, type JobManagerOptions, type JobStep } from "../src/core/jobs.js";
 import { PosixLoomService } from "../src/core/service.js";
+import { EXECUTION_BACKENDS } from "../src/plugins/contracts.js";
+import type { RuntimePlugin } from "../src/plugins/kernel.js";
 import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
 
 const nodeStep = (id: string, code: string): JobStep => ({ id, input: { kind: "argv", argv: ["node", "-e", code] }, statePolicy: "isolated" });
@@ -103,6 +105,80 @@ test("background work survives caller detachment, supports running cancellation,
   try { assert.equal(restored.get(next.jobId).status, "cancelled"); }
   finally { await restored.close(); }
 });
+
+test("terminal job completion rejects active and queued controls without delivering later input", async (context) => {
+  const attached = deferred(), finish = deferred(), releaseInput = deferred();
+  const delivered: string[] = [];
+  const plugin: RuntimePlugin = {
+    manifest: { id: "test.stalled-terminal", version: "1.0.0", description: "Terminal cleanup fixture", provides: [EXECUTION_BACKENDS.id] },
+    activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "stalled-terminal", mode: "native", async execute({ interactive }) {
+      interactive!.attach(async (event) => { delivered.push(event.type === "input" ? event.data.toString() : event.type); await releaseInput.promise; });
+      attached.resolve();
+      await finish.promise;
+      return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+    } }, { priority: 10000 }); },
+  };
+  const { runtime } = await runtimeFixture(context, {}, [plugin]);
+  const service = new PosixLoomService(runtime), manager = await JobManager.create(service);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const job = await manager.submit({ sessionId: service.createSession(), terminal: { columns: 80, rows: 24 }, steps: [nodeStep("terminal", "0")] });
+    await attached.promise;
+    const controls = Promise.allSettled([manager.input(job.jobId, Buffer.from("first")), manager.input(job.jobId, Buffer.from("second")), manager.resize(job.jobId, 100, 30), manager.eof(job.jobId)]);
+    await new Promise<void>((done) => setImmediate(done));
+    assert.deepEqual(delivered, ["first"]);
+    finish.resolve();
+    assert.equal((await manager.wait(job.jobId)).status, "completed");
+    const results = await Promise.race([controls, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Completed job left controls pending")), 1000); })]);
+    for (const result of results) { assert.equal(result.status, "rejected"); if (result.status === "rejected") assert.equal(result.reason.code, "TERMINAL_CLOSED"); }
+    releaseInput.resolve();
+    await new Promise<void>((done) => setImmediate(done));
+    assert.deepEqual(delivered, ["first"]);
+  } finally { clearTimeout(timer); finish.resolve(); releaseInput.resolve(); await manager.close(); }
+});
+
+for (const failure of ["fstat", "realpath"] as const) {
+  test(`artifact ${failure} failures after opening the source do not leak its descriptor`, () => {
+    // Fault injection is isolated from the test runner and the other running jobs.
+    const source = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { join, resolve } from 'node:path';
+      import { JobManager } from ${JSON.stringify(new URL("../src/core/jobs.js", import.meta.url).href)};
+      import { PosixLoomService } from ${JSON.stringify(new URL("../src/core/service.js", import.meta.url).href)};
+      import { runtimeFixture } from ${JSON.stringify(new URL("./helpers/runtime-fixture.js", import.meta.url).href)};
+      const cleanup = [], originalOpen = fs.openSync, originalStat = fs.fstatSync, originalRealpath = fs.realpathSync.native;
+      let manager, sourceFd, sourcePath, statCalls = 0, injected = false, leaked = false;
+      try {
+        const {runtime, root} = await runtimeFixture({after(fn){cleanup.push(fn);}});
+        const service = new PosixLoomService(runtime);
+        manager = await JobManager.create(service);
+        sourcePath = join(root, 'report.txt');
+        fs.openSync = (path, ...args) => { const fd = originalOpen(path, ...args); if (resolve(String(path)) === sourcePath) sourceFd = fd; return fd; };
+        fs.fstatSync = (fd, ...args) => {
+          if (${JSON.stringify(failure)} === 'fstat' && fd === sourceFd && ++statCalls === 2) { injected = true; throw new Error('Injected source stat failure'); }
+          return originalStat(fd, ...args);
+        };
+        fs.realpathSync.native = (path, ...args) => {
+          if (${JSON.stringify(failure)} === 'realpath' && sourceFd !== undefined && !injected && resolve(String(path)) === sourcePath) { injected = true; fs.unlinkSync(sourcePath); }
+          return originalRealpath(path, ...args);
+        };
+        syncBuiltinESMExports();
+        const job = await manager.submit({sessionId:service.createSession(), artifacts:['/workspace/report.txt'], steps:[{id:'report',input:{kind:'argv',argv:['node','-e',"require('fs').writeFileSync('report.txt','content')"]}}]});
+        const completed = await manager.wait(job.jobId);
+        try { originalStat(sourceFd); leaked = true; } catch {}
+        console.log(JSON.stringify({injected, leaked, status:completed.status, artifacts:completed.artifacts.map(item => item.artifactId)}));
+      } finally {
+        fs.openSync = originalOpen; fs.fstatSync = originalStat; fs.realpathSync.native = originalRealpath; syncBuiltinESMExports();
+        if (leaked) fs.closeSync(sourceFd);
+        await manager?.close(); for (const fn of cleanup.reverse()) await fn();
+      }
+    `;
+    const probe = spawnSync(process.execPath, ["--input-type=module", "-e", source], { encoding: "utf8", timeout: 10_000, windowsHide: true });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.deepEqual(JSON.parse(probe.stdout.trim()), { injected: true, leaked: false, status: "failed", artifacts: ["output"] });
+  });
+}
 
 test("a log quota cancels producers and preserves an explicit truncated final result", async (context) => {
   const { manager, sessionId } = await fixture(context, { maxLogBytes: 4096 });

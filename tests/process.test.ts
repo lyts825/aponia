@@ -136,6 +136,78 @@ test("interactive delivery remains bounded after the native sink is attached", a
   interactive.terminate();
 });
 
+for (const late of ["resolve", "reject", "never"] as const) {
+  test(`interactive termination settles attached controls before a sink can ${late}`, async () => {
+    const interactive = new InteractiveProcessController();
+    const delivered: string[] = [];
+    let release!: () => void, reject!: (error: unknown) => void;
+    const blocked = new Promise<void>((resolve, fail) => { release = resolve; reject = fail; });
+    interactive.attach((event) => { delivered.push(event.type); return blocked; });
+    const first = interactive.write("first"), second = interactive.write("second"), resize = interactive.resize(100, 30), eof = interactive.end();
+    assert.equal(interactive.end(), eof);
+    const settled = Promise.allSettled([first, second, resize, eof]);
+    await Promise.resolve();
+    assert.deepEqual(delivered, ["input"]);
+    const ended = new Error("terminal ended");
+    interactive.terminate(ended);
+    interactive.terminate(new Error("duplicate termination"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const results = await Promise.race([settled, new Promise<never>((_resolve, fail) => { timer = setTimeout(() => fail(new Error("Terminated controls did not settle")), 1000); })]);
+      assert.deepEqual(results, Array.from({ length: 4 }, () => ({ status: "rejected", reason: ended })));
+      if (late === "resolve") release();
+      else if (late === "reject") reject(new Error("late sink rejection"));
+      await new Promise<void>((done) => setImmediate(done));
+      assert.deepEqual(delivered, ["input"], "Queued input, resize and EOF must never reach a terminated sink");
+      await assert.rejects(interactive.resize(80, 24), (error) => error === ended);
+    } finally { clearTimeout(timer); }
+  });
+}
+
+test("interactive delivery preserves FIFO and EOF after synchronous and asynchronous failures", async () => {
+  const interactive = new InteractiveProcessController();
+  const failure = new Error("first write failed");
+  const delivered: string[] = [];
+  const first = interactive.write("first"), resize = interactive.resize(100, 30), next = interactive.write("next"), eof = interactive.end();
+  const settled = Promise.allSettled([first, resize, next, eof]);
+  interactive.attach((event) => {
+    delivered.push(event.type === "input" ? event.data.toString() : event.type);
+    if (delivered.length === 1) throw failure;
+    if (event.type === "resize") return Promise.reject(undefined);
+  });
+  assert.deepEqual(await settled, [{ status: "rejected", reason: failure }, { status: "rejected", reason: undefined }, { status: "fulfilled", value: undefined }, { status: "fulfilled", value: undefined }]);
+  assert.deepEqual(delivered, ["first", "resize", "next", "eof"]);
+  assert.equal(interactive.end(), eof);
+  await assert.rejects(interactive.write("after EOF"), { code: "TERMINAL_INPUT_CLOSED" });
+  interactive.terminate();
+});
+
+test("termination before the scheduled dispatch does not invoke the attached sink", async () => {
+  const interactive = new InteractiveProcessController();
+  const pending = interactive.write("queued before attach");
+  let calls = 0;
+  interactive.attach(() => { calls += 1; });
+  const rejected = assert.rejects(pending, { code: "TERMINAL_CLOSED" });
+  interactive.terminate();
+  await rejected;
+  assert.equal(calls, 0);
+});
+
+test("EOF can be retried after the bounded event queue drains", async () => {
+  const interactive = new InteractiveProcessController();
+  const pending = Array.from({ length: 256 }, () => interactive.resize(80, 24));
+  await assert.rejects(interactive.end(), { code: "TERMINAL_INPUT_BUFFER_FULL" });
+  const delivered: string[] = [];
+  interactive.attach((event) => { delivered.push(event.type); });
+  await Promise.all(pending);
+  await interactive.write("input remains open after rejected EOF");
+  const eof = interactive.end();
+  assert.equal(interactive.end(), eof);
+  await eof;
+  assert.deepEqual(delivered, [...Array<string>(256).fill("resize"), "input", "eof"]);
+  interactive.terminate();
+});
+
 test("report IO failures settle as a crashed outcome", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "posixloom-report-io-"));
   const reportPath = join(fixture, "report-directory");

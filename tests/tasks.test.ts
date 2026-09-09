@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PosixLoomService } from "../src/core/service.js";
+import { RuntimeManager } from "../src/core/runtime.js";
 import { ProjectTaskStore, TASK_LIMITS, parseTaskDefinition } from "../src/core/tasks.js";
-import { runtimeFixture } from "./helpers/runtime-fixture.js";
+import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
 
 const task = { id: "inspect", title: "Inspect project", parameters: { target: { type: "string", required: true }, mode: { type: "enum", values: ["quick", "full"], default: "quick" } }, steps: [{ id: "files", input: { kind: "argv", argv: ["rg", "--files", "${target}"] }, cwd: "/workspace", envDelta: { MODE: "selected:${mode}" } }], artifacts: ["/workspace/result-${mode}.json"] };
 
@@ -124,6 +126,78 @@ test("concurrent task saves preserve both declarations and manifest replacements
   await first.saveManifest({ schemaVersion: 1, tasks: [] });
   assert.deepEqual(await first.list(), []);
 });
+
+for (const aliasKind of ["junction", "short-path"] as const) {
+  test(`task writes through a ${aliasKind} share one lane before and after the manifest exists`, { skip: aliasKind === "short-path" && process.platform !== "win32" }, async (context) => {
+    const { runtime, root } = await runtimeFixture(context);
+    let alias: string;
+    if (aliasKind === "junction") {
+      const workspace = join(root, "project");
+      await mkdir(workspace);
+      alias = join(root, "project-alias");
+      await symlink(workspace, alias, process.platform === "win32" ? "junction" : "dir");
+      runtime.config.runtime.runtime.workspace = workspace;
+    } else {
+      const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      alias = execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", [
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+        "Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public static class TaskShortPath { [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true)] public static extern uint GetShortPathName(string path, StringBuilder output, uint length); }'",
+        "$buffer = [System.Text.StringBuilder]::new(32768)",
+        "$size = [TaskShortPath]::GetShortPathName($env:POSIXLOOM_TEST_LONG_PATH, $buffer, $buffer.Capacity)",
+        "if ($size -eq 0 -or $size -ge $buffer.Capacity) { throw 'GetShortPathName failed' }",
+        "$buffer.ToString()",
+      ].join("; ")], { encoding: "utf8", windowsHide: true, env: { ...process.env, POSIXLOOM_TEST_LONG_PATH: root } }).trim();
+      if (alias.toLowerCase() === root.toLowerCase()) {
+        context.skip("The filesystem does not provide an 8.3 alias for the workspace");
+        return;
+      }
+    }
+    const previousDataRoot = process.env.POSIXLOOM_DATA_ROOT, previousWorkspace = process.env.POSIXLOOM_WORKSPACE;
+    let aliasRuntime: RuntimeManager;
+    process.env.POSIXLOOM_DATA_ROOT = runtime.config.dataRoot;
+    process.env.POSIXLOOM_WORKSPACE = alias;
+    try { aliasRuntime = await RuntimeManager.create(root); }
+    finally {
+      if (previousDataRoot === undefined) delete process.env.POSIXLOOM_DATA_ROOT; else process.env.POSIXLOOM_DATA_ROOT = previousDataRoot;
+      if (previousWorkspace === undefined) delete process.env.POSIXLOOM_WORKSPACE; else process.env.POSIXLOOM_WORKSPACE = previousWorkspace;
+    }
+    try {
+      const first = new ProjectTaskStore(new PosixLoomService(runtime));
+      const second = new ProjectTaskStore(new PosixLoomService(aliasRuntime));
+      assert.notEqual(first.manifestPath.toLowerCase(), second.manifestPath.toLowerCase());
+      const firstList = first.list.bind(first), secondList = second.list.bind(second);
+      for (const phase of ["create", "update"]) {
+        const entered = deferred(), release = deferred();
+        let overlappingRead = false;
+        first.list = async () => {
+          const tasks = await firstList();
+          if (phase === "create") {
+            // The first caller acquired its lane before these paths existed;
+            // the alias must retain that lane after they become real paths.
+            await mkdir(dirname(first.manifestPath));
+            await writeFile(first.manifestPath, JSON.stringify({ schemaVersion: 1, tasks }));
+          }
+          entered.resolve();
+          await release.promise;
+          return tasks;
+        };
+        second.list = async () => { overlappingRead = true; return secondList(); };
+        const writes = [first.save({ ...task, id: `${phase}-first` })];
+        try {
+          await Promise.race([entered.promise, writes[0]]);
+          writes.push(second.save({ ...task, id: `${phase}-second` }));
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(overlappingRead, false, "The alias must wait for the preceding write before reading the manifest");
+          release.resolve();
+          await Promise.all(writes);
+        } finally { release.resolve(); await Promise.allSettled(writes); }
+      }
+      assert.deepEqual((await firstList()).map((entry) => entry.id).sort(), ["create-first", "create-second", "update-first", "update-second"]);
+      await Promise.all([first.delete("create-first"), second.save({ ...task, id: "retained" })]);
+      assert.deepEqual((await firstList()).map((entry) => entry.id).sort(), ["create-second", "retained", "update-first", "update-second"]);
+    } finally { await aliasRuntime.close(); }
+  });
+}
 
 test("task reads reject oversized files and symlinked manifest directories", async (context) => {
   const { runtime, root } = await runtimeFixture(context);

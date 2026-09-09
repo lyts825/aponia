@@ -538,16 +538,17 @@ export class JobManager {
   private async captureArtifact(job: StoredJob, path: string): Promise<void> {
     const host = this.validateArtifactPath(path, true);
     const sourceFd = secureFile(host);
-    const before = fstatSync(sourceFd);
-    const actualPath = realpathSync.native(host);
-    const artifactId = randomUUID();
-    const destination = join(this.jobDirectory(job.record.jobId), "artifacts", `${artifactId}.bin`);
-    let reserved = false, captured = false;
+    let destination: string | undefined;
+    let reservedBytes = 0, captured = false;
     try {
+      const before = fstatSync(sourceFd);
+      const actualPath = realpathSync.native(host);
+      const artifactId = randomUUID();
+      destination = join(this.jobDirectory(job.record.jobId), "artifacts", `${artifactId}.bin`);
       if (before.size > this.options.maxArtifactBytes) fail("JOB_ARTIFACT_QUOTA", "Artifact exceeds the per-file size limit");
       if (this.totalBytes + before.size > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Artifact exceeds the total storage quota");
       this.totalBytes += before.size;
-      reserved = true;
+      reservedBytes = before.size;
       const destinationHandle = await open(destination, "wx", 0o600);
       try {
         const hash = createHash("sha256");
@@ -572,7 +573,7 @@ export class JobManager {
       } finally { await destinationHandle.close(); }
     } finally {
       closeSync(sourceFd);
-      if (!captured) { if (reserved) this.totalBytes -= before.size; if (existsSync(destination)) unlinkSync(destination); }
+      if (!captured) { this.totalBytes -= reservedBytes; if (destination && existsSync(destination)) unlinkSync(destination); }
     }
   }
 

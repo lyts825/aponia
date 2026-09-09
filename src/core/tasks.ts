@@ -188,31 +188,36 @@ export class ProjectTaskStore {
   async resolve(taskId: string, supplied: unknown = {}): Promise<ResolvedProjectTask> {
     const definition = (await this.list()).find((task) => task.id === taskId);
     if (!definition) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
-    if (!isRecord(supplied)) return invalid("Task parameter values must be an object");
-    const parameters = definition.parameters ?? {};
-    if (Object.keys(supplied).some((key) => !Object.hasOwn(parameters, key))) return invalid("Unknown task parameter");
-    const values: Record<string, string> = Object.create(null);
-    for (const [name, parameter] of Object.entries(parameters)) {
-      const value = Object.hasOwn(supplied, name) ? textValue(supplied[name], "parameter value") : parameter.default;
-      if (value === undefined && parameter.required) return invalid(`Missing required parameter: ${name}`);
-      if (value !== undefined && parameter.type === "enum" && !parameter.values!.includes(value)) return invalid(`Parameter is outside its allowed values: ${name}`);
-      if (value !== undefined) values[name] = value;
-    }
-    const substitute = (input: string): string => input.replace(placeholder, (_match, name: string) => {
-      if (!Object.hasOwn(values, name)) return invalid(`Missing parameter used by a task step: ${name}`);
-      return values[name];
-    });
-    const steps = definition.steps.map((step): JobStep => {
-      const input = step.input.kind === "argv" ? { kind: "argv" as const, argv: step.input.argv.map(substitute) } : step.input;
-      const cwd = step.cwd === undefined ? undefined : substitute(step.cwd);
-      if (cwd !== undefined) virtualPath(cwd);
-      const envDelta = step.envDelta ? Object.fromEntries(Object.entries(step.envDelta).map(([key, value]) => [key, value === null ? null : substitute(value)])) : undefined;
-      const resolved = { ...step, input, cwd, envDelta };
-      parseExecutionRequest(resolved, { code: "TASK_INVALID", allowTerminal: false });
-      if (envDelta) validateStatePatch({ baseStateVersion: 0n, setEnv: Object.fromEntries(Object.entries(envDelta).filter((entry): entry is [string, string] => entry[1] !== null)), removeEnv: Object.entries(envDelta).filter(([, value]) => value === null).map(([key]) => key) }, { version: 0n, cwd: cwd ?? "/workspace", exportedEnv: {} }, "cwd-env");
-      return resolved;
-    });
-    const artifacts = (definition.artifacts ?? []).map((path) => { const resolved = substitute(path); textValue(resolved, "artifact"); virtualPath(resolved); return resolved; });
-    return { label: definition.title || definition.id, steps, artifacts };
+    return resolveTaskDefinition(definition, supplied);
   }
+}
+
+/** Resolve a validated local or remote task definition without filesystem effects. */
+export function resolveTaskDefinition(definition: TaskDefinition, supplied: unknown = {}): ResolvedProjectTask {
+  if (!isRecord(supplied)) return invalid("Task parameter values must be an object");
+  const parameters = definition.parameters ?? {};
+  if (Object.keys(supplied).some((key) => !Object.hasOwn(parameters, key))) return invalid("Unknown task parameter");
+  const values: Record<string, string> = Object.create(null);
+  for (const [name, parameter] of Object.entries(parameters)) {
+    const value = Object.hasOwn(supplied, name) ? textValue(supplied[name], "parameter value") : parameter.default;
+    if (value === undefined && parameter.required) return invalid(`Missing required parameter: ${name}`);
+    if (value !== undefined && parameter.type === "enum" && !parameter.values!.includes(value)) return invalid(`Parameter is outside its allowed values: ${name}`);
+    if (value !== undefined) values[name] = value;
+  }
+  const substitute = (input: string): string => input.replace(placeholder, (_match, name: string) => {
+    if (!Object.hasOwn(values, name)) return invalid(`Missing parameter used by a task step: ${name}`);
+    return values[name];
+  });
+  const steps = definition.steps.map((step): JobStep => {
+    const input = step.input.kind === "argv" ? { kind: "argv" as const, argv: step.input.argv.map(substitute) } : step.input;
+    const cwd = step.cwd === undefined ? undefined : substitute(step.cwd);
+    if (cwd !== undefined) virtualPath(cwd);
+    const envDelta = step.envDelta ? Object.fromEntries(Object.entries(step.envDelta).map(([key, value]) => [key, value === null ? null : substitute(value)])) : undefined;
+    const resolved = { ...step, input, cwd, envDelta };
+    parseExecutionRequest(resolved, { code: "TASK_INVALID", allowTerminal: false });
+    if (envDelta) validateStatePatch({ baseStateVersion: 0n, setEnv: Object.fromEntries(Object.entries(envDelta).filter((entry): entry is [string, string] => entry[1] !== null)), removeEnv: Object.entries(envDelta).filter(([, value]) => value === null).map(([key]) => key) }, { version: 0n, cwd: cwd ?? "/workspace", exportedEnv: {} }, "cwd-env");
+    return resolved;
+  });
+  const artifacts = (definition.artifacts ?? []).map((path) => { const resolved = substitute(path); textValue(resolved, "artifact"); virtualPath(resolved); return resolved; });
+  return { label: definition.title || definition.id, steps, artifacts };
 }

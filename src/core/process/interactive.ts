@@ -17,13 +17,39 @@ interface PendingInteractiveEvent {
   reject: (error: unknown) => void;
 }
 
+type DeliveryOutcome = { ok: true } | { ok: false; error: unknown };
+interface DeliveryToken {
+  start?: () => void;
+  finish?: (outcome: DeliveryOutcome) => void;
+}
+
+// Promise callbacks retain only a detachable token, even when a sink never settles.
+function finishDelivery(token: DeliveryToken, outcome: DeliveryOutcome): void {
+  const finish = token.finish;
+  token.start = token.finish = undefined;
+  finish?.(outcome);
+}
+function observeDelivery(token: DeliveryToken, result: void | Promise<void>): void {
+  void Promise.resolve(result).then(
+    () => finishDelivery(token, { ok: true }),
+    (error) => finishDelivery(token, { ok: false, error }),
+  );
+}
+function scheduleDelivery(token: DeliveryToken): void {
+  queueMicrotask(() => {
+    const start = token.start;
+    token.start = undefined;
+    start?.();
+  });
+}
+
 const MAX_PENDING_INTERACTIVE_BYTES = 1024 * 1024;
 const MAX_PENDING_INTERACTIVE_EVENTS = 256;
 
 /**
  * 可在命令启动前接收输入的交互控制器。
  * CLI/Harness 与进程启动是并发的，因此在 Native Host 附加 sink 前
- * 到达的少量输入会有界缓冲；附加后所有事件经 Promise lane 严格保序，
+ * 到达的少量输入会有界缓冲；附加后所有事件经同一 FIFO 队列严格保序，
  * 且未送达的输入在整个生命周期内都受 1 MiB / 256 事件双重上限约束。
  */
 export class InteractiveProcessController {
@@ -31,7 +57,7 @@ export class InteractiveProcessController {
   private readonly pending: PendingInteractiveEvent[] = [];
   private pendingBytes = 0;
   private pendingEvents = 0;
-  private lane: Promise<void> = Promise.resolve();
+  private active?: { item: PendingInteractiveEvent; token: DeliveryToken };
   private inputEnded = false;
   private endPromise?: Promise<void>;
   private terminalError?: Error;
@@ -47,20 +73,34 @@ export class InteractiveProcessController {
     }
     this.pendingBytes += bytes;
     this.pendingEvents += 1;
-    if (this.sink) return this.deliver(event, bytes);
-    return new Promise<void>((resolve, reject) => this.pending.push({ event, bytes, resolve, reject }));
+    return new Promise<void>((resolve, reject) => {
+      this.pending.push({ event, bytes, resolve, reject });
+      this.pump();
+    });
   }
 
-  private deliver(event: InteractiveControlEvent, bytes: number): Promise<void> {
-    const sink = this.sink;
-    if (!sink) return Promise.reject(new PosixLoomError("TERMINAL_NOT_ATTACHED", "Interactive process is not attached"));
-    const delivery = this.lane.then(() => sink(event));
-    const tracked = delivery.finally(() => {
-      this.pendingBytes -= bytes;
-      this.pendingEvents -= 1;
-    });
-    this.lane = tracked.catch(() => undefined);
-    return tracked;
+  private release(item: PendingInteractiveEvent): void {
+    this.pendingBytes -= item.bytes;
+    this.pendingEvents -= 1;
+  }
+
+  private pump(): void {
+    if (!this.sink || this.active || this.terminalError) return;
+    const item = this.pending.shift();
+    if (!item) return;
+    const token: DeliveryToken = {};
+    this.active = { item, token };
+    token.finish = (outcome) => {
+      this.active = undefined;
+      this.release(item);
+      if (outcome.ok) item.resolve(); else item.reject(outcome.error);
+      this.pump();
+    };
+    token.start = () => {
+      try { observeDelivery(token, this.sink!(item.event)); }
+      catch (error) { finishDelivery(token, { ok: false, error }); }
+    };
+    scheduleDelivery(token);
   }
 
   /** 写入一段原始终端输入（单次上限 64 KiB）。 */
@@ -101,9 +141,7 @@ export class InteractiveProcessController {
     if (this.sink) throw new PosixLoomError("TERMINAL_ALREADY_ATTACHED", "Interactive controller is already attached");
     if (this.terminalError) throw this.terminalError;
     this.sink = sink;
-    for (const pending of this.pending.splice(0)) {
-      void this.deliver(pending.event, pending.bytes).then(pending.resolve, pending.reject);
-    }
+    this.pump();
   }
 
   /** @internal 终止控制器并拒绝所有尚未送达的输入。 */
@@ -111,9 +149,15 @@ export class InteractiveProcessController {
     if (this.terminalError) return;
     this.terminalError = error;
     this.sink = undefined;
+    if (this.active) {
+      const { item, token } = this.active;
+      this.active = undefined;
+      token.start = token.finish = undefined;
+      this.release(item);
+      item.reject(error);
+    }
     for (const pending of this.pending.splice(0)) {
-      this.pendingBytes -= pending.bytes;
-      this.pendingEvents -= 1;
+      this.release(pending);
       pending.reject(error);
     }
   }

@@ -2,13 +2,21 @@ import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { PosixLoomError } from "../core/errors.js";
 import { JobManager } from "../core/jobs.js";
-import { ProjectTaskStore } from "../core/tasks.js";
+import { parseJobRequest } from "../core/job-request.js";
+import { parseTaskDefinition, ProjectTaskStore, resolveTaskDefinition } from "../core/tasks.js";
 import { PosixLoomService } from "../core/service.js";
 import { diagnosticReport } from "../core/diagnostics.js";
 import type { RuntimeManager } from "../core/runtime.js";
 
 function json(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item, 2); }
 const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use task list|show|run <id> [--param name=value] [--json]; job list|show|events|cancel|delete|submit [id] [--request file] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
+
+class RemoteRequestError extends PosixLoomError {
+  constructor(code: string, message: string, readonly status: number) { super(code, message); }
+}
+// These responses are emitted before job admission. Other failures, including
+// broken connections or a lost success body, leave ownership uncertain.
+const submissionRejections = new Set(["HTTP_WORKBENCH_INVALID", "TASK_NOT_FOUND", "TASK_INVALID", "JOB_REQUEST_INVALID", "JOB_ARTIFACT_PATH_INVALID", "JOB_LIMIT_REACHED", "JOB_STORAGE_FULL", "SESSION_NOT_FOUND", "JOB_STORE_LOCKED", "SERVER_BUSY", "HTTP_BODY_TOO_LARGE", "HTTP_UNAUTHORIZED", "HTTP_FORBIDDEN"]);
 
 /** Project tasks run locally; jobs and checkpoints address a persistent HTTP service. */
 export async function workbenchCommand(runtime: RuntimeManager, args: string[]): Promise<void> {
@@ -122,7 +130,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const result = await response.json();
-    if (!response.ok) throw new PosixLoomError(result.error?.code ?? "HTTP_REQUEST_FAILED", result.error?.message ?? `HTTP ${response.status}`);
+    if (!response.ok) throw new RemoteRequestError(result.error?.code ?? "HTTP_REQUEST_FAILED", result.error?.message ?? `HTTP ${response.status}`, response.status);
     return result;
   };
   if (group === "diagnostics") { await emit((await api(`/diagnostics${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ""}`)).report); return; }
@@ -134,8 +142,25 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
       if (bytes.length > 1024 * 1024) throw new PosixLoomError("CLI_WORKBENCH_INVALID", "Job request exceeds 1 MiB");
       const body = JSON.parse(bytes.toString("utf8"));
       if (!body || typeof body !== "object" || Array.isArray(body)) throw usage();
-      body.sessionId ??= sessionId ?? (await api("/sessions", "POST", {})).sessionId;
-      await emit(await api("/jobs", "POST", body)); return;
+      body.sessionId ??= sessionId;
+      const parsed = parseJobRequest(body, { code: "CLI_WORKBENCH_INVALID", requireSession: false });
+      if (parsed.kind === "task") {
+        const listing = await api("/tasks");
+        const definition = Array.isArray(listing.tasks) ? listing.tasks.find((task: any) => task?.id === parsed.taskId) : undefined;
+        if (!definition) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
+        resolveTaskDefinition(parseTaskDefinition(definition), parsed.parameters);
+      }
+      const createdSession = parsed.sessionId === undefined ? (await api("/sessions", "POST", {})).sessionId as string : undefined;
+      body.sessionId ??= createdSession;
+      let result;
+      try { result = await api("/jobs", "POST", body); }
+      catch (error) {
+        if (createdSession && error instanceof RemoteRequestError && error.status >= 400 && error.status < 500 && submissionRejections.has(error.code)) {
+          await api(`/sessions/${encodeURIComponent(createdSession)}`, "DELETE").catch(() => undefined);
+        }
+        throw error;
+      }
+      await emit(result); return;
     }
     if (!id) throw usage();
     const path = `/jobs/${encodeURIComponent(id)}`;

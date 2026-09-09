@@ -30,6 +30,53 @@ async function within<T>(promise: Promise<T>): Promise<T> {
 }
 
 for (const busy of [false, true]) {
+  test(`control rejects malformed request types ${busy ? "at capacity" : "without closing active executions"}`, async (context) => {
+    const entered = deferred(), release = deferred();
+    let signal: AbortSignal | undefined;
+    const plugin: RuntimePlugin = {
+      manifest: { id: "test.control-invalid-type", version: "1.0.0", description: "Controlled active execution fixture", provides: [EXECUTION_BACKENDS.id] },
+      activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "blocked", mode: "native", async execute(options) {
+        signal = options.signal; entered.resolve(); await release.promise;
+        return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+      } }, { priority: 10000 }); },
+    };
+    const { runtime } = await runtimeFixture(context, { protocol: { maxPendingRequests: busy ? 1 : 4 } }, [plugin]);
+    const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);
+    void server.catch(() => undefined);
+    try {
+      await within(peer.next());
+      peer.send({ type: "session.create", id: "session" });
+      const sessionId = (await within(peer.next())).result.sessionId;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      peer.send({ type: "execute", id: "running", sessionId, input: { kind: "argv", argv: ["node"] } });
+      await within(entered.promise);
+      for (const [index, type] of [{ toString: null }, ["cancel"], null, 42, ""].entries()) {
+        peer.send({ type, id: `invalid-${index}` });
+        const response = await within(peer.next());
+        assert.equal(response.id, `invalid-${index}`);
+        assert.equal(response.type, "error");
+        assert.equal(response.code, busy ? "SERVER_BUSY" : "CONTROL_REQUEST_INVALID");
+        assert.equal(signal?.aborted, false);
+      }
+      if (!busy) {
+        peer.send({ type: "metrics", id: "while-running" });
+        const response = await within(peer.next());
+        assert.equal(response.type, "result");
+        assert.equal(response.id, "while-running");
+        assert.equal(signal?.aborted, false);
+      }
+      release.resolve();
+      const completed = await within(peer.next());
+      assert.equal(completed.id, "running");
+      assert.deepEqual(completed.result.command, { kind: "exited", exitCode: 0 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      peer.send({ type: "metrics", id: "after-running" });
+      assert.equal((await within(peer.next())).id, "after-running");
+    } finally { release.resolve(); peer.input.end(); await server; }
+  });
+}
+
+for (const busy of [false, true]) {
   test(`control ${busy ? "capacity" : "validation"} errors omit frame-sized invalid IDs and keep the connection usable`, async (context) => {
     const entered = deferred(), release = deferred();
     const plugin: RuntimePlugin = {

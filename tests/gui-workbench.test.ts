@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import xterm from "@xterm/xterm";
 import { InteractiveProcessController } from "../src/core/process/interactive.js";
 
 const { JobEventCursor, activeJob, jobStatus, readSessionState, rememberSession, storageKey, taskParameters, textToBase64 } = await import(new URL("../src/gui/public/workbench.js", import.meta.url).href);
@@ -159,13 +160,14 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     open(): void {}
     onData(action: (text: string) => void): void { this.input = action; }
     onResize(): void {}
+    parser = { registerCsiHandler() {}, registerDcsHandler() {}, registerOscHandler() {} };
     write(_data: Uint8Array, done: () => void): void { done(); }
     clear(): void {}
     dispose(): void {}
     focus(): void {}
   }
   define("Terminal", MockTerminal);
-  define("FitAddon", { FitAddon: class { fit(): void {} } });
+  define("FitAddon", { FitAddon: class { activate(): void {} fit(): void {} dispose(): void {} } });
   define("ResizeObserver", class { observe(): void {} disconnect(): void {} });
   context.after(() => { for (const [name, descriptor] of original) { if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); } });
   const requests: Array<{ path: string; method: string; body: Record<string, unknown>; headers: Headers }> = [];
@@ -183,6 +185,9 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   let taskDelay: (RequestDelay & { method: string }) | undefined;
   let inputDelay: RequestDelay | undefined;
   let jobsDelay: RequestDelay | undefined;
+  let requestDelay: (RequestDelay & { path: string; method: string }) | undefined;
+  let jobEvents: Array<Record<string, unknown>> | undefined;
+  let checkpoints: Array<Record<string, unknown>> = [];
   let otherJobs: Array<Record<string, unknown>> = [];
   const availableJobs = () => [...(storedJob ? [storedJob] : []), ...otherJobs];
   let controller: InteractiveProcessController | undefined;
@@ -192,6 +197,12 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     const method = options.method || "GET";
     const body = options.body ? JSON.parse(String(options.body)) as Record<string, unknown> : {};
     requests.push({ path: url.pathname, method, body, headers: new Headers(options.headers) });
+    if (requestDelay?.path === url.pathname && requestDelay.method === method) {
+      const delay = requestDelay;
+      requestDelay = undefined;
+      delay.entered.resolve();
+      await delay.release.promise;
+    }
     let payload: unknown;
     if (url.pathname === "/config.json") payload = { apiBaseUrl: "http://api.test" };
     else if (url.pathname === "/api/v1/capabilities") payload = { capabilities: [] };
@@ -208,8 +219,13 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       if (!liveSessions.has(sessionId)) return Response.json({ error: { code: "SESSION_NOT_FOUND", message: "Session expired" } }, { status: 404 });
       payload = { sessionId, state: { cwd: liveSessions.get(sessionId) } };
     }
+    else if (url.pathname.endsWith("/fork") || url.pathname.endsWith("/restore")) {
+      const sessionId = `session-${++sessionCount}`;
+      liveSessions.set(sessionId, `/workspace/${sessionId}`);
+      payload = { sessionId, state: { cwd: liveSessions.get(sessionId) } };
+    }
     else if (url.pathname.endsWith("/checkpoint")) payload = { checkpoint: { checkpointId: "checkpoint-1" } };
-    else if (url.pathname === "/api/v1/checkpoints") payload = { checkpoints: [] };
+    else if (url.pathname === "/api/v1/checkpoints") payload = { checkpoints };
     else if (url.pathname === "/api/v1/tasks") {
       const delay = taskDelay?.method === method ? taskDelay : undefined;
       if (delay) { taskDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
@@ -226,8 +242,8 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       if (delay) { jobsDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
     }
     else if (/^\/api\/v1\/jobs\/[^/]+$/.test(url.pathname)) payload = { job: availableJobs().find((job) => job.jobId === url.pathname.split("/").at(-1)) };
-    else if (/^\/api\/v1\/jobs\/[^/]+\/events$/.test(url.pathname)) payload = { events: Number(url.searchParams.get("after")) < 0 ? [{ type: "output", sequence: 0, stream: "stdout", dataBase64: textToBase64("persisted output") }] : [], nextSequence: 0, hasMore: false };
-    else if (controller && ["/api/v1/jobs/job-1/input", "/api/v1/jobs/job-1/eof"].includes(url.pathname)) {
+    else if (/^\/api\/v1\/jobs\/[^/]+\/events$/.test(url.pathname)) payload = { events: (jobEvents || [{ type: "output", sequence: 0, stream: "stdout", dataBase64: textToBase64("persisted output") }]).filter((event) => Number(event.sequence) > Number(url.searchParams.get("after"))), nextSequence: 0, hasMore: false };
+    else if (controller && /^\/api\/v1\/jobs\/[^/]+\/(input|eof)$/.test(url.pathname)) {
       try {
         if (url.pathname.endsWith("/input")) {
           await controller.write(Buffer.from(body.dataBase64 as string, "base64"));
@@ -451,5 +467,174 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       assert.equal(node("jobTitle").textContent, "Fresh session job");
       assert.equal(requests.some((request) => request.path === "/api/v1/jobs/job-other"), false, "The superseded selection must not open its job");
     } finally { delay.release.resolve(); jobsDelay = undefined; }
+  });
+  await context.test("every pending session transition prevents commands and tasks from using the previous session", async () => {
+    storedTasks = { schemaVersion: 1, tasks: [{ id: "pending-task", steps: [{ id: "print", input: { kind: "argv", argv: ["echo", "ready"] } }] }] };
+    node("refreshTasksButton").fire("click");
+    await until(() => node("taskSelect").value === "pending-task" && !node("runTaskButton").disabled);
+    checkpoints = [{ checkpointId: "checkpoint-1", name: "Saved session", cwd: "/workspace/restored", createdAt: "2026-09-09T00:00:00Z" }];
+    node("saveCheckpointButton").fire("click");
+    await until(() => node("checkpointList").children[0]?.children.length === 3);
+    node("interactiveMode").checked = false;
+    node("commandInput").value = "echo current session";
+    const submissions = () => requests.filter((request) => request.path === "/api/v1/jobs" && request.method === "POST");
+    const cases = [
+      { path: () => "/api/v1/sessions/session-other", method: "GET", start: () => { node("sessionSelect").value = "session-other"; node("sessionSelect").fire("change"); } },
+      { path: () => "/api/v1/sessions", method: "POST", start: () => node("newSessionButton").fire("click") },
+      { path: () => `/api/v1/sessions/${node("sessionSelect").value}/fork`, method: "POST", start: () => node("forkSessionButton").fire("click") },
+      { path: () => "/api/v1/checkpoints/checkpoint-1/restore", method: "POST", start: () => node("checkpointList").children[0].children[1].fire("click") },
+      { path: () => "/api/v1/capabilities", method: "GET", start: () => node("authForm").fire("submit") },
+      { path: () => "/api/v1/sessions/expired", method: "GET", start: () => { node("sessionSelect").value = "expired"; node("sessionSelect").fire("change"); } },
+    ];
+    for (const scenario of cases) {
+      const delay = { path: scenario.path(), method: scenario.method, entered: deferred(), release: deferred() };
+      requestDelay = delay;
+      const before = submissions().length;
+      try {
+        scenario.start();
+        await delay.entered.promise;
+        assert.equal(node("runButton").disabled, true, delay.path);
+        assert.equal(node("runTaskButton").disabled, true, delay.path);
+        // Shortcuts and form submissions must be guarded even without a native disabled-button check.
+        node("commandInput").fire("keydown", { key: "Enter", ctrlKey: true });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        node("taskRunForm").fire("submit");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(submissions().length, before, `No work is submitted while ${delay.path} is unresolved`);
+        assert.equal(node("runTaskButton").disabled, true, "A rejected submission cannot re-enable controls during selection");
+      } finally { delay.release.resolve(); }
+      await until(() => !node("runButton").disabled && !node("runTaskButton").disabled);
+      const selected = node("sessionSelect").value;
+      assert.ok(liveSessions.has(selected), "Failure restores the previous valid selection");
+      node("runButton").fire("click");
+      await until(() => submissions().length === before + 1 && !node("runButton").disabled);
+      assert.equal(submissions().at(-1)!.body.sessionId, selected);
+      assert.equal(submissions().at(-1)!.body.cwd, liveSessions.get(selected));
+      node("taskRunForm").fire("submit");
+      await until(() => submissions().length === before + 2 && !node("runTaskButton").disabled);
+      assert.equal(submissions().at(-1)!.body.sessionId, selected);
+      assert.equal(submissions().at(-1)!.body.taskId, "pending-task");
+    }
+    const older = { path: "/api/v1/sessions/session-other", method: "GET", entered: deferred(), release: deferred() };
+    const newer = { path: "/api/v1/sessions/session-fresh", method: "GET", entered: deferred(), release: deferred() };
+    try {
+      requestDelay = older;
+      node("sessionSelect").value = "session-other";
+      node("sessionSelect").fire("change");
+      await older.entered.promise;
+      requestDelay = newer;
+      node("sessionSelect").value = "session-fresh";
+      node("sessionSelect").fire("change");
+      await newer.entered.promise;
+      older.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(node("runButton").disabled, true, "Finishing a superseded selection leaves the latest selection guarded");
+      assert.equal(node("runTaskButton").disabled, true);
+    } finally { older.release.resolve(); newer.release.resolve(); requestDelay = undefined; }
+    await until(() => node("sessionSelect").value === "session-fresh" && !node("runTaskButton").disabled);
+  });
+  await context.test("real xterm answers new queries once across replay and reconnect while keeping user input", async () => {
+    let writeDelay: RequestDelay | undefined;
+    let painted = deferred();
+    let paintMarker = "page painted";
+    const terminals: HeadlessTerminal[] = [];
+    class HeadlessTerminal extends xterm.Terminal {
+      private writes = Promise.resolve();
+      constructor(options: ConstructorParameters<typeof xterm.Terminal>[0]) { super(options); terminals.push(this); }
+      override open(): void {}
+      override write(data: string | Uint8Array, callback?: () => void): void {
+        const delay = writeDelay;
+        writeDelay = undefined;
+        this.writes = this.writes.then(async () => {
+          if (delay) { delay.entered.resolve(); await delay.release.promise; }
+          await new Promise<void>((resolve) => super.write(data, () => {
+            callback?.();
+            if (Buffer.from(data).toString() === paintMarker) painted.resolve();
+            resolve();
+          }));
+        });
+      }
+    }
+    Object.assign(globalThis, { Terminal: HeadlessTerminal });
+    controller = new InteractiveProcessController();
+    const delivered: string[] = [];
+    controller.attach((event) => { if (event.type === "input") delivered.push(event.data.toString()); });
+    const output = (sequence: number, data: string) => ({ type: "output", sequence, stream: "stdout", dataBase64: textToBase64(data) });
+    jobEvents = [output(0, "\u001b[6"), output(1, "n\u001b[6n\u001b[c\u001bP$qm\u001b\\\u001b[?1004h"), output(2, "page painted")];
+    const reopen = () => node("jobList").children.find((row) => row.children[0]?.textContent.includes("test job"))!.children[0].fire("click");
+    try {
+      const delay = { entered: deferred(), release: deferred() };
+      writeDelay = delay;
+      node("interactiveMode").checked = true;
+      node("runButton").fire("click");
+      try {
+        await delay.entered.promise;
+        terminals.at(-1)!.input("typed while first write waits", true);
+        await until(() => delivered.length === 1);
+        assert.deepEqual(delivered, ["typed while first write waits"]);
+      } finally { delay.release.resolve(); }
+      await painted.promise;
+      await until(() => delivered.length === 6);
+      assert.deepEqual(delivered.slice(1), ["\u001b[1;1R", "\u001b[1;1R", "\u001b[?1;2c", "\u001bP1$r0m\u001b\\", "\u001b[O"], "Split queries, multiple responses and enabling focus reporting are answered on the first view");
+
+      const replayDelay = { entered: deferred(), release: deferred() };
+      writeDelay = replayDelay;
+      painted = deferred();
+      reopen();
+      try {
+        await replayDelay.entered.promise;
+        terminals.at(-1)!.input("\u001b[1;1R", true);
+        await until(() => delivered.length === 7);
+      } finally { replayDelay.release.resolve(); }
+      await painted.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(delivered.length, 7, "Historical replies are suppressed, while identical bytes from the user still pass through");
+      terminals.at(-1)!.input("\u001b[I");
+      await until(() => delivered.length === 8);
+      assert.equal(delivered[7], "\u001b[I", "A subsequent browser focus notification is forwarded outside the query parser");
+
+      // Hold an actual follow poll, then deliver a byte-identical query at a new event sequence.
+      const pollDelay = { path: "/api/v1/jobs/job-1/events", method: "GET", entered: deferred(), release: deferred() };
+      requestDelay = pollDelay;
+      try {
+        await pollDelay.entered.promise;
+        painted = deferred();
+        paintMarker = "live page painted";
+        jobEvents.push(output(3, "\u001b[6n"), output(4, paintMarker));
+      } finally { pollDelay.release.resolve(); }
+      await painted.promise;
+      await until(() => delivered.length === 9);
+      assert.equal(delivered[8], "\u001b[1;13R", "A fresh query is answered using the current screen state");
+      assert.deepEqual(JSON.parse(saved.get(storageKey("http://api.test", "terminal-replies:job-1"))!), { sequence: 3, count: 1 });
+      painted = deferred();
+      node("authForm").fire("submit");
+      await painted.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(delivered.length, 9, "Reconnecting and opening the job again does not resend its replies");
+
+      // A newly opened job loads its cursor from storage, as after reloading the page.
+      saved.set(storageKey("http://api.test", "terminal-replies:job-persisted"), JSON.stringify({ sequence: 3, count: 1 }));
+      otherJobs.push({ ...storedJob, jobId: "job-persisted", label: "Persisted terminal" });
+      node("refreshHistoryButton").fire("click");
+      await until(() => node("jobList").textContent.includes("Persisted terminal"));
+      painted = deferred();
+      node("jobList").children.find((row) => row.children[0]?.textContent.includes("Persisted terminal"))!.children[0].fire("click");
+      await painted.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(delivered.length, 9, "The stored cursor also suppresses history in a new terminal response tracker");
+    } finally {
+      writeDelay?.release.resolve();
+      requestDelay?.release.resolve();
+      requestDelay = undefined;
+      jobEvents = undefined;
+      Object.assign(globalThis, { Terminal: MockTerminal });
+      storedJob!.status = "failed";
+      storedJob!.updatedAt = "2026-09-09T00:00:02Z";
+      reopen();
+      await until(() => node("jobStatus").textContent === "失败");
+      controller.terminate();
+      controller = undefined;
+      for (const screen of terminals) screen.dispose();
+    }
   });
 });

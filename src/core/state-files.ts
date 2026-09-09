@@ -1,15 +1,32 @@
 /** Bounded JSON storage shared by task manifests and session checkpoints. */
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { PosixLoomError } from "./errors.js";
 
 const lanes = new Map<string, Promise<unknown>>();
 
+function fileLaneKey(path: string): string {
+  let ancestor = resolve(path);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const physical = join(realpathSync.native(ancestor), ...missing);
+      return process.platform === "win32" ? physical.toLowerCase() : physical;
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) throw error;
+      missing.unshift(basename(ancestor));
+      ancestor = parent;
+    }
+  }
+}
+
 export async function inFileLane<T>(key: string, operation: () => Promise<T>): Promise<T> {
-  key = resolve(key);
-  if (process.platform === "win32") key = key.toLowerCase();
+  // Resolve existing ancestors synchronously so aliases share a lane even on the first save.
+  key = fileLaneKey(key);
   const previous = lanes.get(key) ?? Promise.resolve();
   const current = previous.catch(() => undefined).then(operation);
   lanes.set(key, current);

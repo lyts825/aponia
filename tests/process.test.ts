@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { InteractiveProcessController, NativeEventValidator, NativeFrameDecoder, OutputCollector, encodeNativeFrame, runProcess } from "../src/core/process.js";
+import { MAX_STREAM_CHUNK_BYTES, ProcessOutputForwarder } from "../src/core/process/output.js";
 
 test("output collector preserves every byte up to the configured limit", () => {
   for (const size of [1, 4, 5, 8]) {
@@ -90,6 +91,45 @@ test("process output observer streams binary-safe chunks before completion", asy
   assert.deepEqual(Buffer.concat(events.filter((event) => event.stream === "stderr").map((event) => event.data)), Buffer.from([255, 254]));
   assert.deepEqual(result.stdout, Buffer.from([0, 1, 2, 3]));
   assert.deepEqual(result.stderr, Buffer.from([255, 254]));
+});
+
+test("output delivery records every rejection value and stops queued and subsequent events", async () => {
+  for (const reason of [undefined, null, false, 0, "", new Error("sink failed")]) {
+    for (const asynchronous of [false, true]) {
+      const failures: unknown[] = [];
+      let deliveries = 0, pauses = 0, resumes = 0;
+      const forwarder = new ProcessOutputForwarder(() => {
+        deliveries += 1;
+        if (asynchronous) return Promise.reject(reason);
+        throw reason;
+      }, () => { pauses += 1; }, () => { resumes += 1; }, (error) => failures.push(error));
+      forwarder.push("stdout", Buffer.alloc(MAX_STREAM_CHUNK_BYTES + 1));
+      forwarder.push("stderr", Buffer.from("already queued"));
+      await forwarder.drain(1000);
+      forwarder.push("stdout", Buffer.from("after failure"));
+      await forwarder.drain(1000);
+      assert.equal(forwarder.failed, true);
+      assert.deepEqual(failures, [reason], "Failure is reported once, even without a rejection reason");
+      assert.equal(deliveries, 1, "No queued or later output is delivered after a failed sink");
+      assert.equal(pauses, 1);
+      assert.equal(resumes, 1);
+    }
+  }
+});
+
+test("a delayed output rejection without a reason cannot report successful process completion", async () => {
+  const result = await runProcess({
+    program: process.execPath,
+    args: ["-e", "process.stdout.write('output before exit')"],
+    cwd: process.cwd(),
+    env: { ...process.env } as Record<string, string>,
+    timeoutMs: 5000,
+    maxOutputBytes: 1024,
+    outputDrainTimeoutMs: 1000,
+    onOutput: () => new Promise<void>((_resolve, reject) => setTimeout(() => reject(undefined), 200)),
+  });
+  assert.deepEqual(result.outcome, { kind: "crashed", errorCode: "OUTPUT_SINK_FAILED" });
+  assert.equal(result.stdout.toString(), "output before exit");
 });
 
 test("process completion has a hard deadline when an output sink never settles", async () => {

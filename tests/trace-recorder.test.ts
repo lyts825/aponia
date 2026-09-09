@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, rmdir, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { TraceRecorder, readTraceEvents, traceFilePath } from "../src/core/trace.js";
 import { summarizeTraces } from "../src/core/trace-summary.js";
+import { RotatingTraceWriter } from "../src/core/trace-writer.js";
 
 test("trace ring retains newest events in order and does not expose mutable references", async () => {
   const recorder = new TraceRecorder(3, false, ".");
@@ -75,6 +76,34 @@ test("multiple Runtime trace writers serialize writes and rotation at a shared p
   assert.equal(events.length, 80);
   assert.equal(new Set(events.map((event) => String(event.writer) + ":" + String(event.index))).size, 80);
   for (const recorder of recorders) assert.equal((recorder.diagnostics().persistence as any).dropped, 0);
+});
+
+test("trace writers using directory aliases share rotation before and after the file exists", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "posixloom-trace-alias-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, "physical"), alias = join(root, "alias");
+  await mkdir(directory);
+  await symlink(directory, alias, process.platform === "win32" ? "junction" : "dir");
+  const paths = [join(directory, "trace.jsonl"), join(alias, "trace.jsonl")];
+  const expected: number[] = [];
+  for (let round = 0; round < 4; round += 1) {
+    const writers = paths.map((path, index) => {
+      const writer = new RotatingTraceWriter(path, { traceMaxFileBytes: 128, traceRetainedFiles: 10, traceFlushIntervalMs: 60_000 });
+      const id = round * 2 + index;
+      writer.enqueue(`${JSON.stringify({ id, text: "x".repeat(80) })}\n`);
+      expected.push(id);
+      return writer;
+    });
+    await Promise.all(writers.map((writer) => writer.close()));
+    for (const writer of writers) { assert.equal(writer.snapshot().dropped, 0); assert.equal(writer.snapshot().written, 1); }
+    for (const name of await readdir(directory)) assert.ok((await stat(join(directory, name))).size <= 128, "Alias writers must not both append against a stale size");
+  }
+  const records: { id: number }[] = [];
+  for (const name of await readdir(directory)) {
+    const lines = (await readFile(join(directory, name), "utf8")).trim().split("\n");
+    records.push(...lines.map((line) => JSON.parse(line)));
+  }
+  assert.deepEqual(records.map((record) => record.id).sort((left, right) => left - right), expected);
 });
 
 test("trace summary reports measured fallback candidates without interpreting command arguments", () => {

@@ -91,7 +91,7 @@ export class ProcessOutputForwarder {
   private sequence = 0;
   private pending = 0;
   private lane: Promise<void> = Promise.resolve();
-  private sinkFailure: unknown;
+  private sinkFailed = false;
 
   constructor(
     private readonly sink: ProcessRunOptions["onOutput"],
@@ -101,20 +101,20 @@ export class ProcessOutputForwarder {
   ) {}
 
   private fail(error: unknown): void {
-    if (this.sinkFailure !== undefined) return;
-    this.sinkFailure = error;
+    if (this.sinkFailed) return;
+    this.sinkFailed = true;
     this.onFailure(error);
   }
 
   push(stream: ProcessOutputEvent["stream"], data: Buffer): void {
-    if (!this.sink || !data.length || this.sinkFailure) return;
+    if (!this.sink || !data.length || this.sinkFailed) return;
     for (let offset = 0; offset < data.length; offset += MAX_STREAM_CHUNK_BYTES) {
       const chunk = Buffer.from(data.subarray(offset, Math.min(offset + MAX_STREAM_CHUNK_BYTES, data.length)));
       const event: ProcessOutputEvent = { sequence: this.sequence++, stream, data: chunk };
       this.pending += 1;
       if (this.pending === 1) this.pause();
       this.lane = this.lane
-        .then(() => this.sinkFailure === undefined ? this.sink?.(event) : undefined)
+        .then(() => this.sinkFailed ? undefined : this.sink?.(event))
         .catch((error) => {
           this.fail(error);
         })
@@ -144,6 +144,6 @@ export class ProcessOutputForwarder {
   }
 
   get failed(): boolean {
-    return this.sinkFailure !== undefined;
+    return this.sinkFailed;
   }
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 import xterm from "@xterm/xterm";
 import { InteractiveProcessController } from "../src/core/process/interactive.js";
 
@@ -90,6 +91,65 @@ test("GUI renders lifecycle states consistently across active and archived jobs"
   for (const status of ["queued", "running"]) assert.equal(activeJob({ status }), true);
   for (const status of ["completed", "failed", "cancelled", "interrupted"]) { assert.equal(activeJob({ status }), false); assert.notEqual(jobStatus(status), status); }
   assert.equal(activeJob(null), false);
+});
+
+test("GUI input queues isolate API origins, pin queued destinations and release settled entries", async () => {
+  const source = await readFile(new URL("../src/gui/public/app.js", import.meta.url), "utf8");
+  const initialization = source.indexOf("void main().catch(");
+  assert.ok(initialization > 0);
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const requests: Array<{ origin: string; text: string; token: string | null }> = [];
+  // Evaluate the actual module with only its startup and imports removed. This
+  // allows one app instance to move between endpoints without duplicating UI bindings.
+  const app = runInNewContext(`${source.slice(0, initialization).replace(/^import[^\n]*\n/gm, "")}\n({ state, terminalInputSender, terminalInputQueues });`, {
+    document: { getElementById: () => ({}) },
+    createTerminalView: () => ({ clear() {}, append() {} }),
+    Headers,
+    fetch: async (input: string, options: RequestInit) => {
+      const text = Buffer.from(JSON.parse(String(options.body)).dataBase64, "base64").toString();
+      requests.push({ origin: new URL(input).origin, text, token: new Headers(options.headers).get("authorization") });
+      if (text === "a") { entered(); await gate; }
+      return text === "failure"
+        ? Response.json({ error: { code: "INPUT_FAILED", message: "Failed input" } }, { status: 400 })
+        : Response.json({ delivered: true });
+    },
+  }) as {
+    state: { apiBaseUrl: string; token: string };
+    terminalInputSender: (jobId: string) => (action: string, body: { dataBase64: string }) => Promise<unknown>;
+    terminalInputQueues: Map<string, Promise<unknown>>;
+  };
+  const body = (text: string) => ({ dataBase64: textToBase64(text) });
+  Object.assign(app.state, { apiBaseUrl: "http://first.test", token: "first-token" });
+  const first = app.terminalInputSender("same-job");
+  const a = first("input", body("a"));
+  const b = first("input", body("b"));
+  try {
+    await started;
+    Object.assign(app.state, { apiBaseUrl: "http://second.test", token: "second-token" });
+    const second = app.terminalInputSender("same-job");
+    await second("input", body("c"));
+    assert.deepEqual(requests.map(({ origin, text }) => [origin, text]), [["http://first.test", "a"], ["http://second.test", "c"]], "A different API can send while the first API remains blocked");
+    Object.assign(app.state, { apiBaseUrl: "http://first.test", token: "updated-first-token" });
+    const reopened = app.terminalInputSender("same-job");
+    const d = reopened("input", body("d"));
+    Object.assign(app.state, { apiBaseUrl: "http://second.test", token: "second-token" });
+    release();
+    await Promise.all([a, b, d]);
+    assert.deepEqual(requests, [
+      { origin: "http://first.test", text: "a", token: "Bearer first-token" },
+      { origin: "http://second.test", text: "c", token: "Bearer second-token" },
+      { origin: "http://first.test", text: "b", token: "Bearer first-token" },
+      { origin: "http://first.test", text: "d", token: "Bearer updated-first-token" },
+    ], "Old and reopened senders share ordering while each queued request retains its destination and credentials");
+    await assert.rejects(second("input", body("failure")), /Failed input/);
+    await second("input", body("after failure"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(requests.at(-1)!.text, "after failure");
+    assert.equal(app.terminalInputQueues.size, 0, "Settled queues do not retain every job visited by the page");
+  } finally { release(); await Promise.allSettled([a, b]); }
 });
 
 test("GUI bindings submit once, reconcile sessions after restart, save checkpoints and retain history", async (context) => {
@@ -227,10 +287,11 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     else if (url.pathname.endsWith("/checkpoint")) payload = { checkpoint: { checkpointId: "checkpoint-1" } };
     else if (url.pathname === "/api/v1/checkpoints") payload = { checkpoints };
     else if (url.pathname === "/api/v1/tasks") {
+      const snapshot = structuredClone(storedTasks);
       const delay = taskDelay?.method === method ? taskDelay : undefined;
       if (delay) { taskDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
       if (method === "POST") { storedTasks = body; payload = storedTasks; }
-      else payload = { tasks: storedTasks.tasks };
+      else payload = { tasks: snapshot.tasks };
     }
     else if (url.pathname === "/api/v1/jobs" && method === "POST") {
       await submitGate;
@@ -393,6 +454,50 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       controller = undefined;
     }
   });
+  await context.test("reopening or reconnecting a terminal shares pending input and EOF order", async () => {
+    for (const reconnect of [false, true]) {
+      controller = new InteractiveProcessController();
+      const delivered: string[] = [];
+      const ended = deferred();
+      controller.attach((event) => {
+        delivered.push(event.type === "input" ? event.data.toString() : event.type);
+        if (event.type === "eof") ended.resolve();
+      });
+      const delay = { entered: deferred(), release: deferred() };
+      inputDelay = delay;
+      const controls = () => requests.filter((request) => /\/jobs\/job-1\/(input|eof)$/.test(request.path));
+      const before = controls().length;
+      try {
+        node("runButton").fire("click");
+        await until(() => node("jobStatus").textContent === "运行中" && !node("terminalInputForm").hidden);
+        screens.at(-1)!.input("a");
+        await delay.entered.promise;
+        screens.at(-1)!.input("b");
+        const previousScreens = screens.length;
+        if (reconnect) node("authForm").fire("submit");
+        else node("jobList").children[0].children[0].fire("click");
+        await until(() => screens.length > previousScreens && !node("terminalInputForm").hidden);
+        screens.at(-1)!.input("c");
+        node("terminalEofButton").fire("click");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(delivered, ["a"], "The new terminal cannot bypass the previous terminal's pending request");
+        assert.equal(controls().length, before + 1);
+        delay.release.resolve();
+        await ended.promise;
+        assert.deepEqual(delivered, ["a", "b", "c", "eof"]);
+        assert.deepEqual(controls().slice(before).map((request) => request.path.split("/").at(-1)), ["input", "input", "input", "eof"]);
+      } finally {
+        delay.release.resolve();
+        inputDelay = undefined;
+        storedJob!.status = "failed";
+        storedJob!.updatedAt = "2026-09-09T00:00:02Z";
+        node("jobList").children[0].children[0].fire("click");
+        await until(() => node("jobStatus").textContent === "失败");
+        controller.terminate();
+        controller = undefined;
+      }
+    }
+  });
   node("saveCheckpointButton").fire("click");
   await until(() => requests.some((request) => request.path.endsWith("/checkpoint")));
   assert.deepEqual(requests.find((request) => request.path.endsWith("/checkpoint"))!.body, { envKeys: [] });
@@ -430,6 +535,34 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       assert.deepEqual(storedTasks, JSON.parse(edited), "The retained revision can be saved with the next click");
       assert.match(node("toast").textContent, /^项目任务清单已保存。$/);
     }
+  });
+  await context.test("an older task refresh cannot replace a manifest after its save and latest refresh complete", async () => {
+    const previous = { schemaVersion: 1, tasks: [{ id: "old-task", steps: [{ id: "print", input: { kind: "argv", argv: ["echo", "old"] } }] }] };
+    const next = { schemaVersion: 1, tasks: [{ id: "new-task", steps: [{ id: "print", input: { kind: "argv", argv: ["echo", "new"] } }] }] };
+    node("taskManifest").value = JSON.stringify(previous);
+    node("taskManifest").fire("input");
+    node("saveTasksButton").fire("click");
+    await until(() => !node("saveTasksButton").disabled);
+    node("taskManifest").value = JSON.stringify(next);
+    node("taskManifest").fire("input");
+    const delay = { method: "GET", entered: deferred(), release: deferred() };
+    taskDelay = delay;
+    try {
+      node("refreshTasksButton").fire("click");
+      await delay.entered.promise;
+      node("saveTasksButton").fire("click");
+      await until(() => !node("saveTasksButton").disabled);
+      assert.deepEqual(JSON.parse(node("taskManifest").value), next);
+      assert.equal(node("taskSelect").value, "new-task");
+      delay.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(JSON.parse(node("taskManifest").value), next, "The editor retains the saved revision after the old GET arrives");
+      assert.equal(node("taskSelect").value, "new-task", "The runnable task list also retains the latest response");
+      assert.match(node("taskStepsPreview").textContent, /echo new/);
+      node("saveTasksButton").fire("click");
+      await until(() => !node("saveTasksButton").disabled);
+      assert.deepEqual(storedTasks, next, "A subsequent save cannot roll back the new manifest");
+    } finally { delay.release.resolve(); taskDelay = undefined; }
   });
   // The server restarts with both remembered sessions gone and a new live session.
   liveSessions.clear();

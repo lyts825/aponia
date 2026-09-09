@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { SessionCheckpointStore } from "../src/core/checkpoints.js";
 import { PosixLoomService } from "../src/core/service.js";
 import { runtimeFixture } from "./helpers/runtime-fixture.js";
+import { stateStoreWorker } from "./helpers/state-store-worker.js";
 
 test("checkpoints survive service reconstruction with only explicitly selected environment values", async (context) => {
   const { runtime, root } = await runtimeFixture(context);
@@ -120,4 +123,29 @@ test("explicit session environments are validated before creating restored state
   assert.throws(() => service.createSession("/workspace", { HOME: "/tmp" }), { code: "STATE_PATCH_REJECTED" });
   assert.throws(() => service.createSession("/workspace", { BAD: "a\0b" }), { code: "STATE_PATCH_REJECTED" });
   assert.equal(service.sessionSnapshot(service.createSession("/workspace", { my_value: "safe" })).exportedEnv.MY_VALUE, "safe");
+});
+
+test("checkpoint transactions enforce the entry quota across processes", { timeout: 15_000 }, async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), store = new SessionCheckpointStore(service);
+  const saved = await store.save(service.createSession());
+  const record = JSON.parse(await readFile(join(store.directory, `${saved.checkpointId}.json`), "utf8"));
+  for (let index = 0; index < 126; index += 1) {
+    const checkpointId = randomUUID();
+    await writeFile(join(store.directory, `${checkpointId}.json`), JSON.stringify({ ...record, checkpointId }));
+  }
+  const options = { root, dataRoot: runtime.config.dataRoot, kind: "checkpoints" as const };
+  const first = stateStoreWorker(context, { ...options, pauseAfterRead: true });
+  assert.equal((await first.waitFor("read")).count, 127);
+  const second = stateStoreWorker(context, options);
+  try {
+    await second.waitFor("started");
+    await delay(100);
+    assert.equal(second.messages.some((message) => message.type === "read"), false);
+  } finally { first.release(); }
+  assert.equal((await first.waitFor("result")).ok, true);
+  assert.deepEqual(await second.waitFor("result"), { type: "result", ok: false, code: "CHECKPOINT_LIMIT_REACHED" });
+  await Promise.all([first.exited, second.exited]);
+  assert.equal((await store.list()).length, 128);
+  assert.equal((await readdir(store.directory)).length, 128, "Transaction lock files must not become checkpoint entries");
 });

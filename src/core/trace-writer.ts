@@ -1,11 +1,10 @@
 import { appendFile, rename, rm, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { fileLaneKey } from "./state-files.js";
 
 // Serialize rotation for embedded Runtime instances that share a data root in this process.
 const fileLanes = new Map<string, Promise<void>>();
 function withFileLane(path: string, operation: () => Promise<void>): Promise<void> {
-  const absolute = resolve(path);
-  const key = process.platform === "win32" ? absolute.toLowerCase() : absolute;
+  const key = fileLaneKey(path);
   const task = (fileLanes.get(key) ?? Promise.resolve()).then(operation);
   const settled = task.catch(() => undefined).finally(() => { if (fileLanes.get(key) === settled) fileLanes.delete(key); });
   fileLanes.set(key, settled);

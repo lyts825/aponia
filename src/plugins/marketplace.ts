@@ -303,8 +303,10 @@ export class PluginMarketplace {
     if (!this.marketplaceUrl) return [];
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    let response: Response | undefined;
+    let bodyConsumed = false;
     try {
-      const response = await this.fetcher(this.marketplaceUrl, {
+      response = await this.fetcher(this.marketplaceUrl, {
         headers: { accept: "application/json", "user-agent": "PosixLoom-Plugin-Marketplace/1" },
         redirect: "error",
         signal: controller.signal,
@@ -322,10 +324,7 @@ export class PluginMarketplace {
             if (done) break;
             receivedBytes += value.byteLength;
             if (receivedBytes > this.maxCatalogBytes) {
-              const error = new PosixLoomError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { bytes: receivedBytes, maximum: this.maxCatalogBytes });
-              controller.abort();
-              await reader.cancel().catch(() => undefined);
-              throw error;
+              throw new PosixLoomError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { bytes: receivedBytes, maximum: this.maxCatalogBytes });
             }
             chunks.push(Buffer.from(value));
           }
@@ -333,6 +332,7 @@ export class PluginMarketplace {
           reader.releaseLock();
         }
       }
+      bodyConsumed = true;
       const bytes = Buffer.concat(chunks, receivedBytes);
       let parsed: unknown;
       try {
@@ -359,6 +359,12 @@ export class PluginMarketplace {
       throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", "Marketplace request failed", { url: this.marketplaceUrl.toString(), cause: String(error) });
     } finally {
       clearTimeout(timer);
+      if (!bodyConsumed) {
+        // Header/status rejection must release the unread body as well as its
+        // timer. Aborting also covers pending network reads and broken bodies.
+        controller.abort();
+        await response?.body?.cancel().catch(() => undefined);
+      }
     }
   }
 

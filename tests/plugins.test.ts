@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,6 +134,57 @@ test("remote catalogs are streamed under a byte limit and cannot redefine built-
     fetch: (async () => new Response(shadowCatalog, { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch,
   });
   await assert.rejects(shadowing.catalog(), (error: any) => error?.code === "PLUGIN_MARKETPLACE_INVALID");
+});
+
+for (const rejection of ["status", "content-length"] as const) {
+  test(`marketplace ${rejection} rejection closes an unfinished response without waiting for its timeout`, async (context) => {
+    const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-rejected-catalog-"));
+    context.after(() => rm(dataRoot, { recursive: true, force: true }));
+    const rejected: Array<{ closed: Promise<void>; socket: Socket }> = [];
+    let valid = false;
+    const server = createServer((request, response) => {
+      if (valid) { response.end(JSON.stringify({ schemaVersion: 1, plugins: [remoteManifest("after-rejection")] })); return; }
+      rejected.push({ closed: new Promise((resolve) => response.once("close", resolve)), socket: request.socket });
+      response.writeHead(rejection === "status" ? 503 : 200, { "content-type": "application/json", "content-length": rejection === "status" ? 512 : 2048 });
+      response.flushHeaders(); // Deliberately never send or finish this body.
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const marketplace = new PluginMarketplace(dataRoot, { marketplaceUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/catalog.json`, maxCatalogBytes: 1024, requestTimeoutMs: 10000 });
+      for (let index = 0; index < 3; index += 1) {
+        await assert.rejects(marketplace.catalog(), (error: any) => error?.code === (rejection === "status" ? "PLUGIN_MARKETPLACE_FAILED" : "PLUGIN_MARKETPLACE_TOO_LARGE"));
+        const pending = rejected[index];
+        assert.ok(pending);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([pending.closed, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Rejected marketplace response stayed connected")), 1000); })]);
+        } finally { if (timer) clearTimeout(timer); }
+        assert.equal(pending.socket.destroyed, true);
+      }
+      valid = true;
+      const catalog = await marketplace.catalog();
+      assert.equal(catalog.find((item) => item.manifest.id === "after-rejection")?.manifest.version, "1.0.0");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+}
+
+test("a consumed marketplace response clears its timer without aborting successful fetches", async (context) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-consumed-catalog-"));
+  context.after(() => rm(dataRoot, { recursive: true, force: true }));
+  let signal: AbortSignal | undefined;
+  const marketplace = new PluginMarketplace(dataRoot, {
+    marketplaceUrl: "https://marketplace.example/catalog.json", requestTimeoutMs: 30,
+    fetch: (async (_url, options) => {
+      signal = options?.signal ?? undefined;
+      return new Response(JSON.stringify({ schemaVersion: 1, plugins: [remoteManifest("consumed-catalog")] }));
+    }) as typeof fetch,
+  });
+  assert.ok((await marketplace.catalog()).some((item) => item.manifest.id === "consumed-catalog"));
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(signal?.aborted, false);
 });
 
 test("installed records cannot assign a built-in id to a remote source", async (context) => {

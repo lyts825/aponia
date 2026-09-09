@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { PosixLoomError } from "./errors.js";
+import { acquireFileLock, type FileLock } from "./file-lock.js";
 
 const lanes = new Map<string, Promise<unknown>>();
 
-function fileLaneKey(path: string): string {
+export function fileLaneKey(path: string): string {
   let ancestor = resolve(path);
   const missing: string[] = [];
   for (;;) {
@@ -24,11 +26,43 @@ function fileLaneKey(path: string): string {
   }
 }
 
+async function withStateLock<T>(path: string, key: string, operation: () => Promise<T>): Promise<T> {
+  // Check the original spelling before using its physical path for lock storage.
+  // Workspace aliases are allowed, but a linked state directory or target is not.
+  await plainDirectory(dirname(path), true);
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State storage must not be a link");
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const lockPath = join(dirname(key), `.${basename(key)}.lock`);
+  const deadline = performance.now() + 30_000;
+  let lock: FileLock;
+  for (;;) {
+    try {
+      lock = acquireFileLock(lockPath, {
+        isStale: ({ pid }) => {
+          try { process.kill(pid, 0); return false; }
+          catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+        },
+        readLegacy: JSON.parse,
+        busyError: () => new PosixLoomError("STATE_STORAGE_BUSY", "State storage is busy in another process"),
+        unsafeError: () => new PosixLoomError("STATE_STORAGE_UNSAFE", "State lock storage must not contain links"),
+      });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "STATE_STORAGE_BUSY" || performance.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
+  try { return await operation(); }
+  finally { lock.release(); }
+}
+
 export async function inFileLane<T>(key: string, operation: () => Promise<T>): Promise<T> {
   // Resolve existing ancestors synchronously so aliases share a lane even on the first save.
+  const path = resolve(key);
   key = fileLaneKey(key);
   const previous = lanes.get(key) ?? Promise.resolve();
-  const current = previous.catch(() => undefined).then(operation);
+  const current = previous.catch(() => undefined).then(() => withStateLock(path, key, operation));
   lanes.set(key, current);
   try { return await current; }
   finally { if (lanes.get(key) === current) lanes.delete(key); }

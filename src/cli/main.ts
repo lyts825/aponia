@@ -103,6 +103,13 @@ function marketplaceFor(dataRoot: string, marketplaceUrl?: string): PluginMarket
   return new PluginMarketplace(dataRoot, { marketplaceUrl });
 }
 
+function completionExitCode(completion: CommandCompletion): number {
+  if (completion.command.kind === "exited") return completion.command.exitCode;
+  if (completion.command.kind === "timed-out") return 124;
+  if (completion.command.kind === "cancelled") return 130;
+  return 1;
+}
+
 function cliJsonCompletion(completion: CommandCompletion): Record<string, unknown> {
   return {
     command: completion.command,
@@ -348,10 +355,7 @@ async function main(): Promise<void> {
           if (completion.stdout.length) process.stdout.write(completion.stdout);
           if (completion.stderr.length) process.stderr.write(completion.stderr);
         }
-        if (completion.command.kind === "exited") process.exitCode = completion.command.exitCode;
-        else if (completion.command.kind === "timed-out") process.exitCode = 124;
-        else if (completion.command.kind === "cancelled") process.exitCode = 130;
-        else process.exitCode = 1;
+        process.exitCode = completionExitCode(completion);
         return;
       }
       throw new Error("Use: posixloom plugin search|list|install|uninstall|run ...");
@@ -427,8 +431,8 @@ async function main(): Promise<void> {
           const completion = await service.execute({ raw: line, sessionId });
           if (completion.stdout.length) process.stdout.write(completion.stdout);
           if (completion.stderr.length) process.stderr.write(completion.stderr);
-          // 非零退出码透传为进程退出码（最后一行生效）。
-          if (completion.command.kind === "exited" && completion.command.exitCode !== 0) process.exitCode = completion.command.exitCode;
+          // Every outcome updates the status; the last nonempty line wins.
+          process.exitCode = completionExitCode(completion);
         } catch (error) {
           // 单行失败不退出 REPL：打印错误并置退出码 1，继续读下一行。
           const posixloomError = asPosixLoomError(error);
@@ -548,10 +552,7 @@ async function main(): Promise<void> {
     if (process.env.POSIXLOOM_RUNTIME_TRACE === "1") console.error(`\n[PosixLoom TRACE] ${JSON.stringify(completion.trace)}`);
     // 退出码映射：正常退出透传；超时 124（对齐 GNU timeout）；取消 130
     //（128 + SIGINT 惯例）；其余异常形态（spawn 失败 / 崩溃等）统一 1。
-    if (completion.command.kind === "exited") process.exitCode = completion.command.exitCode;
-    else if (completion.command.kind === "timed-out") process.exitCode = 124;
-    else if (completion.command.kind === "cancelled") process.exitCode = 130;
-    else process.exitCode = 1;
+    process.exitCode = completionExitCode(completion);
   } finally { await runtime.close(); }
 }
 

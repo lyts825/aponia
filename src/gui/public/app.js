@@ -115,17 +115,17 @@ function requestToken(message = "请输入远程服务的访问令牌。") {
   requestAnimationFrame(() => elements.tokenInput.focus());
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, connection = state) {
   const headers = new Headers(options.headers || {});
   headers.set("accept", "application/json");
-  if (state.token) headers.set("authorization", `Bearer ${state.token}`);
+  if (connection.token) headers.set("authorization", `Bearer ${connection.token}`);
   if (options.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
   let response;
   try {
-    response = await fetch(`${state.apiBaseUrl}${path}`, { ...options, headers });
+    response = await fetch(`${connection.apiBaseUrl}${path}`, { ...options, headers });
   } catch (error) {
     setConnection("offline", "连接失败");
-    throw new ApiError("NETWORK_ERROR", `无法连接 ${state.apiBaseUrl}: ${errorText(error)}`);
+    throw new ApiError("NETWORK_ERROR", `无法连接 ${connection.apiBaseUrl}: ${errorText(error)}`);
   }
   let payload;
   try {
@@ -309,8 +309,22 @@ async function selectSession(id) {
   } finally { finishSessionChange(version); }
 }
 
-function terminalRequest(jobId, action, body = {}) {
-  return api(`/api/v1/jobs/${encodeURIComponent(jobId)}/${action}`, { method: "POST", body: JSON.stringify(body) });
+function terminalRequest(jobId, action, body = {}, connection = state) {
+  return api(`/api/v1/jobs/${encodeURIComponent(jobId)}/${action}`, { method: "POST", body: JSON.stringify(body) }, connection);
+}
+
+const terminalInputQueues = new Map();
+function terminalInputSender(jobId) {
+  const target = { apiBaseUrl: state.apiBaseUrl, token: state.token };
+  const key = JSON.stringify([target.apiBaseUrl, jobId]);
+  return (action, body = {}) => {
+    const connection = { ...target, ...(state.apiBaseUrl === target.apiBaseUrl ? { token: state.token } : {}) };
+    const request = (terminalInputQueues.get(key) || Promise.resolve()).then(() => terminalRequest(jobId, action, body, connection));
+    const pending = request.catch(() => undefined);
+    terminalInputQueues.set(key, pending);
+    void pending.then(() => { if (terminalInputQueues.get(key) === pending) terminalInputQueues.delete(key); });
+    return request;
+  };
 }
 
 function fitTerminal() {
@@ -348,12 +362,7 @@ function openInteractive(job) {
   screen.loadAddon(fit);
   elements.interactiveTerminal.hidden = false;
   screen.open(elements.interactiveTerminal);
-  let inputQueue = Promise.resolve();
-  const enqueueInput = (action, body = {}) => {
-    const request = inputQueue.then(() => terminalRequest(job.jobId, action, body));
-    inputQueue = request.catch(() => undefined);
-    return request;
-  };
+  const enqueueInput = terminalInputSender(job.jobId);
   const replies = terminalReplyState(job.jobId);
   const writes = [];
   let responseContext = null;
@@ -717,6 +726,7 @@ async function forkSession() {
 
 let manifestDirty = false;
 let manifestEditVersion = 0;
+let tasksRequestVersion = 0;
 const exampleManifest = {
   schemaVersion: 1,
   tasks: [{
@@ -729,8 +739,10 @@ const exampleManifest = {
 };
 
 async function loadTasks(replaceEditor = false, editVersion = manifestEditVersion) {
+  const version = ++tasksRequestVersion;
   try {
     const payload = await api("/api/v1/tasks");
+    if (version !== tasksRequestVersion) return;
     state.tasks = payload.tasks || payload.manifest?.tasks || [];
     const selected = elements.taskSelect.value;
     elements.taskSelect.replaceChildren();
@@ -750,7 +762,7 @@ async function loadTasks(replaceEditor = false, editVersion = manifestEditVersio
       manifestDirty = false;
     }
     elements.tasksLocation.textContent = payload.path || payload.manifestPath || "";
-  } catch (error) { toast(errorText(error), "error"); }
+  } catch (error) { if (version === tasksRequestVersion) toast(errorText(error), "error"); }
 }
 
 function renderTaskParameters() {
@@ -814,6 +826,7 @@ async function saveTasks() {
     try { manifest = JSON.parse(elements.taskManifest.value); }
     catch { throw new Error("任务清单不是有效 JSON，请检查引号、逗号与括号。"); }
     if (manifest?.schemaVersion !== 1 || !Array.isArray(manifest.tasks)) throw new Error("任务清单需要 schemaVersion: 1 和 tasks 数组。");
+    tasksRequestVersion += 1;
     await api("/api/v1/tasks", { method: "POST", body: JSON.stringify(manifest) });
     await loadTasks(true, editVersion);
     toast(editVersion === manifestEditVersion ? "项目任务清单已保存。" : "提交时的任务清单已保存，后续修改尚未保存。");

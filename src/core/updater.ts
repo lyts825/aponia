@@ -33,7 +33,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { PosixLoomError } from "./errors.js";
-import { isSafeRuntimeId } from "./config.js";
+import { isSafeRuntimeId, selectRuntime } from "./config.js";
 import { readJsonSafe, REQUIRED_RUNTIME_COMPONENTS, RuntimeManager, validateRuntimeManifest } from "./runtime.js";
 import type { RuntimeManifest } from "./types.js";
 import type { RuntimeRelease, RuntimeUpdateFeed, UpdateHistoryEntry, UpdateState, UpdateLock, UpdateCheckResult, UpdateApplyResult } from "./update/contracts.js";
@@ -173,6 +173,12 @@ export class RuntimeUpdater {
     } finally { await lock.release(); }
   }
 
+  /** Resolve under the update lock: snapshots and saved metadata can both lag the actual pointer. */
+  private async currentSelection(): Promise<UpdateHistoryEntry> {
+    const selected = await selectRuntime(this.runtime.config.runRoot, this.runtime.config.dataRoot, this.runtime.recoveryRequired);
+    return { runtimeId: selected.id, source: selected.source };
+  }
+
   /**
    * 安装单个 release（私有核心流程，全程持有 update.lock 互斥）。
    * 任何一步失败都不触碰既有 Runtime 目录与 current 指针；
@@ -193,10 +199,9 @@ export class RuntimeUpdater {
    *         UPDATE_EXTRACTION_FAILED / UPDATE_ALREADY_RUNNING 及提交阶段的错误。
    */
   private async install(release: RuntimeRelease): Promise<UpdateApplyResult> {
-    // 先取互斥锁，再登记当前选择（回滚目标）与本次使用的暂存/归档路径（随机后缀防冲突）。
+    // 全程持有互斥锁；暂存/归档路径用随机后缀防冲突，提交时读取已持久化的当前选择。
     const lockPath = join(this.updateRoot, "update.lock");
     const lock = await this.acquireLock(lockPath);
-    const previous: UpdateHistoryEntry = { runtimeId: this.runtime.snapshot.runtimeId, source: this.runtime.snapshot.source };
     const staging = join(this.runtime.config.dataRoot, "runtime", "staging", `${release.runtimeId}-${randomUUID()}`);
     const archive = join(this.updateRoot, `${release.runtimeId}-${randomUUID()}.zip`);
     let operationError: unknown;
@@ -270,7 +275,9 @@ export class RuntimeUpdater {
       // 阶段 10 事务提交：把更新前的选择压入历史（去掉与本次重复的旧记录、上限 20 条），
       // commitSelection 原子切换 current 指针并写 state.json（失败自动恢复旧指针）。
       const state = await readState(this.statePath);
-      const history = [previous, ...state.history.filter((entry) => entry.runtimeId !== previous.runtimeId || entry.source !== previous.source)].slice(0, 20);
+      const previous = await this.currentSelection();
+      const history = [previous, ...state.history.filter((entry) => entry.runtimeId !== previous.runtimeId || entry.source !== previous.source)]
+        .filter((entry) => entry.runtimeId !== release.runtimeId || entry.source !== "data").slice(0, 20);
       await this.commitSelection(release.runtimeId, { ...state, active: { runtimeId: release.runtimeId, source: "data" }, history, lastError: undefined });
       return { status: "installed", runtimeId: release.runtimeId, previousRuntimeId: previous.runtimeId, restartRequired: true };
     } catch (error) {
@@ -340,7 +347,7 @@ export class RuntimeUpdater {
       }
       // 当前选择压回历史栈（支持连续回滚）；bundled/development 源传 undefined，
       // 表示删除 dataRoot 指针、回退到发行包内置选择。
-      const current: UpdateHistoryEntry = { runtimeId: this.runtime.snapshot.runtimeId, source: this.runtime.snapshot.source };
+      const current = await this.currentSelection();
       await this.commitSelection(previous.source === "data" ? previous.runtimeId : undefined, { ...state, active: previous, history: [current, ...state.history] });
       return { runtimeId: previous.runtimeId, restartRequired: true };
     } catch (error) {

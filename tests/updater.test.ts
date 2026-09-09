@@ -20,7 +20,7 @@ function treeSha256(entries: Array<[string, Buffer]>): string {
   return sha256(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([name, contents]) => `${name}\0${sha256(contents)}\n`).join(""));
 }
 
-function writeReleaseFixture(root: string, runtimeId: string): void {
+function writeReleaseFixture(root: string, runtimeId: string, runtimeSemver = "1.0.0"): void {
   const definitions = [
     ["node", "node", "node/node.exe"], ["msys2", "msys", "msys/usr/bin/bash.exe"],
     ["mingit", "native/mingit", "native/mingit/cmd/git.exe"], ["ripgrep", "native/rg", "native/rg/rg.exe"],
@@ -44,7 +44,7 @@ function writeReleaseFixture(root: string, runtimeId: string): void {
   mkdirSync(join(root, "licenses"));
   writeFileSync(join(root, "licenses", "NOTICE.txt"), "fixture licenses");
   writeFileSync(join(root, "SBOM.spdx.json"), JSON.stringify({ spdxVersion: "SPDX-2.3", packages: [] }));
-  writeFileSync(join(root, "manifest.json"), JSON.stringify({ manifestVersion: 1, runtimeId, runtimeSemver: "1.0.0", mode: "release", required: definitions.map(([id]) => id), components, licenses: ["licenses/NOTICE.txt"], sourceLockSha256: "ab".repeat(32), sbom: "SBOM.spdx.json" }));
+  writeFileSync(join(root, "manifest.json"), JSON.stringify({ manifestVersion: 1, runtimeId, runtimeSemver, mode: "release", required: definitions.map(([id]) => id), components, licenses: ["licenses/NOTICE.txt"], sourceLockSha256: "ab".repeat(32), sbom: "SBOM.spdx.json" }));
 }
 
 /** Exercise the same alias shape returned by %TEMP% on Windows CI runners. */
@@ -220,6 +220,94 @@ for (const outcome of ["success", "failure"] as const) {
     }
   });
 }
+
+test("rollback uses committed selections across repeated calls without restarting", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const original = { runtimeId: runtime.snapshot.runtimeId, source: "development" as const };
+  const installed = { runtimeId: "runtime-new", source: "data" as const };
+  mkdirSync(join(root, "runtime", "versions", original.runtimeId), { recursive: true });
+  writeFileSync(join(root, "runtime", "current"), original.runtimeId);
+  writeFileSync(join(root, "runtime", "versions", original.runtimeId, "manifest.json"), JSON.stringify(runtime.snapshot.manifest));
+  writeReleaseFixture(join(runtime.config.dataRoot, "runtime", "versions", installed.runtimeId), installed.runtimeId);
+  const pointer = join(runtime.config.dataRoot, "runtime", "current");
+  const statePath = join(runtime.config.dataRoot, "updates", "state.json");
+  // Another updater has selected a release while this process still runs the development snapshot.
+  writeFileSync(pointer, installed.runtimeId);
+  writeFileSync(statePath, JSON.stringify({ active: installed, history: [original] }));
+  const updater = new RuntimeUpdater(runtime);
+  for (const expected of [original, installed, original]) {
+    const previous = JSON.parse(readFileSync(statePath, "utf8")).active;
+    assert.equal((await updater.rollback()).runtimeId, expected.runtimeId);
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.deepEqual(state.active, expected);
+    assert.deepEqual(state.history, [previous]);
+    if (expected.source === "data") assert.equal(readFileSync(pointer, "utf8"), expected.runtimeId);
+    else assert.equal(existsSync(pointer), false);
+    assert.equal(runtime.snapshot.runtimeId, original.runtimeId);
+  }
+});
+
+for (const source of ["data", "bundled"] as const) {
+  test(`rollback follows a changed ${source} pointer when saved active metadata is stale`, async (context) => {
+    const { runtime, root } = await runtimeFixture(context);
+    const prior = { runtimeId: "runtime-prior", source: "data" as const };
+    const selected = { runtimeId: "runtime-current", source };
+    writeReleaseFixture(join(runtime.config.dataRoot, "runtime", "versions", prior.runtimeId), prior.runtimeId);
+    const selectedRoot = source === "data" ? runtime.config.dataRoot : root;
+    writeReleaseFixture(join(selectedRoot, "runtime", "versions", selected.runtimeId), selected.runtimeId);
+    writeFileSync(join(selectedRoot, "runtime", "current"), selected.runtimeId);
+    const statePath = join(runtime.config.dataRoot, "updates", "state.json");
+    writeFileSync(statePath, JSON.stringify({ active: { runtimeId: runtime.snapshot.runtimeId, source: runtime.snapshot.source }, history: [prior] }));
+    const updater = new RuntimeUpdater(runtime);
+    assert.equal((await updater.rollback()).runtimeId, prior.runtimeId);
+    assert.deepEqual(JSON.parse(readFileSync(statePath, "utf8")).history, [selected]);
+    assert.equal((await updater.rollback()).runtimeId, selected.runtimeId);
+    assert.deepEqual(JSON.parse(readFileSync(statePath, "utf8")).active, selected);
+    const dataPointer = join(runtime.config.dataRoot, "runtime", "current");
+    if (source === "data") assert.equal(readFileSync(dataPointer, "utf8"), selected.runtimeId);
+    else assert.equal(existsSync(dataPointer), false);
+  });
+}
+
+test("successive installs retain the last selected release and retries preserve rollback history", { skip: process.platform !== "win32" }, async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const original = { runtimeId: runtime.snapshot.runtimeId, source: "development" as const };
+  const pointer = join(runtime.config.dataRoot, "runtime", "current");
+  const statePath = join(runtime.config.dataRoot, "updates", "state.json");
+  const feedPath = join(root, "feed.json");
+  const archive = join(root, "runtime.zip");
+  Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: feedPath, requireSignature: false });
+  const updater = new RuntimeUpdater(runtime);
+  let previous = original.runtimeId;
+  for (const version of ["1.0.0", "2.0.0"]) {
+    const runtimeId = `runtime-${version}`;
+    const candidate = join(root, runtimeId);
+    writeReleaseFixture(candidate, runtimeId, version);
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -Path (Join-Path $env:POSIXLOOM_TEST_CANDIDATE '*') -DestinationPath $env:POSIXLOOM_TEST_ARCHIVE -Force"], {
+      windowsHide: true, env: { ...process.env, POSIXLOOM_TEST_CANDIDATE: candidate, POSIXLOOM_TEST_ARCHIVE: archive },
+    });
+    const bytes = readFileSync(archive);
+    const feed: RuntimeUpdateFeed = { feedVersion: 1, signed: { channel: "stable", generatedAt: new Date().toISOString(), runtimes: [{ runtimeId, runtimeSemver: version, platform: `${process.platform}-${process.arch}`, archiveUrl: archive, archiveSha256: sha256(bytes), archiveBytes: bytes.length }] }, signatures: [] };
+    writeFileSync(feedPath, JSON.stringify(feed));
+    const result = await updater.update({ force: true });
+    assert.equal(result.status, "installed");
+    if (result.status !== "installed") assert.fail("Expected an installed release");
+    assert.equal(result.previousRuntimeId, previous);
+    assert.equal(readFileSync(pointer, "utf8"), runtimeId);
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.deepEqual(state.history, version === "1.0.0" ? [original] : [{ runtimeId: previous, source: "data" }, original]);
+    previous = runtimeId;
+  }
+  const history = JSON.parse(readFileSync(statePath, "utf8")).history;
+  assert.equal((await updater.update({ force: true })).status, "installed");
+  assert.deepEqual(JSON.parse(readFileSync(statePath, "utf8")).history, history);
+  for (const expected of ["runtime-1.0.0", "runtime-2.0.0", "runtime-1.0.0"]) {
+    assert.equal((await updater.rollback()).runtimeId, expected);
+    assert.equal(readFileSync(pointer, "utf8"), expected);
+  }
+  assert.equal(runtime.snapshot.runtimeId, original.runtimeId);
+});
 
 test("stale update lock recovery cannot delete a replacement lock", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "posixloom-update-lock-"));

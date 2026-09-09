@@ -275,6 +275,7 @@ async function selectSession(id) {
     resetSelectedJob();
     adoptSession({ ...payload, sessionId: id });
     await loadJobs();
+    if (version !== state.sessionVersion) return;
     const latest = state.jobs.find((job) => job.sessionId === id);
     if (latest) await selectJob(latest.jobId);
   } catch (error) {
@@ -981,11 +982,17 @@ function bindEvents() {
   elements.diagnosticsButton.addEventListener("click", () => void exportDiagnostics());
   elements.jobDiagnosticsButton.addEventListener("click", () => void exportDiagnostics(state.selectedJob?.jobId));
   elements.outputModeButton.addEventListener("click", () => showTerminal(!state.terminalVisible));
+  let terminalInputEditVersion = 0;
+  elements.terminalInput.addEventListener("input", () => { terminalInputEditVersion += 1; });
   elements.terminalInputForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (!activeJob(state.selectedJob) || !state.interactive) return;
     const text = elements.terminalInput.value;
-    void state.interactive.enqueueInput("input", { dataBase64: textToBase64(`${text}\r`) }).then(() => { elements.terminalInput.value = ""; }).catch((error) => toast(errorText(error), "error"));
+    const editVersion = terminalInputEditVersion;
+    const interactive = state.interactive;
+    void interactive.enqueueInput("input", { dataBase64: textToBase64(`${text}\r`) }).then(() => {
+      if (editVersion === terminalInputEditVersion && interactive === state.interactive) elements.terminalInput.value = "";
+    }).catch((error) => toast(errorText(error), "error"));
   });
   elements.terminalEofButton.addEventListener("click", () => {
     if (activeJob(state.selectedJob) && state.interactive) void state.interactive.enqueueInput("eof").catch((error) => toast(errorText(error), "error"));

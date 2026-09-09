@@ -302,6 +302,47 @@ test("retention and job count bounds delete completed history but protect active
   assert.equal(manager.list(sessionId).length, 0);
 });
 
+test("a rejected replacement preserves the retained record, log and artifacts", async (context) => {
+  const { manager, sessionId, service } = await fixture(context, { maxJobs: 1, maxTotalBytes: 20_000 });
+  const first = await manager.submit({ sessionId, artifacts: ["/workspace/report.txt"], steps: [nodeStep("write", 'console.log("retained output");require("fs").writeFileSync("report.txt","retained artifact")')] });
+  const saved = await manager.wait(first.jobId);
+  assert.equal(saved.status, "completed");
+  const artifact = saved.artifacts.find((item) => item.virtualPath === "/workspace/report.txt")!;
+  const recordPath = join(manager.directory, first.jobId, "record.json");
+  const recordBytes = await readFile(recordPath);
+  const log = await manager.readArtifact(first.jobId, "output");
+  const events = await manager.events(first.jobId);
+
+  await assert.rejects(manager.submit({ sessionId, steps: [nodeStep("oversized", `/*${"x".repeat(20_000)}*/`)] }), { code: "JOB_STORAGE_FULL" });
+  assert.deepEqual(manager.list(), [saved]);
+  assert.deepEqual(await readFile(recordPath), recordBytes);
+  assert.deepEqual(await manager.readArtifact(first.jobId, "output"), log);
+  assert.deepEqual(await manager.events(first.jobId), events);
+  assert.equal((await manager.readArtifact(first.jobId, artifact.artifactId)).data.toString(), "retained artifact");
+
+  await manager.close();
+  const restored = await JobManager.create(service, { maxJobs: 1, maxTotalBytes: 20_000 });
+  try {
+    assert.deepEqual(restored.get(first.jobId), saved);
+    assert.deepEqual(await restored.readArtifact(first.jobId, "output"), log);
+    assert.equal((await restored.readArtifact(first.jobId, artifact.artifactId)).data.toString(), "retained artifact");
+  } finally { await restored.close(); }
+});
+
+test("an accepted replacement can use the storage released by its planned eviction", async (context) => {
+  const { manager, sessionId } = await fixture(context, { maxJobs: 1, maxTotalBytes: 20_000 });
+  const first = await manager.submit({ sessionId, steps: [nodeStep("print", 'process.stdout.write("x".repeat(7000))')] });
+  assert.equal((await manager.wait(first.jobId)).status, "completed");
+  const directory = join(manager.directory, first.jobId);
+  const retainedBytes = (await stat(join(directory, "record.json"))).size + (await stat(join(directory, "output.ndjson"))).size;
+  // The old files and the new command alone exceed the quota, before result reservations.
+  assert.ok(retainedBytes + 10_000 > manager.options.maxTotalBytes);
+  const replacement = await manager.submit({ sessionId, steps: [nodeStep("replacement", `/*${"x".repeat(10_000)}*/`)] });
+  assert.equal(existsSync(directory), false);
+  assert.equal((await manager.wait(replacement.jobId)).status, "completed");
+  assert.deepEqual(manager.list().map((job) => job.jobId), [replacement.jobId]);
+});
+
 test("validation and nonterminal controls fail before starting work", async (context) => {
   const { manager, sessionId } = await fixture(context);
   await assert.rejects(manager.submit({ sessionId, steps: [] }), (error: any) => error.code === "JOB_REQUEST_INVALID");

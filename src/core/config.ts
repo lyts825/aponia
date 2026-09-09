@@ -208,8 +208,9 @@ async function readRuntimePointer(path: string): Promise<string | undefined> {
  * allowInvalidPointer 为 true 时，指针读取失败不抛错，而是记入 pointerIssues
  * 并继续向下一级降级，让诊断/恢复工具在坏指针环境下仍能启动；
  * 降级过程中已收集的问题会随最终结果一并返回。
+ * @internal Shared with updater transactions so selection always follows the same pointer chain.
  */
-async function selectRuntime(root: string, dataRoot: string, allowInvalidPointer: boolean): Promise<{
+export async function selectRuntime(root: string, dataRoot: string, allowInvalidPointer: boolean): Promise<{
   id: string;
   root: string;
   source: RuntimeSnapshot["source"];

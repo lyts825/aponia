@@ -403,16 +403,18 @@ export class JobManager {
     this.service.sessionSnapshot(options.sessionId);
     this.prune();
     if ([...this.jobs.values()].filter((job) => job.abort).length >= this.options.maxActiveJobs) fail("JOB_LIMIT_REACHED", "The active job limit has been reached");
-    while (this.jobs.size >= this.options.maxJobs) {
-      const oldest = [...this.jobs.values()].filter((job) => terminal(job.record.status) && !job.abort).sort((a, b) => a.record.updatedAt.localeCompare(b.record.updatedAt))[0];
-      if (!oldest) fail("JOB_LIMIT_REACHED", "All retained job slots are active");
-      this.remove(oldest);
-    }
+    // Plan count-based evictions first; a rejected replacement must not erase history.
+    const evictionCount = Math.max(0, this.jobs.size - this.options.maxJobs + 1);
+    const evictions = [...this.jobs.values()].filter((job) => terminal(job.record.status) && !job.abort)
+      .sort((a, b) => a.record.updatedAt.localeCompare(b.record.updatedAt)).slice(0, evictionCount);
+    if (evictions.length < evictionCount) fail("JOB_LIMIT_REACHED", "All retained job slots are active");
     const created = now();
     const record: JobRecord = { jobId: randomUUID(), sessionId: options.sessionId, label: options.label ?? "Untitled job", status: "queued", createdAt: created, updatedAt: created, steps, artifacts: [], artifactPaths: artifacts, terminal: options.terminal ? { ...options.terminal } : undefined, truncated: false, logBytes: 0, nextSequence: 0 };
     const metadataBytes = Buffer.byteLength(JSON.stringify(record));
     const reserve = 4096 + steps.length * 2048 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
-    if (metadataBytes + reserve > MAX_METADATA_BYTES || this.totalBytes + metadataBytes + reserve > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Insufficient space to retain this job and its final result");
+    const reclaimedBytes = evictions.reduce((bytes, job) => bytes + job.diskBytes + job.reserve, 0);
+    if (metadataBytes + reserve > MAX_METADATA_BYTES || this.totalBytes - reclaimedBytes + metadataBytes + reserve > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Insufficient space to retain this job and its final result");
+    for (const job of evictions) this.remove(job);
     const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map() };
     const directory = this.jobDirectory(record.jobId);
     mkdirSync(join(directory, "artifacts"), { recursive: true, mode: 0o700 });

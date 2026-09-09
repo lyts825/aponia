@@ -182,6 +182,9 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   type RequestDelay = { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> };
   let taskDelay: (RequestDelay & { method: string }) | undefined;
   let inputDelay: RequestDelay | undefined;
+  let jobsDelay: RequestDelay | undefined;
+  let otherJobs: Array<Record<string, unknown>> = [];
+  const availableJobs = () => [...(storedJob ? [storedJob] : []), ...otherJobs];
   let controller: InteractiveProcessController | undefined;
   let storedTasks: Record<string, unknown> = { schemaVersion: 1, tasks: [] };
   define("fetch", async (input: string, options: RequestInit = {}) => {
@@ -217,9 +220,13 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       await submitGate;
       storedJob = { jobId: "job-1", sessionId: body.sessionId, label: "test job", status: controller ? "running" : "failed", createdAt: "2026-09-09T00:00:00Z", updatedAt: "2026-09-09T00:00:01Z", terminal: body.terminal, steps: [{ id: "command", input: body.input, status: "failed", outcome: { kind: "exited", exitCode: 7 } }], artifacts: [{ artifactId: "output", name: "output.ndjson", size: 24 }], artifactErrors: [{ virtualPath: "/workspace/<missing>.json", error: { code: "ARTIFACT_NOT_FOUND", message: "Missing report " + "x".repeat(2000) } }] };
       payload = { job: storedJob };
-    } else if (url.pathname === "/api/v1/jobs") payload = { jobs: storedJob && (url.searchParams.get("sessionId") === storedJob.sessionId || !url.searchParams.has("sessionId")) ? [storedJob] : [] };
-    else if (url.pathname === "/api/v1/jobs/job-1") payload = { job: storedJob };
-    else if (url.pathname === "/api/v1/jobs/job-1/events") payload = { events: Number(url.searchParams.get("after")) < 0 ? [{ type: "output", sequence: 0, stream: "stdout", dataBase64: textToBase64("persisted output") }] : [], nextSequence: 0, hasMore: false };
+    } else if (url.pathname === "/api/v1/jobs") {
+      payload = { jobs: availableJobs().filter((job) => !url.searchParams.has("sessionId") || url.searchParams.get("sessionId") === job.sessionId) };
+      const delay = jobsDelay;
+      if (delay) { jobsDelay = undefined; delay.entered.resolve(); await delay.release.promise; }
+    }
+    else if (/^\/api\/v1\/jobs\/[^/]+$/.test(url.pathname)) payload = { job: availableJobs().find((job) => job.jobId === url.pathname.split("/").at(-1)) };
+    else if (/^\/api\/v1\/jobs\/[^/]+\/events$/.test(url.pathname)) payload = { events: Number(url.searchParams.get("after")) < 0 ? [{ type: "output", sequence: 0, stream: "stdout", dataBase64: textToBase64("persisted output") }] : [], nextSequence: 0, hasMore: false };
     else if (controller && ["/api/v1/jobs/job-1/input", "/api/v1/jobs/job-1/eof"].includes(url.pathname)) {
       try {
         if (url.pathname.endsWith("/input")) {
@@ -322,6 +329,54 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       controller = undefined;
     }
   });
+  await context.test("terminal input responses preserve newer drafts and failed submissions", async () => {
+    controller = new InteractiveProcessController();
+    const markers = new Map<string, ReturnType<typeof deferred>>();
+    controller.attach((event) => { if (event.type === "input") markers.get(event.data.toString())?.resolve(); });
+    try {
+      node("runButton").fire("click");
+      await until(() => node("jobStatus").textContent === "运行中" && !node("terminalInputForm").hidden);
+      for (const draft of ["next unsent command", "submitted command"]) {
+        const delay = { entered: deferred(), release: deferred() };
+        inputDelay = delay;
+        node("terminalInput").value = "submitted command";
+        node("terminalInput").fire("input");
+        node("terminalInputForm").fire("submit");
+        try {
+          await delay.entered.promise;
+          node("terminalInput").value = draft;
+          node("terminalInput").fire("input");
+          // A following queued write proves the prior response handler has finished.
+          const marker = `after response: ${draft}`;
+          const observed = deferred();
+          markers.set(marker, observed);
+          screens.at(-1)!.input(marker);
+          delay.release.resolve();
+          await observed.promise;
+          assert.equal(node("terminalInput").value, draft, "A new edit survives even when its text matches the submitted line");
+        } finally { delay.release.resolve(); }
+      }
+      controller.terminate();
+      for (const draft of ["failed command", "new draft after failure"]) {
+        node("toast").textContent = "";
+        node("terminalInput").value = "failed command";
+        node("terminalInput").fire("input");
+        node("terminalInputForm").fire("submit");
+        if (draft !== "failed command") { node("terminalInput").value = draft; node("terminalInput").fire("input"); }
+        await until(() => node("toast").textContent.includes("TERMINAL_CLOSED"));
+        assert.equal(node("terminalInput").value, draft, "A failed send keeps the draft available");
+      }
+    } finally {
+      inputDelay?.release.resolve();
+      inputDelay = undefined;
+      storedJob!.status = "failed";
+      storedJob!.updatedAt = "2026-09-09T00:00:02Z";
+      node("jobList").children[0].children[0].fire("click");
+      await until(() => node("jobStatus").textContent === "失败");
+      controller.terminate();
+      controller = undefined;
+    }
+  });
   node("saveCheckpointButton").fire("click");
   await until(() => requests.some((request) => request.path.endsWith("/checkpoint")));
   assert.deepEqual(requests.find((request) => request.path.endsWith("/checkpoint"))!.body, { envKeys: [] });
@@ -374,4 +429,27 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   node("authForm").fire("submit");
   await until(() => node("sessionSelect").children.length === 2);
   assert.equal(node("sessionSelect").value, "session-fresh", "A live current session remains selected on reconnect");
+  await context.test("a delayed history response cannot replace a newer session selection", async () => {
+    node("allHistory").checked = true;
+    otherJobs = [
+      { jobId: "job-other", sessionId: "session-other", label: "Other session job", status: "completed", createdAt: "2026-09-09T00:00:00Z", steps: [], artifacts: [] },
+      { jobId: "job-fresh", sessionId: "session-fresh", label: "Fresh session job", status: "completed", createdAt: "2026-09-09T00:00:00Z", steps: [], artifacts: [] },
+    ];
+    const delay = { entered: deferred(), release: deferred() };
+    jobsDelay = delay;
+    try {
+      node("sessionSelect").value = "session-other";
+      node("sessionSelect").fire("change");
+      await delay.entered.promise;
+      node("sessionSelect").value = "session-fresh";
+      node("sessionSelect").fire("change");
+      await until(() => node("jobTitle").textContent === "Fresh session job");
+      delay.release.resolve();
+      // Drain the old response's promise chain without a wall-clock delay.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(node("sessionSelect").value, "session-fresh");
+      assert.equal(node("jobTitle").textContent, "Fresh session job");
+      assert.equal(requests.some((request) => request.path === "/api/v1/jobs/job-other"), false, "The superseded selection must not open its job");
+    } finally { delay.release.resolve(); jobsDelay = undefined; }
+  });
 });

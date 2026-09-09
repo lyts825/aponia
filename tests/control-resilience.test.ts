@@ -20,6 +20,62 @@ function client() {
   };
 }
 
+async function within<T>(promise: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([promise, new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Control response did not arrive")), 5000);
+    })]);
+  } finally { if (timer) clearTimeout(timer); }
+}
+
+for (const busy of [false, true]) {
+  test(`control ${busy ? "capacity" : "validation"} errors omit frame-sized invalid IDs and keep the connection usable`, async (context) => {
+    const entered = deferred(), release = deferred();
+    const plugin: RuntimePlugin = {
+      manifest: { id: "test.control-invalid-id", version: "1.0.0", description: "Controlled request capacity fixture", provides: [EXECUTION_BACKENDS.id] },
+      activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "blocked", mode: "native", async execute() {
+        entered.resolve(); await release.promise;
+        return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+      } }, { priority: 10000 }); },
+    };
+    const { runtime } = await runtimeFixture(context, { protocol: { maxPendingRequests: 1 } }, [plugin]);
+    const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);
+    void server.catch(() => undefined);
+    try {
+      await within(peer.next());
+      if (busy) {
+        peer.send({ type: "session.create", id: "session" });
+        const sessionId = (await within(peer.next())).result.sessionId;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        peer.send({ type: "execute", id: "running", sessionId, input: { kind: "argv", argv: ["node"] } });
+        await within(entered.promise);
+      }
+      const request = { protocolVersion: 1, type: "metrics", id: "" };
+      request.id = "x".repeat(NATIVE_MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify(request)));
+      const frame = encodeNativeFrame(request);
+      assert.equal(frame.length - 4, NATIVE_MAX_FRAME_BYTES);
+      peer.input.write(frame);
+      const rejected = await within(peer.next());
+      assert.equal(rejected.type, "error");
+      assert.equal(rejected.code, busy ? "SERVER_BUSY" : "CONTROL_REQUEST_INVALID");
+      assert.equal(Object.hasOwn(rejected, "id"), false);
+      assert.ok(encodeNativeFrame(rejected).length < 1024);
+      if (busy) {
+        release.resolve();
+        assert.equal((await within(peer.next())).id, "running");
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      peer.send({ type: "metrics", id: "probe" });
+      const probe = await within(peer.next());
+      assert.equal(probe.type, "result");
+      assert.equal(probe.id, "probe");
+    } finally {
+      release.resolve(); peer.input.end(); await server;
+    }
+  });
+}
+
 test("long-lived control connection advertises and enforces bounded replay history", async (context) => {
   const { runtime } = await runtimeFixture(context, { protocol: { replayWindowSize: 3, replayWindowTtlMs: 60000 } });
   const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);

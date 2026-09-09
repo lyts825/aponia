@@ -264,7 +264,8 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
     const id = request.id;
     // id 必填且 1..128 字符：它是响应关联与去重的唯一依据，不可妥协。
     if (!validId(id)) {
-      await send({ type: "error", id, code: "CONTROL_REQUEST_INVALID", message: "Request id is required and must be at most 128 characters" });
+      // Invalid IDs may occupy the entire incoming frame; never reflect them.
+      await send({ type: "error", code: "CONTROL_REQUEST_INVALID", message: "Request id is required and must be at most 128 characters" });
       return;
     }
     // 协议版本不匹配直接拒绝，避免新旧协议语义混淆。
@@ -470,7 +471,8 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
         const priority = ["cancel", "shutdown", "terminal.input", "terminal.resize", "terminal.eof"].includes(String((frame as ControlRequest).type));
         if (tasks.size >= limits.maxPendingRequests + (priority ? 16 : 0)) {
           rejectedRequests += 1;
-          await send({ type: "error", id: (frame as ControlRequest).id, code: "SERVER_BUSY", message: "Control request capacity exhausted" });
+          const id = (frame as ControlRequest).id;
+          await send({ type: "error", ...(validId(id) ? { id } : {}), code: "SERVER_BUSY", message: "Control request capacity exhausted" });
           continue;
         }
         const task = dispatch(frame as ControlRequest);

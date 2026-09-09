@@ -41,3 +41,20 @@ test("native node preserves virtual env-file support for inline commands", async
   assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
   assert.equal(completion.stdout.toString().trim(), "loaded");
 });
+
+test("native node reads env files without losing the following virtual entrypoint", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  await writeFile(join(root, "options.env"), "POSIXLOOM_OPTION_FIXTURE=loaded\n");
+  await writeFile(join(root, "app.cjs"), "console.log(JSON.stringify([process.env.POSIXLOOM_OPTION_FIXTURE, ...process.argv.slice(2)]));\n");
+  for (const options of [
+    ["--env-file", "/workspace/options.env"], ["--env-file=/workspace/options.env"],
+    ["--env-file-if-exists", "/workspace/options.env"], ["--env-file-if-exists=/workspace/options.env"],
+    ["--env-file-if-exists", "/workspace/missing.env", "--env-file", "/workspace/options.env"],
+  ]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv: ["node", ...options, "/workspace/app.cjs", "/workspace/argument"] });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.deepEqual(JSON.parse(completion.stdout.toString()), ["loaded", "/workspace/argument"]);
+  }
+});

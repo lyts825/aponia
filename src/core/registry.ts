@@ -181,7 +181,7 @@ function rgAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapter
 function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): AdapterResult {
   const output = [...argv];
   const decisions: PathDecision[] = [];
-  const moduleOptions = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader"]);
+  const readPathOptions = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists"]);
   const inlineCodeOptions = new Set(["-e", "--eval", "-p", "--print", "--run"]);
   // Scalar option values are not entrypoints. Path-valued options retain their
   // existing path handling; optional --inspect values require an equals sign.
@@ -212,13 +212,13 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
     if (!afterSeparator && token === "--") { afterSeparator = true; continue; }
     if (!afterSeparator && index === 1 && token === "inspect") continue;
 
-    // 预加载模块选项允许独立值、长选项等号形式和 -rPATH 组合形式。
-    if (!afterSeparator && moduleOptions.has(token)) {
+    // 预加载模块和环境文件都是读取路径，消费选项后继续查找脚本入口。
+    if (!afterSeparator && readPathOptions.has(token)) {
       translate(index + 1, "read");
       index += 1;
       continue;
     }
-    const moduleEquals = !afterSeparator ? token.match(/^(--require|--import|--loader|--experimental-loader)=(.*)$/) : undefined;
+    const moduleEquals = !afterSeparator ? token.match(/^(--require|--import|--loader|--experimental-loader|--env-file|--env-file-if-exists)=(.*)$/) : undefined;
     if (moduleEquals?.[2]?.startsWith("/")) {
       const translated = translatePathToken(moduleEquals[2], table, "path-scalar", "read", index, roots(gate, "read"), check(gate));
       output[index] = `${moduleEquals[1]}=${translated.token}`;

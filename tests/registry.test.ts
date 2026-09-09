@@ -141,3 +141,13 @@ test("node consumes required option values and preserves arguments after the ent
     assert.deepEqual(resolved.adapter.decisions, []);
   }
 });
+
+test("node distinguishes env-file reads from the executable script", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const resolved = runtime.registry.resolve("node", ["node", "--env-file", "/workspace/options.env", "--env-file-if-exists=/workspace/override.env", "/workspace/app.cjs", "--env-file=/workspace/argument"], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(resolved);
+  assert.deepEqual(resolved.adapter.argv, ["node", "--env-file", join(runtime.config.workspace, "options.env"), `--env-file-if-exists=${join(runtime.config.workspace, "override.env")}`, join(runtime.config.workspace, "app.cjs"), "--env-file=/workspace/argument"]);
+  assert.deepEqual(resolved.adapter.decisions.map(({ argumentIndex, intent }) => [argumentIndex, intent]), [[2, "read"], [3, "read"], [4, "execute"]]);
+});

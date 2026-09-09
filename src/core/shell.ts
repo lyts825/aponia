@@ -47,11 +47,17 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     return `__posixloom_mount ${quotePosix(toMixedPath(hostPath))} ${quotePosix(mount.virtualPath)} || exit 242`;
   }).join("\n");
   const exports = Object.entries(plan.envPosix)
-    .filter(([key]) => key !== "PWD")
+    // Bash imports its readonly option variables before reading the script.
+    // Assigning them again emits diagnostics and cannot restore the options.
+    .filter(([key]) => key !== "PWD" && key !== "SHELLOPTS" && key !== "BASHOPTS")
     .map(([key, value]) => `export ${key}=${quotePosix(value)}`)
     .join("\n");
   return [
-    "set +e",
+    // SHELLOPTS can enable tracing before the first script line. Save flags in
+    // an array (never exported by allexport) and hide bootstrap environment
+    // assignments without changing the options seen by the user's commands.
+    '__posixloom_startup_options=("$-")',
+    "builtin set +e +x +v",
     mountFunction,
     mounts,
     // TEMP is injected for MSYS startup but, unlike TMP/TMPDIR, is user-owned.
@@ -59,9 +65,14 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     ...(!Object.hasOwn(plan.envPosix, "TEMP") ? ["builtin unset TEMP"] : []),
     exports,
     `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
+    // verbose prints source as Bash parses it, so restore it before the user
+    // group is read. The complete bootstrap has already been parsed by now.
+    'if [[ ${__posixloom_startup_options[0]} == *v* ]]; then builtin set -v; fi',
     // Keep declarations at script scope: a function would make declare/typeset
     // local and discard exported values before the report is collected.
     "{",
+    'if [[ ${__posixloom_startup_options[0]} == *e* ]]; then builtin set -e; fi',
+    'if [[ ${__posixloom_startup_options[0]} == *x* ]]; then builtin set -x; fi',
     plan.commandBody,
     // In batch mode stdin carries this script, not user input. Keep the script
     // stream private while leaving terminal input and explicit redirects usable.

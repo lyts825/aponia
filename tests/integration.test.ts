@@ -131,6 +131,74 @@ test("Shell xtrace preserves user traces without exposing collected environment 
   assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_PRIVATE_VALUE, secret);
 });
 
+for (const options of ["-x", "-v", "-aeuxv"]) {
+  test(`inherited Shell trace options ${options} hide bootstrap values and retain user tracing`, async (context) => {
+    const { runtime } = await runtimeFixture(context);
+    if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+    const service = new PosixLoomService(runtime), sessionId = service.createSession();
+    const secret = "private-bootstrap-sentinel-c1b7";
+    service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { POSIXLOOM_PRIVATE_VALUE: secret }, removeEnv: [] }, "cwd-env");
+    const setup = await service.execute({ sessionId, raw: `shopt -s lastpipe; set ${options}; export SHELLOPTS BASHOPTS; true` });
+    assert.deepEqual(setup.command, { kind: "exited", exitCode: 0 });
+    assert.equal(setup.state.kind, "committed", inspect(setup.state));
+    const expected = service.sessionSnapshot(sessionId).exportedEnv;
+    const streamed: Buffer[] = [];
+    const completion = await service.execute({ sessionId, raw: [
+      "# POSIXLOOM_VERBOSE_BODY_MARKER",
+      "builtin printf '%s\\n' user-trace-marker",
+      "builtin printf '%s\\n%s\\n' \"$SHELLOPTS\" \"$BASHOPTS\"",
+    ].join("\n") }, { onOutput(event) { streamed.push(event.data); } });
+    assert.equal(completion.stdout.includes(Buffer.from(secret)), false, "bootstrap values must stay out of stdout");
+    assert.equal(completion.stderr.includes(Buffer.from(secret)), false, "bootstrap values must stay out of stderr");
+    assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false, "bootstrap values must stay out of streamed output");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 });
+    assert.equal(completion.state.kind, "committed", inspect(completion.state));
+    assert.equal(completion.stdout.toString(), `user-trace-marker\n${expected.SHELLOPTS}\n${expected.BASHOPTS}\n`);
+    if (options.includes("x")) assert.match(completion.stderr.toString(), /\+ builtin printf .*user-trace-marker/);
+    if (options.includes("v")) assert.match(completion.stderr.toString(), /# POSIXLOOM_VERBOSE_BODY_MARKER/);
+    assert.doesNotMatch(completion.stderr.toString(), /readonly variable/);
+    const actual = service.sessionSnapshot(sessionId).exportedEnv;
+    assert.equal(actual.POSIXLOOM_PRIVATE_VALUE, secret);
+    assert.equal(actual.SHELLOPTS, expected.SHELLOPTS);
+    assert.equal(actual.BASHOPTS, expected.BASHOPTS);
+    assert.deepEqual(Object.keys(actual).filter((key) => key.startsWith("__POSIXLOOM_")), []);
+  });
+}
+
+test("inherited Shell trace options from envDelta protect batch and terminal bootstrap", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), secret = "private-delta-bootstrap-sentinel-c1b7";
+  for (const terminal of process.platform === "win32" ? [false, true] : [false]) {
+    const sessionId = service.createSession();
+    service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { POSIXLOOM_PRIVATE_VALUE: secret }, removeEnv: [] }, "cwd-env");
+    const interactive = terminal ? new InteractiveProcessController() : undefined;
+    const streamed: Buffer[] = [];
+    const pending = service.execute({ sessionId, envDelta: { SHELLOPTS: "verbose:xtrace" },
+      interactive, terminal: terminal ? { columns: 160, rows: 24 } : undefined, timeoutMs: 10000,
+      raw: [
+        "# POSIXLOOM_VERBOSE_DELTA_MARKER",
+        ...(terminal ? ["read -r VALUE; export POSIXLOOM_TERMINAL_INPUT=\"$VALUE\""] : []),
+        "builtin printf '%s\\n' delta-user-trace-marker",
+      ].join("\n"),
+    }, { onOutput(event) { streamed.push(event.data); } });
+    const [completion] = await Promise.all([pending, interactive?.write("traced terminal input\r")]);
+    const output = Buffer.concat([completion.stdout, completion.stderr]);
+    assert.equal(output.includes(Buffer.from(secret)), false, `${terminal ? "terminal" : "batch"} bootstrap values must stay private`);
+    assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false, "bootstrap values must stay out of streamed output");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 });
+    assert.equal(completion.state.kind, "committed", inspect(completion.state));
+    assert.match(output.toString(), /# POSIXLOOM_VERBOSE_DELTA_MARKER/);
+    assert.match(output.toString(), /\+ builtin printf .*delta-user-trace-marker/);
+    assert.doesNotMatch(output.toString(), /readonly variable/);
+    const actual = service.sessionSnapshot(sessionId).exportedEnv;
+    assert.ok(actual.SHELLOPTS?.split(":").includes("verbose"));
+    assert.ok(actual.SHELLOPTS?.split(":").includes("xtrace"));
+    assert.equal(actual.POSIXLOOM_PRIVATE_VALUE, secret);
+    if (terminal) assert.equal(actual.POSIXLOOM_TERMINAL_INPUT, "traced terminal input");
+  }
+});
+
 test("Shell reports preserve exact environment values when IFS is readonly", async (context) => {
   const { runtime } = await runtimeFixture(context);
   if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }

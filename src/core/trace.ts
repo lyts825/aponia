@@ -1,6 +1,8 @@
 /** Bounded in-memory traces and non-blocking, size-rotated diagnostic persistence. */
-import { open, readdir } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { PosixLoomError } from "./errors.js";
 import { RotatingTraceWriter, type TraceWriterOptions } from "./trace-writer.js";
 
@@ -22,33 +24,63 @@ export async function readTraceEvents(dataRoot: string, limit = 50): Promise<Tra
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 5000) {
     throw new PosixLoomError("TRACE_LIMIT_INVALID", "Trace limit must be an integer between 1 and 5000", { limit });
   }
-  // Read newest files first, but return all selected events in chronological order.
+  const directory = join(dataRoot, "logs");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const events = await readStableTraceTail(directory, limit);
+    if (events !== undefined) return events;
+    if (attempt < 2) await delay(10);
+  }
+  throw new PosixLoomError("TRACE_READ_BUSY", "Persisted traces changed during reading; retry after current writes finish");
+}
+
+async function traceFiles(directory: string): Promise<string[]> {
   let names: string[];
-  try { names = await readdir(join(dataRoot, "logs")); }
+  try { names = await readdir(directory); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   const rotations = names.filter((name) => /^posixloom-trace\.jsonl\.[1-9][0-9]*$/.test(name))
     .sort((left, right) => Number(left.split(".").at(-1)) - Number(right.split(".").at(-1)));
+  return names.includes("posixloom-trace.jsonl") ? ["posixloom-trace.jsonl", ...rotations] : rotations;
+}
+
+function sameTraceFile(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+    && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
+async function readStableTraceTail(directory: string, limit: number): Promise<TraceEvent[] | undefined> {
+  // File names are movable slots. Verify the identities actually read before
+  // accepting a result or reporting malformed JSON from a changing file.
+  const names = await traceFiles(directory);
+  const snapshots = new Map<string, BigIntStats>();
   const result: TraceEvent[] = [];
-  for (const name of ["posixloom-trace.jsonl", ...rotations]) {
-    const events = await readFileTail(join(dataRoot, "logs", name), limit - result.length);
-    result.unshift(...events);
-    if (result.length >= limit) break;
+  let failure: unknown;
+  try {
+    for (const name of names) {
+      const events = await readFileTail(join(directory, name), limit - result.length, snapshots);
+      result.unshift(...events);
+      if (result.length >= limit) break;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    failure = error;
   }
+  const currentNames = await traceFiles(directory);
+  if (names.length !== currentNames.length || names.some((name, index) => name !== currentNames[index])) return undefined;
+  for (const [path, before] of snapshots) {
+    try { if (!sameTraceFile(before, await stat(path, { bigint: true }))) return undefined; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  }
+  if (failure !== undefined) throw failure;
   return result;
 }
 
-async function readFileTail(target: string, limit: number): Promise<TraceEvent[]> {
-  let handle: Awaited<ReturnType<typeof open>>;
+async function readFileTail(target: string, limit: number, snapshots: Map<string, BigIntStats>): Promise<TraceEvent[]> {
+  const handle = await open(target, "r");
   try {
-    handle = await open(target, "r");
-  } catch (error: any) {
-    if (error?.code === "ENOENT") return [];
-    throw error;
-  }
-  try {
-    const size = (await handle.stat()).size;
+    const before = await handle.stat({ bigint: true });
+    snapshots.set(target, before);
     const chunks: Buffer[] = [];
-    let position = size;
+    let position = Number(before.size);
     let newlineCount = 0;
     while (position > 0 && newlineCount <= limit) {
       const length = Math.min(64 * 1024, position);

@@ -1276,4 +1276,69 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       requestDelay = undefined;
     }
   });
+  await context.test("background authorization failures preserve the open token draft and reopening uses the current token", async () => {
+    const correctToken = "correct-valid-token";
+    const incorrectToken = "incorrect-token-value";
+    const originalFetch = globalThis.fetch;
+    const oldPoll = { entered: deferred(), release: deferred() };
+    let heldPoll = false;
+    globalThis.fetch = async (input, options) => {
+      if (new Headers(options?.headers).get("authorization") === `Bearer ${incorrectToken}`) {
+        if (String(input).includes("/events?") && !heldPoll) {
+          heldPoll = true;
+          oldPoll.entered.resolve();
+          await oldPoll.release.promise;
+        }
+        return Response.json({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }, { status: 401 });
+      }
+      return originalFetch(input, options);
+    };
+    node("tokenInput").value = correctToken;
+    node("authForm").fire("submit");
+    await until(() => requests.some((request) => request.path === "/api/v1/tasks" && request.headers.get("authorization") === `Bearer ${correctToken}`) && !node("runButton").disabled);
+    controller = new InteractiveProcessController();
+    controller.attach(() => {});
+    node("interactiveMode").checked = true;
+    node("commandInput").value = "echo authorization draft";
+    node("runButton").fire("click");
+    try {
+      await until(() => node("jobStatus").textContent === "运行中");
+      node("tokenInput").value = incorrectToken;
+      node("authForm").fire("submit");
+      await until(() => node("authDialog").open);
+      assert.equal(node("tokenInput").value, incorrectToken, "A newly opened authorization prompt starts with the current token");
+      await oldPoll.entered.promise;
+      node("tokenInput").value = "replacement-token-being-entered";
+      node("tokenInput").fire("input");
+      const scheduledFrames = frames.size;
+      oldPoll.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(node("tokenInput").value, "replacement-token-being-entered", "A later poll's 401 does not replace the token being corrected");
+      assert.equal(frames.size, scheduledFrames, "Repeated authorization failures do not request focus again");
+      assert.equal(node("authDialog").open, true);
+      assert.match(node("authError").textContent, /令牌无效/);
+
+      const previousScreens = screens.length;
+      node("tokenInput").value = correctToken;
+      node("authForm").fire("submit");
+      await until(() => screens.length > previousScreens && node("connectionLabel").textContent === "已连接");
+      assert.equal(node("authDialog").open, false);
+      node("connectionButton").fire("click");
+      assert.equal(node("tokenInput").value, correctToken, "Reopening initializes from the token accepted by the latest connection");
+      node("tokenInput").value = "discarded-unsent-token";
+      node("authDialog").close();
+      node("connectionButton").fire("click");
+      assert.equal(node("tokenInput").value, correctToken, "Closing an unsent draft and reopening restores the current token");
+    } finally {
+      oldPoll.release.resolve();
+      globalThis.fetch = originalFetch;
+      storedJob!.status = "failed";
+      storedJob!.updatedAt = "2026-09-10T00:00:01Z";
+      node("tokenInput").value = correctToken;
+      node("authForm").fire("submit");
+      await until(() => node("jobStatus").textContent === "失败" && !node("runButton").disabled);
+      controller.terminate();
+      controller = undefined;
+    }
+  });
 });

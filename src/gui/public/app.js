@@ -111,9 +111,11 @@ function setConnection(status, label) {
 function requestToken(message = "请输入远程服务的访问令牌。") {
   setConnection("offline", "需要授权");
   elements.authError.textContent = message;
-  elements.tokenInput.value = state.token;
-  if (!elements.authDialog.open) elements.authDialog.showModal();
-  requestAnimationFrame(() => elements.tokenInput.focus());
+  if (!elements.authDialog.open) {
+    elements.tokenInput.value = state.token;
+    elements.authDialog.showModal();
+    requestAnimationFrame(() => elements.tokenInput.focus());
+  }
 }
 
 async function api(path, options = {}, connection = state, isCurrent = () => true) {

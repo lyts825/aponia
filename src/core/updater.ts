@@ -117,14 +117,13 @@ export class RuntimeUpdater {
         .filter((release) => isRuntimeRelease(release))
         .filter((release) => release.platform === platformId())
         .sort((left, right) => compareRuntimeRelease(right, left));
-      const currentSemver = typeof this.runtime.snapshot.manifest.runtimeSemver === "string" ? this.runtime.snapshot.manifest.runtimeSemver : "0.0.0";
-      const currentUpdateSequence = Number.isSafeInteger(this.runtime.snapshot.manifest.updateSequence) ? this.runtime.snapshot.manifest.updateSequence : 0;
+      const current = await this.selectionForUpdate();
       // 正常模式：取第一个严格大于当前版本的候选（semver+updateSequence 双比较）；
       // 恢复模式：当前 data 源 Runtime 已损坏，任何 id 不同的候选都可接受，
       // 借更新通道修复本地损坏的版本。
-      const release = candidates.find((candidate) => this.runtime.recoveryRequired
-        ? this.runtime.snapshot.source !== "data" || candidate.runtimeId !== this.runtime.snapshot.runtimeId
-        : compareRuntimeRelease(candidate, { runtimeSemver: currentSemver, updateSequence: currentUpdateSequence }) > 0);
+      const release = candidates.find((candidate) => current.version
+        ? compareRuntimeRelease(candidate, current.version) > 0
+        : current.selection.source !== "data" || candidate.runtimeId !== current.selection.runtimeId);
       await this.recordStatus({ lastCheckedAt: new Date().toISOString(), lastError: undefined });
       return release ? { status: "available", release } : { status: "up-to-date" };
     } catch (error) {
@@ -151,7 +150,7 @@ export class RuntimeUpdater {
    */
   async update(options: { force?: boolean } = {}): Promise<UpdateApplyResult> {
     const checked = await this.check(options);
-    if (checked.status !== "available") return { status: checked.status, runtimeId: this.runtime.snapshot.runtimeId };
+    if (checked.status !== "available") return { status: checked.status, runtimeId: checked.status === "up-to-date" ? (await this.currentSelection()).runtimeId : this.runtime.snapshot.runtimeId };
     try {
       return await this.install(checked.release);
     } catch (error) {
@@ -179,6 +178,30 @@ export class RuntimeUpdater {
     return { runtimeId: selected.id, source: selected.source };
   }
 
+  /** A pending selection may already be newer than this process's loaded Runtime. */
+  private async selectionForUpdate(): Promise<{ selection: UpdateHistoryEntry; version?: Pick<RuntimeRelease, "runtimeSemver" | "updateSequence"> }> {
+    const selected = await selectRuntime(this.runtime.config.runRoot, this.runtime.config.dataRoot, this.runtime.recoveryRequired);
+    const selection = { runtimeId: selected.id, source: selected.source };
+    if (!this.runtime.recoveryRequired && selected.id === this.runtime.snapshot.runtimeId && selected.source === this.runtime.snapshot.source) {
+      return { selection, version: this.runtime.snapshot.manifest };
+    }
+    let manifest: RuntimeManifest | undefined;
+    try { manifest = readJsonSafe<RuntimeManifest>(join(selected.root, "manifest.json")); }
+    catch (error) {
+      if (this.runtime.recoveryRequired) return { selection };
+      throw error;
+    }
+    const expectedMode = selected.source === "development" ? "development" : "release";
+    if (!selected.pointerIssues.length && manifest?.runtimeId === selected.id && manifest.mode === expectedMode
+      && !validateRuntimeManifest(manifest, selected.root).some((check) => check.level === "FAIL")) {
+      return { selection, version: manifest };
+    }
+    // A broken selection may be repaired with an older release. Once a healthy
+    // replacement is selected, the stale recovery flag must not allow downgrades.
+    if (this.runtime.recoveryRequired) return { selection };
+    throw new PosixLoomError("UPDATE_CURRENT_INVALID", "The selected Runtime is missing or invalid; use recovery mode to repair it", { runtimeId: selected.id, source: selected.source });
+  }
+
   /**
    * 安装单个 release（私有核心流程，全程持有 update.lock 互斥）。
    * 任何一步失败都不触碰既有 Runtime 目录与 current 指针；
@@ -189,7 +212,7 @@ export class RuntimeUpdater {
    * archiveRoot 定位 -> manifest 身份校验 -> manifest 哈希与整树校验 ->
    * 基础组件检查 -> 移入 versions -> 事务提交指针。
    *
-   * @returns 恒为 {status:"installed", restartRequired:true}：指针已切换，需重启生效。
+   * @returns 安装成功需重启；若另一次更新已选择相同或更新的版本，返回 up-to-date。
    * @throws UPDATE_RUNTIME_ID_INVALID / UPDATE_ARCHIVE_FORMAT_UNSUPPORTED /
    *         UPDATE_HTTP_FAILED / UPDATE_ARCHIVE_TOO_LARGE / UPDATE_ARCHIVE_HASH_MISMATCH /
    *         UPDATE_ARCHIVE_SIZE_MISMATCH / UPDATE_ARCHIVE_LINK / UPDATE_ARCHIVE_ROOT_INVALID /
@@ -206,6 +229,12 @@ export class RuntimeUpdater {
     const archive = join(this.updateRoot, `${release.runtimeId}-${randomUUID()}.zip`);
     let operationError: unknown;
     try {
+      // Recheck inside the transaction: another updater may have installed a
+      // newer release after check() returned or while its feed was in flight.
+      const current = await this.selectionForUpdate();
+      if (current.version && compareRuntimeRelease(release, current.version) <= 0) {
+        return { status: "up-to-date", runtimeId: current.selection.runtimeId };
+      }
       // 阶段 1 入参复核：runtimeId 将成为 versions/ 子目录名，再次确保安全字符集。
       if (!isSafeRuntimeId(release.runtimeId)) throw new PosixLoomError("UPDATE_RUNTIME_ID_INVALID", "Update Runtime id is invalid", { runtimeId: release.runtimeId });
       // 阶段 2 下载：归档格式仅支持 zip；下载地址相对 feedUrl 解析，

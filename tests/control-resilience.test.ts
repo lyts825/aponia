@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { serveControlPlane } from "../src/core/control.js";
+import { PosixLoomError } from "../src/core/errors.js";
 import { encodeNativeFrame, NATIVE_MAX_FRAME_BYTES, NativeFrameDecoder } from "../src/core/process.js";
 import { EXECUTION_BACKENDS } from "../src/plugins/contracts.js";
 import type { RuntimePlugin } from "../src/plugins/kernel.js";
@@ -122,6 +123,104 @@ for (const busy of [false, true]) {
     }
   });
 }
+
+for (const field of ["cwd", "type"] as const) {
+  test(`control bounds errors from frame-sized ${field} while preserving request IDs and active executions`, async (context) => {
+    const entered = deferred(), release = deferred();
+    let signal: AbortSignal | undefined;
+    const plugin: RuntimePlugin = {
+      manifest: { id: "test.control-large-request", version: "1.0.0", description: "Active execution during oversized errors", provides: [EXECUTION_BACKENDS.id] },
+      activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "blocked", mode: "native", async execute(options) {
+        signal = options.signal; entered.resolve(); await release.promise;
+        return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+      } }, { priority: 10000 }); },
+    };
+    const { runtime } = await runtimeFixture(context, {}, [plugin]);
+    const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);
+    void server.catch(() => undefined);
+    try {
+      await within(peer.next());
+      peer.send({ type: "session.create", id: "session" });
+      const sessionId = (await within(peer.next())).result.sessionId;
+      peer.send({ type: "execute", id: "running", sessionId, input: { kind: "argv", argv: ["node"] } });
+      await within(entered.promise);
+      const id = `错误"\\\n${field}`;
+      const request = { protocolVersion: 1, id, type: "session.create", cwd: "", [field]: "" };
+      request[field] = "x".repeat(NATIVE_MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify(request)));
+      const frame = encodeNativeFrame(request);
+      assert.equal(frame.length - 4, NATIVE_MAX_FRAME_BYTES);
+      peer.input.write(frame);
+      const rejected = await within(peer.next());
+      assert.equal(rejected.type, "error");
+      assert.equal(rejected.id, id);
+      assert.equal(rejected.code, field === "cwd" ? "SESSION_CWD_INVALID" : "CONTROL_REQUEST_UNKNOWN");
+      assert.equal(rejected.details.truncated, true);
+      assert.ok(encodeNativeFrame(rejected).length < 8192);
+      assert.equal(signal?.aborted, false);
+      peer.send({ type: "metrics", id: "probe" });
+      const probe = await within(peer.next());
+      assert.equal(probe.type, "result");
+      assert.equal(probe.id, "probe");
+      release.resolve();
+      const completed = await within(peer.next());
+      assert.equal(completed.id, "running");
+      assert.deepEqual(completed.result.command, { kind: "exited", exitCode: 0 });
+    } finally { release.resolve(); peer.input.end(); await server; }
+  });
+}
+
+test("control delivers bounded backend errors with oversized or non-JSON details", async (context) => {
+  const entered = deferred(), release = deferred();
+  let signal: AbortSignal | undefined, calls = 0;
+  let failure = new PosixLoomError("TEST_BACKEND_FAILED", "Backend failed", { reason: "normal details" });
+  const plugin: RuntimePlugin = {
+    manifest: { id: "test.control-large-error", version: "1.0.0", description: "Backend error serialization fixture", provides: [EXECUTION_BACKENDS.id] },
+    activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "controlled-errors", mode: "native", async execute(options) {
+      if (++calls > 1) throw failure;
+      signal = options.signal; entered.resolve(); await release.promise;
+      return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+    } }, { priority: 10000 }); },
+  };
+  const { runtime } = await runtimeFixture(context, {}, [plugin]);
+  const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);
+  void server.catch(() => undefined);
+  try {
+    await within(peer.next());
+    peer.send({ type: "session.create", id: "session" });
+    const sessionId = (await within(peer.next())).result.sessionId;
+    const execution = { type: "execute", sessionId, statePolicy: "isolated", input: { kind: "argv", argv: ["node"] } };
+    peer.send({ ...execution, id: "running" });
+    await within(entered.promise);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const huge = "\u0000".repeat(NATIVE_MAX_FRAME_BYTES / 4);
+    for (const [index, error] of [
+      failure,
+      new PosixLoomError("TEST_BACKEND_FAILED", "Backend failed", { output: huge }),
+      new PosixLoomError("TEST_BACKEND_FAILED", huge),
+      new PosixLoomError("TEST_BACKEND_FAILED", "Backend failed", circular),
+      new PosixLoomError("TEST_BACKEND_FAILED", "Backend failed", { version: 1n }),
+    ].entries()) {
+      failure = error;
+      peer.send({ ...execution, id: `failed-${index}` });
+      const rejected = await within(peer.next());
+      assert.equal(rejected.id, `failed-${index}`);
+      assert.equal(rejected.type, "error");
+      assert.equal(rejected.code, "TEST_BACKEND_FAILED");
+      assert.deepEqual(rejected.details, index === 0 ? { reason: "normal details" } : { truncated: true });
+      assert.ok(encodeNativeFrame(rejected).length < 8192);
+      assert.equal(signal?.aborted, false);
+      peer.send({ type: "metrics", id: `probe-${index}` });
+      const probe = await within(peer.next());
+      assert.equal(probe.type, "result");
+      assert.equal(probe.id, `probe-${index}`);
+    }
+    release.resolve();
+    const completed = await within(peer.next());
+    assert.equal(completed.id, "running");
+    assert.deepEqual(completed.result.command, { kind: "exited", exitCode: 0 });
+  } finally { release.resolve(); peer.input.end(); await server; }
+});
 
 test("long-lived control connection advertises and enforces bounded replay history", async (context) => {
   const { runtime } = await runtimeFixture(context, { protocol: { replayWindowSize: 3, replayWindowTtlMs: 60000 } });

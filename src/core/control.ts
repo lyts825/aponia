@@ -136,6 +136,25 @@ function validId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 128;
 }
 
+/** Keep terminal errors deliverable even when reflected input or plugin details cannot fit in JSON. */
+function encodeControlFrame(value: Record<string, unknown>): Buffer {
+  try {
+    return encodeNativeFrame({ protocolVersion: CONTROL_PROTOCOL_VERSION, ...value });
+  } catch (error) {
+    if (value.type !== "error") throw error;
+    // The fallback contains only bounded primitives, so oversized or non-JSON details
+    // cannot suppress a request's terminal response or fail another active request.
+    return encodeNativeFrame({
+      protocolVersion: CONTROL_PROTOCOL_VERSION,
+      type: "error",
+      ...(validId(value.id) ? { id: value.id } : {}),
+      code: typeof value.code === "string" && value.code.length <= 128 ? value.code : "CONTROL_REQUEST_FAILED",
+      message: typeof value.message === "string" ? value.message.slice(0, 1024) : "Control request failed",
+      details: { truncated: true },
+    });
+  }
+}
+
 /** 抛出 CONTROL_REQUEST_INVALID 的快捷方式；返回类型 never 便于在守卫中直接调用以收窄类型。 */
 function invalidRequest(message: string, details: Record<string, unknown> = {}): never {
   throw new PosixLoomError("CONTROL_REQUEST_INVALID", message, details);
@@ -230,7 +249,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
   const send = (value: Record<string, unknown>): Promise<void> => {
     const write = writeLane.then(async () => {
       if (outputFailure || output.destroyed) throw outputFailure ?? new PosixLoomError("CONTROL_OUTPUT_CLOSED", "Harness control output is unavailable");
-      const frame = encodeNativeFrame({ protocolVersion: CONTROL_PROTOCOL_VERSION, ...value });
+      const frame = encodeControlFrame(value);
       await new Promise<void>((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {

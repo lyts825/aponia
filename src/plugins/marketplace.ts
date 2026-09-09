@@ -274,7 +274,7 @@ function validateMarketplaceUrl(value: string): URL {
   } catch {
     throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must be an absolute URL", { url: value });
   }
-  const localHttp = url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1");
+  const localHttp = url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
   if (url.protocol !== "https:" && !localHttp) {
     throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Remote marketplaces must use HTTPS (plain HTTP is only allowed on loopback)", { url: value });
   }

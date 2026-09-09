@@ -26,13 +26,28 @@ export function fileLaneKey(path: string): string {
   }
 }
 
-async function withStateLock<T>(path: string, key: string, operation: () => Promise<T>): Promise<T> {
+interface ReadOnlyLane<T> { readOnly: true; ifMissing(): T }
+
+function lockCreationDenied(error: unknown, lockPath: string): boolean {
+  const failure = error as NodeJS.ErrnoException;
+  if (!["EACCES", "EPERM"].includes(failure.code ?? "") || typeof failure.path !== "string" || !["mkdir", "open"].includes(failure.syscall ?? "")) return false;
+  const prepared = failure.syscall === "mkdir" ? failure.path : dirname(failure.path);
+  const prefix = `${lockPath}.next-`;
+  const token = prepared.slice(prefix.length);
+  return prepared.startsWith(prefix) && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(token)
+    && (failure.syscall === "mkdir" || basename(failure.path) === `${token}.json`);
+}
+
+async function withStateLock<T>(path: string, key: string, operation: () => Promise<T>, readOnly?: ReadOnlyLane<T>): Promise<T> {
   // Check the original spelling before using its physical path for lock storage.
   // Workspace aliases are allowed, but a linked state directory or target is not.
-  await plainDirectory(dirname(path), true);
+  if (!await plainDirectory(dirname(path), !readOnly)) return readOnly!.ifMissing();
   try {
     if ((await lstat(path)).isSymbolicLink()) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State storage must not be a link");
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (readOnly) return readOnly.ifMissing();
+  }
   const lockPath = join(dirname(key), `.${basename(key)}.lock`);
   const deadline = performance.now() + 30_000;
   let lock: FileLock;
@@ -49,6 +64,17 @@ async function withStateLock<T>(path: string, key: string, operation: () => Prom
       });
       break;
     } catch (error) {
+      // Read-only projects remain readable when a new lock cannot be created.
+      // Never bypass an occupied/unsafe lock or an error opening its owner.
+      if (readOnly && lockCreationDenied(error, lockPath)) {
+        try {
+          if ((await lstat(lockPath)).isSymbolicLink()) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State lock storage must not contain links");
+        } catch (inspectionError) {
+          if ((inspectionError as NodeJS.ErrnoException).code === "ENOENT") return operation();
+          throw inspectionError;
+        }
+        error = new PosixLoomError("STATE_STORAGE_BUSY", "State storage is busy in another process");
+      }
       if ((error as NodeJS.ErrnoException).code !== "STATE_STORAGE_BUSY" || performance.now() >= deadline) throw error;
       await delay(25);
     }
@@ -57,12 +83,12 @@ async function withStateLock<T>(path: string, key: string, operation: () => Prom
   finally { lock.release(); }
 }
 
-export async function inFileLane<T>(key: string, operation: () => Promise<T>): Promise<T> {
+export async function inFileLane<T>(key: string, operation: () => Promise<T>, readOnly?: ReadOnlyLane<T>): Promise<T> {
   // Resolve existing ancestors synchronously so aliases share a lane even on the first save.
   const path = resolve(key);
   key = fileLaneKey(key);
   const previous = lanes.get(key) ?? Promise.resolve();
-  const current = previous.catch(() => undefined).then(() => withStateLock(path, key, operation));
+  const current = previous.catch(() => undefined).then(() => withStateLock(path, key, operation, readOnly));
   lanes.set(key, current);
   try { return await current; }
   finally { if (lanes.get(key) === current) lanes.delete(key); }

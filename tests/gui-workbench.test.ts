@@ -155,6 +155,7 @@ test("GUI input queues isolate API origins, pin queued destinations and release 
 test("GUI bindings submit once, reconcile sessions after restart, save checkpoints and retain history", async (context) => {
   // Exercise the actual app module with deterministic DOM/network boundaries.
   // Real terminal layout and browser rendering are validated separately in the GUI.
+  let activeElement: Element | undefined;
   class Element {
     children: Element[] = [];
     parent?: Element;
@@ -167,6 +168,10 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     open = false;
     title = "";
     type = "";
+    validationMessage = "";
+    selectionStart = 0;
+    selectionEnd = 0;
+    selectionDirection = "none";
     scrollTop = 0;
     clientHeight = 100;
     clientWidth = 800;
@@ -186,8 +191,10 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
     append(...nodes: Element[]): void { for (const node of nodes) { if (node.fragment) this.append(...node.children); else { node.parent = this; this.children.push(node); } } }
     replaceChildren(...nodes: Element[]): void { this.text = ""; this.children = []; this.append(...nodes); }
     remove(): void { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
-    focus(): void {}
+    focus(): void { activeElement = this; }
+    setSelectionRange(start: number, end: number, direction = "none"): void { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; }
     setAttribute(): void {}
+    setCustomValidity(message: string): void { this.validationMessage = message; }
     showModal(): void { this.open = true; }
     close(): void { this.open = false; }
     getBoundingClientRect(): { top: number; bottom: number } { return { top: 0, bottom: 100 }; }
@@ -206,7 +213,7 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   let frameId = 0;
   const saved = new Map<string, string>();
   saved.set(storageKey("http://api.test"), JSON.stringify({ selected: "expired-2", sessions: [{ sessionId: "expired-1", cwd: "/workspace/old" }, { sessionId: "expired-2", cwd: "/workspace/other" }] }));
-  define("document", { getElementById: (id: string) => nodes.get(id), querySelectorAll: () => [], createElement: () => new Element(), body: new Element() });
+  define("document", { get activeElement() { return activeElement; }, getElementById: (id: string) => nodes.get(id), querySelectorAll: () => [], createElement: () => new Element(), body: new Element() });
   define("window", { addEventListener() {} });
   define("location", { hash: "" });
   define("sessionStorage", { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value), removeItem: (key: string) => saved.delete(key) });
@@ -246,6 +253,7 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
   let inputDelay: RequestDelay | undefined;
   let jobsDelay: RequestDelay | undefined;
   let requestDelay: (RequestDelay & { path: string; method: string }) | undefined;
+  let previewDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
   let jobEvents: Array<Record<string, unknown>> | undefined;
   let checkpoints: Array<Record<string, unknown>> = [];
   let otherJobs: Array<Record<string, unknown>> = [];
@@ -283,6 +291,18 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       const sessionId = `session-${++sessionCount}`;
       liveSessions.set(sessionId, `/workspace/${sessionId}`);
       payload = { sessionId, state: { cwd: liveSessions.get(sessionId) } };
+    }
+    else if (url.pathname.endsWith("/explain")) {
+      const preview = { planId: (body.input as { raw: string }).raw, commandKind: "native", backend: "host", reason: "preview", executable: "echo", argv: [], cwdVirtual: "/workspace", cwdHost: "/workspace", policyProfile: "standard", statePolicy: "isolated", timeoutMs: 1000, limitations: [] };
+      const delay = previewDelay;
+      if (delay) {
+        previewDelay = undefined;
+        delay.entered.resolve();
+        await delay.release.promise;
+        if (delay.networkError) throw new Error("Delayed preview network failure");
+        if (delay.status) return Response.json({ error: { code: "PREVIEW_FAILED", message: "Delayed preview error" } }, { status: delay.status });
+      }
+      payload = { preview };
     }
     else if (url.pathname.endsWith("/checkpoint")) payload = { checkpoint: { checkpointId: "checkpoint-1" } };
     else if (url.pathname === "/api/v1/checkpoints") payload = { checkpoints };
@@ -564,6 +584,63 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       assert.deepEqual(storedTasks, next, "A subsequent save cannot roll back the new manifest");
     } finally { delay.release.resolve(); taskDelay = undefined; }
   });
+  await context.test("task refresh retains edited parameters and marks removed enum choices invalid", async () => {
+    const task = { id: "parameter-drafts", parameters: { target: { type: "string", default: "production", required: true }, mode: { type: "enum", values: ["quick", "full"], default: "quick" }, removed: { type: "string", default: "old" } }, steps: [{ id: "print", input: { kind: "argv", argv: ["echo", "${target}"] } }] };
+    storedTasks = { schemaVersion: 1, tasks: [task] };
+    const fields = () => node("taskParameters").querySelectorAll("[data-parameter]");
+    const field = (name: string) => fields().find((candidate) => candidate.dataset.parameter === name)!;
+    node("refreshTasksButton").fire("click");
+    await until(() => node("taskSelect").value === task.id);
+    const delay = { method: "GET", entered: deferred(), release: deferred() };
+    taskDelay = delay;
+    try {
+      node("refreshTasksButton").fire("click");
+      await delay.entered.promise;
+      field("target").value = "staging";
+      field("target").fire("input");
+      field("mode").value = "full";
+      field("mode").fire("change");
+      field("target").focus();
+      field("target").setSelectionRange(2, 5, "backward");
+      delay.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(field("target").value, "staging", "An edit made while the GET waits survives its response");
+      assert.equal(field("mode").value, "full");
+      assert.equal(activeElement, field("target"), "Refreshing keeps focus on the field being edited");
+      assert.deepEqual([field("target").selectionStart, field("target").selectionEnd, field("target").selectionDirection], [2, 5, "backward"]);
+      const before = field("target");
+      node("refreshTasksButton").fire("click");
+      await until(() => field("target") !== before);
+      assert.equal(field("target").value, "staging", "A later ordinary refresh retains the same task's draft");
+      assert.equal(field("mode").value, "full");
+      storedTasks = { schemaVersion: 1, tasks: [{ ...task, parameters: { target: { type: "string", default: "new default", required: true }, mode: { type: "enum", values: ["quick", "safe"], default: "safe" }, added: { type: "string", default: "fresh" } } }] };
+      node("refreshTasksButton").fire("click");
+      await until(() => Boolean(field("added")));
+      assert.equal(field("target").value, "staging", "A changed default cannot silently replace an existing draft");
+      assert.equal(field("removed"), undefined);
+      assert.equal(field("added").value, "fresh");
+      assert.equal(field("mode").value, "full", "A removed choice stays visible instead of changing to another value");
+      assert.match(field("mode").validationMessage, /已失效/);
+      assert.equal(field("mode").children.find((option) => option.value === "full")!.disabled, true);
+      const submissions = () => requests.filter((request) => request.path === "/api/v1/jobs" && request.method === "POST");
+      const count = submissions().length;
+      node("taskRunForm").fire("submit");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(submissions().length, count, "Even a direct submit cannot run with an obsolete enum value");
+      field("mode").value = "safe";
+      field("mode").fire("change");
+      assert.equal(field("mode").validationMessage, "");
+      node("taskRunForm").fire("submit");
+      await until(() => submissions().length === count + 1 && !node("runTaskButton").disabled);
+      assert.deepEqual(submissions().at(-1)!.body.parameters, { target: "staging", mode: "safe", added: "fresh" });
+      storedTasks = { schemaVersion: 1, tasks: [task, { ...task, id: "other-parameters", parameters: { target: { type: "string", default: "other task" } } }] };
+      node("refreshTasksButton").fire("click");
+      await until(() => node("taskSelect").children.some((option) => option.value === "other-parameters"));
+      node("taskSelect").value = "other-parameters";
+      node("taskSelect").fire("change");
+      assert.equal(field("target").value, "other task", "Switching task identities does not copy the previous task's parameters");
+    } finally { delay.release.resolve(); taskDelay = undefined; }
+  });
   // The server restarts with both remembered sessions gone and a new live session.
   liveSessions.clear();
   liveSessions.set("session-fresh", "/workspace/restored");
@@ -769,5 +846,95 @@ test("GUI bindings submit once, reconcile sessions after restart, save checkpoin
       controller = undefined;
       for (const screen of terminals) screen.dispose();
     }
+  });
+  await context.test("obsolete previews and their failures cannot replace newer console actions", async () => {
+    const originalSession = node("sessionSelect").value;
+    liveSessions.set("preview-session", "/workspace/preview");
+    otherJobs = [
+      { jobId: "preview-history", sessionId: originalSession, label: "Selected history", status: "completed", createdAt: "2026-09-09T00:00:00Z", steps: [], artifacts: [] },
+      { jobId: "preview-session-job", sessionId: "preview-session", label: "Selected session", status: "completed", createdAt: "2026-09-09T00:00:00Z", steps: [], artifacts: [] },
+    ];
+    node("allHistory").checked = true;
+    node("authForm").fire("submit");
+    await until(() => node("sessionSelect").children.some((option) => option.value === "preview-session") && node("jobList").textContent.includes("Selected history") && !node("runButton").disabled);
+    const paint = () => { for (const callback of [...frames.values()]) callback(); };
+    const snapshot = () => ({ output: node("terminalOutput").textContent, title: node("jobTitle").textContent, status: node("jobStatus").textContent, time: node("executionTime").textContent, session: node("sessionSelect").value, terminalHidden: node("interactiveTerminal").hidden, connection: node("connectionLabel").textContent, authorization: node("authDialog").open, authError: node("authError").textContent, toast: node("toast").textContent });
+    const reopen = () => node("jobList").children.find((row) => row.children[0]?.textContent.includes("test job"))!.children[0].fire("click");
+    for (const action of ["run", "task", "history", "session", "preview", "clear"]) {
+      for (const outcome of ["success", "unauthorized", "network"]) {
+        const delay = { entered: deferred(), release: deferred(), ...(outcome === "unauthorized" ? { status: 401 } : {}), ...(outcome === "network" ? { networkError: true } : {}) };
+        previewDelay = delay;
+        node("commandInput").value = `old-preview-${action}-${outcome}`;
+        node("explainButton").fire("click");
+        try {
+          await delay.entered.promise;
+          if (action === "run" || action === "task") {
+            controller = new InteractiveProcessController();
+            controller.attach(() => {});
+            if (action === "run") {
+              node("interactiveMode").checked = true;
+              node("commandInput").value = "new command";
+              node("runButton").fire("click");
+            } else node("taskRunForm").fire("submit");
+            await until(() => node("jobStatus").textContent === "运行中" && node("terminalOutput").textContent.includes("persisted output"));
+          } else if (action === "history") {
+            node("jobList").children.find((row) => row.children[0]?.textContent.includes("Selected history"))!.children[0].fire("click");
+            await until(() => node("jobTitle").textContent === "Selected history" && node("terminalOutput").textContent.includes("persisted output"));
+          } else if (action === "session") {
+            const selected = node("sessionSelect").value === "preview-session" ? originalSession : "preview-session";
+            node("sessionSelect").value = selected;
+            node("sessionSelect").fire("change");
+            await until(() => node("sessionLabel").textContent === selected && !node("runButton").disabled && node("terminalOutput").textContent.includes("persisted output"));
+          } else if (action === "preview") {
+            node("commandInput").value = "new-preview";
+            node("explainButton").fire("click");
+            await until(() => node("executionTime").textContent === "仅预览");
+          } else node("clearButton").fire("click");
+          paint();
+          if (action === "preview") assert.match(node("terminalOutput").textContent, /new-preview/);
+          const expected = snapshot();
+          delay.release.resolve();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          paint();
+          assert.deepEqual(snapshot(), expected, `${outcome} from the old preview must not change the ${action} result, connection or authorization state`);
+        } finally {
+          delay.release.resolve();
+          previewDelay = undefined;
+          if (controller) {
+            storedJob!.status = "failed";
+            storedJob!.updatedAt = "2026-09-09T00:00:02Z";
+            reopen();
+            await until(() => node("jobStatus").textContent === "失败");
+            controller.terminate();
+            controller = undefined;
+          }
+        }
+      }
+    }
+    // An obsolete preview is already invalid while a new submission still awaits its response.
+    const preview = { entered: deferred(), release: deferred() };
+    const submission = { path: "/api/v1/jobs", method: "POST", entered: deferred(), release: deferred() };
+    previewDelay = preview;
+    node("commandInput").value = "preview before submission";
+    node("explainButton").fire("click");
+    try {
+      await preview.entered.promise;
+      requestDelay = submission;
+      node("runButton").fire("click");
+      await submission.entered.promise;
+      const expected = snapshot();
+      preview.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      paint();
+      assert.deepEqual(snapshot(), expected);
+    } finally { preview.release.resolve(); submission.release.resolve(); previewDelay = undefined; requestDelay = undefined; }
+    await until(() => !node("runButton").disabled);
+    const currentFailure = { entered: deferred(), release: deferred(), status: 400 };
+    previewDelay = currentFailure;
+    node("explainButton").fire("click");
+    await currentFailure.entered.promise;
+    currentFailure.release.resolve();
+    await until(() => node("toast").textContent.includes("PREVIEW_FAILED"));
+    assert.equal(node("authDialog").open, false, "An ordinary current preview error still surfaces without requesting authorization");
   });
 });

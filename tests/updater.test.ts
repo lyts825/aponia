@@ -269,27 +269,37 @@ for (const source of ["data", "bundled"] as const) {
   });
 }
 
-test("successive installs retain the last selected release and retries preserve rollback history", { skip: process.platform !== "win32" }, async (context) => {
+test("successive signed updates preserve history and never downgrade a pending selection", { skip: process.platform !== "win32" }, async (context) => {
   const { runtime, root } = await runtimeFixture(context);
   const original = { runtimeId: runtime.snapshot.runtimeId, source: "development" as const };
   const pointer = join(runtime.config.dataRoot, "runtime", "current");
   const statePath = join(runtime.config.dataRoot, "updates", "state.json");
   const feedPath = join(root, "feed.json");
   const archive = join(root, "runtime.zip");
-  Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: feedPath, requireSignature: false });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const publish = (feed: RuntimeUpdateFeed) => {
+    feed.signatures = [{ keyId: "test", algorithm: "ed25519", value: sign(null, Buffer.from(canonicalJson(feed.signed)), privateKey).toString("base64") }];
+    writeFileSync(feedPath, JSON.stringify(feed));
+  };
+  const feeds: RuntimeUpdateFeed[] = [];
+  Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: feedPath, requireSignature: true, trustedKeys: { test: publicKey.export({ format: "pem", type: "spki" }).toString() } });
   const updater = new RuntimeUpdater(runtime);
   let previous = original.runtimeId;
   for (const version of ["1.0.0", "2.0.0"]) {
     const runtimeId = `runtime-${version}`;
     const candidate = join(root, runtimeId);
     writeReleaseFixture(candidate, runtimeId, version);
+    const updateSequence = version === "2.0.0" ? 2 : 0;
+    const manifestPath = join(candidate, "manifest.json");
+    writeFileSync(manifestPath, JSON.stringify({ ...JSON.parse(readFileSync(manifestPath, "utf8")), updateSequence }));
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -Path (Join-Path $env:POSIXLOOM_TEST_CANDIDATE '*') -DestinationPath $env:POSIXLOOM_TEST_ARCHIVE -Force"], {
       windowsHide: true, env: { ...process.env, POSIXLOOM_TEST_CANDIDATE: candidate, POSIXLOOM_TEST_ARCHIVE: archive },
     });
     const bytes = readFileSync(archive);
-    const feed: RuntimeUpdateFeed = { feedVersion: 1, signed: { channel: "stable", generatedAt: new Date().toISOString(), runtimes: [{ runtimeId, runtimeSemver: version, platform: `${process.platform}-${process.arch}`, archiveUrl: archive, archiveSha256: sha256(bytes), archiveBytes: bytes.length }] }, signatures: [] };
-    writeFileSync(feedPath, JSON.stringify(feed));
+    const feed: RuntimeUpdateFeed = { feedVersion: 1, signed: { channel: "stable", generatedAt: new Date().toISOString(), runtimes: [{ runtimeId, runtimeSemver: version, updateSequence, platform: `${process.platform}-${process.arch}`, archiveUrl: archive, archiveSha256: sha256(bytes), archiveBytes: bytes.length }] }, signatures: [] };
+    feeds.push(feed);
+    publish(feed);
     const result = await updater.update({ force: true });
     assert.equal(result.status, "installed");
     if (result.status !== "installed") assert.fail("Expected an installed release");
@@ -300,13 +310,88 @@ test("successive installs retain the last selected release and retries preserve 
     previous = runtimeId;
   }
   const history = JSON.parse(readFileSync(statePath, "utf8")).history;
-  assert.equal((await updater.update({ force: true })).status, "installed");
+  assert.deepEqual(await updater.update({ force: true }), { status: "up-to-date", runtimeId: "runtime-2.0.0" });
+  const earlierSequence = structuredClone(feeds[1]);
+  earlierSequence.signed.runtimes[0].updateSequence = 1;
+  for (const stale of [feeds[0], earlierSequence]) {
+    publish(stale);
+    assert.equal((await updater.check({ force: true })).status, "up-to-date");
+    assert.deepEqual(await updater.update({ force: true }), { status: "up-to-date", runtimeId: "runtime-2.0.0" });
+    assert.equal(readFileSync(pointer, "utf8"), "runtime-2.0.0");
+  }
   assert.deepEqual(JSON.parse(readFileSync(statePath, "utf8")).history, history);
   for (const expected of ["runtime-1.0.0", "runtime-2.0.0", "runtime-1.0.0"]) {
     assert.equal((await updater.rollback()).runtimeId, expected);
     assert.equal(readFileSync(pointer, "utf8"), expected);
   }
   assert.equal(runtime.snapshot.runtimeId, original.runtimeId);
+});
+
+test("update rechecks the selection under its lock and permits downgrade only to repair corruption", { skip: process.platform !== "win32" }, async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const feedPath = join(root, "feed.json");
+  const pointer = join(runtime.config.dataRoot, "runtime", "current");
+  const statePath = join(runtime.config.dataRoot, "updates", "state.json");
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const feeds: RuntimeUpdateFeed[] = [];
+  for (const version of ["1.0.0", "2.0.0"]) {
+    const runtimeId = `runtime-race-${version}`;
+    const candidate = join(root, runtimeId);
+    const archive = join(root, `${runtimeId}.zip`);
+    writeReleaseFixture(candidate, runtimeId, version);
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -Path (Join-Path $env:POSIXLOOM_TEST_CANDIDATE '*') -DestinationPath $env:POSIXLOOM_TEST_ARCHIVE -Force"], {
+      windowsHide: true, env: { ...process.env, POSIXLOOM_TEST_CANDIDATE: candidate, POSIXLOOM_TEST_ARCHIVE: archive },
+    });
+    const bytes = readFileSync(archive);
+    const feed: RuntimeUpdateFeed = { feedVersion: 1, signed: { channel: "stable", generatedAt: new Date().toISOString(), runtimes: [{ runtimeId, runtimeSemver: version, platform: `${process.platform}-${process.arch}`, archiveUrl: archive, archiveSha256: sha256(bytes), archiveBytes: bytes.length }] }, signatures: [] };
+    feed.signatures = [{ keyId: "test", algorithm: "ed25519", value: sign(null, Buffer.from(canonicalJson(feed.signed)), privateKey).toString("base64") }];
+    feeds.push(feed);
+  }
+  Object.assign(runtime.config.runtime.updates, { enabled: true, feedUrl: feedPath, requireSignature: true, trustedKeys: { test: publicKey.export({ format: "pem", type: "spki" }).toString() } });
+  writeFileSync(feedPath, JSON.stringify(feeds[0]));
+  const older = new RuntimeUpdater(runtime);
+  const check = older.check.bind(older);
+  const checked = deferred<void>();
+  const resume = deferred<void>();
+  older.check = async (options) => {
+    const result = await check(options);
+    assert.equal(result.status, "available");
+    checked.resolve();
+    await resume.promise;
+    return result;
+  };
+  const pending = older.update({ force: true });
+  try {
+    await Promise.race([checked.promise, pending.then(() => assert.fail("Older update finished before the barrier"))]);
+    writeFileSync(feedPath, JSON.stringify(feeds[1]));
+    const updater = new RuntimeUpdater(runtime);
+    assert.equal((await updater.update({ force: true })).status, "installed");
+    const history = JSON.parse(readFileSync(statePath, "utf8")).history;
+    resume.resolve();
+    assert.deepEqual(await pending, { status: "up-to-date", runtimeId: "runtime-race-2.0.0" });
+    assert.equal(readFileSync(pointer, "utf8"), "runtime-race-2.0.0");
+    assert.deepEqual(JSON.parse(readFileSync(statePath, "utf8")).history, history);
+
+    // A recovery process can outlive its broken startup selection. A healthy
+    // replacement must enforce version ordering despite that startup flag.
+    (runtime as any).recoveryRequired = true;
+    writeFileSync(feedPath, JSON.stringify(feeds[0]));
+    assert.equal((await updater.check({ force: true })).status, "up-to-date");
+    writeFileSync(join(runtime.config.dataRoot, "runtime", "versions", "runtime-race-2.0.0", "native", "rg", "rg.exe"), "corrupted");
+    assert.equal((await updater.check({ force: true })).status, "available");
+    writeFileSync(join(runtime.config.dataRoot, "runtime", "versions", "runtime-race-2.0.0", "manifest.json"), "{");
+    (runtime as any).recoveryRequired = false;
+    await assert.rejects(updater.check({ force: true }), { code: "MANIFEST_INVALID" });
+    (runtime as any).recoveryRequired = true;
+    assert.equal((await updater.check({ force: true })).status, "available");
+    assert.equal((await updater.update({ force: true })).status, "installed");
+    assert.equal(readFileSync(pointer, "utf8"), "runtime-race-1.0.0");
+    assert.equal((await updater.check({ force: true })).status, "up-to-date");
+  } finally {
+    resume.resolve();
+    await Promise.allSettled([pending]);
+  }
 });
 
 test("stale update lock recovery cannot delete a replacement lock", async () => {

@@ -158,10 +158,13 @@ export class ProjectTaskStore {
     this.directory = join(service.runtime.config.runtime.runtime.workspace, ".posixloom");
     this.manifestPath = join(this.directory, "tasks.json");
   }
-  async list(): Promise<TaskDefinition[]> {
+  private async readManifest(): Promise<TaskDefinition[]> {
     if (!await plainDirectory(this.directory)) return [];
     const value = await readBoundedJson(this.manifestPath, TASK_LIMITS.maxFileBytes);
     return value === undefined ? [] : parseTaskManifest(value).tasks;
+  }
+  async list(): Promise<TaskDefinition[]> {
+    return inFileLane(this.manifestPath, () => this.readManifest(), { readOnly: true, ifMissing: () => [] });
   }
   async saveManifest(value: unknown): Promise<TaskManifest> {
     const manifest = parseTaskManifest(value);
@@ -170,7 +173,7 @@ export class ProjectTaskStore {
   async save(value: unknown): Promise<TaskDefinition> {
     const definition = parseTaskDefinition(value);
     return inFileLane(this.manifestPath, async () => {
-      const tasks = await this.list();
+      const tasks = await this.readManifest();
       const index = tasks.findIndex((task) => task.id === definition.id);
       if (index < 0) tasks.push(definition); else tasks[index] = definition;
       const manifest = parseTaskManifest({ schemaVersion: 1, tasks });
@@ -180,7 +183,7 @@ export class ProjectTaskStore {
   }
   async delete(taskId: string): Promise<void> {
     await inFileLane(this.manifestPath, async () => {
-      const tasks = await this.list();
+      const tasks = await this.readManifest();
       if (!tasks.some((task) => task.id === taskId)) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
       await writeAtomicJson(this.manifestPath, { schemaVersion: 1, tasks: tasks.filter((task) => task.id !== taskId) }, TASK_LIMITS.maxFileBytes);
     });

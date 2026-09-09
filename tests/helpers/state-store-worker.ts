@@ -6,14 +6,17 @@ interface WorkerOptions {
   dataRoot: string;
   kind: "tasks" | "checkpoints";
   taskId?: string;
-  action?: "save" | "delete";
+  action?: "save" | "delete" | "list" | "resolve";
   pauseAfterRead?: boolean;
+  pauseDuringRead?: boolean;
 }
-export interface StateWorkerMessage { type: string; ids?: string[]; count?: number; ok?: boolean; code?: string }
+export interface StateWorkerMessage { type: string; ids?: string[]; count?: number; ok?: boolean; code?: string; label?: string }
 
 /** A real process with an optional read barrier inside the public store operation. */
 export function stateStoreWorker(context: TestContext, options: WorkerOptions) {
   const source = `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
     import { RuntimeManager } from ${JSON.stringify(new URL("../../src/core/runtime.js", import.meta.url).href)};
     import { PosixLoomService } from ${JSON.stringify(new URL("../../src/core/service.js", import.meta.url).href)};
     import { ProjectTaskStore } from ${JSON.stringify(new URL("../../src/core/tasks.js", import.meta.url).href)};
@@ -23,19 +26,43 @@ export function stateStoreWorker(context: TestContext, options: WorkerOptions) {
     try {
       const service = new PosixLoomService(runtime);
       const store = options.kind === "tasks" ? new ProjectTaskStore(service) : new SessionCheckpointStore(service);
-      const list = store.list.bind(store);
-      store.list = async () => {
+      const readMethod = options.kind === "tasks" ? "readManifest" : "list";
+      const list = store[readMethod].bind(store);
+      store[readMethod] = async () => {
         const records = await list();
         process.send({ type: "read", count: records.length, ids: records.map(record => record.id ?? record.checkpointId) });
         if (options.pauseAfterRead) await new Promise(resolve => process.once("message", resolve));
         return records;
       };
+      if (options.pauseDuringRead) {
+        const open = fs.open;
+        let armed = true;
+        fs.open = async (...args) => {
+          const handle = await open(...args);
+          if (armed && args[0] === store.manifestPath) {
+            armed = false;
+            const read = handle.read.bind(handle);
+            handle.read = async (...readArgs) => {
+              const result = await read(...readArgs);
+              process.send({ type: "reading" });
+              await new Promise(resolve => process.once("message", resolve));
+              handle.read = read;
+              return result;
+            };
+          }
+          return handle;
+        };
+        syncBuiltinESMExports();
+      }
       process.send({ type: "started" });
       try {
-        if (options.kind === "checkpoints") await store.save(service.createSession());
+        let result;
+        if (options.action === "list") result = { ids: (await store.list()).map(record => record.id ?? record.checkpointId) };
+        else if (options.action === "resolve") result = { label: (await store.resolve(options.taskId)).label };
+        else if (options.kind === "checkpoints") await store.save(service.createSession());
         else if (options.action === "delete") await store.delete(options.taskId);
         else await store.save({ id: options.taskId, steps: [{ id: "step", input: { kind: "argv", argv: ["node", "-e", "0"] } }] });
-        process.send({ type: "result", ok: true });
+        process.send({ type: "result", ok: true, ...result });
       } catch (error) { process.send({ type: "result", ok: false, code: error.code ?? error.message }); }
     } finally { await runtime.close(); process.disconnect(); }
   `;

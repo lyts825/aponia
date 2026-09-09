@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { PosixLoomService } from "../src/core/service.js";
 import { RuntimeManager } from "../src/core/runtime.js";
 import { acquireFileLock } from "../src/core/file-lock.js";
 import { fileLaneKey } from "../src/core/state-files.js";
-import { ProjectTaskStore, TASK_LIMITS, parseTaskDefinition } from "../src/core/tasks.js";
+import { ProjectTaskStore, TASK_LIMITS, parseTaskDefinition, type TaskDefinition } from "../src/core/tasks.js";
 import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
 import { stateStoreWorker } from "./helpers/state-store-worker.js";
 
 const task = { id: "inspect", title: "Inspect project", parameters: { target: { type: "string", required: true }, mode: { type: "enum", values: ["quick", "full"], default: "quick" } }, steps: [{ id: "files", input: { kind: "argv", argv: ["rg", "--files", "${target}"] }, cwd: "/workspace", envDelta: { MODE: "selected:${mode}" } }], artifacts: ["/workspace/result-${mode}.json"] };
+const manifestReader = (store: ProjectTaskStore) => store as unknown as { readManifest(): Promise<TaskDefinition[]> };
 
 test("project tasks persist atomically and resolve data without splitting or recursive expansion", async (context) => {
   const { runtime } = await runtimeFixture(context);
@@ -153,16 +154,111 @@ test("task transactions wait for another process before reading and preserve sav
   assert.deepEqual(await readdir(dirname(store.manifestPath)), ["tasks.json"]);
 });
 
+for (const action of ["list", "resolve"] as const) {
+  test(`task saves wait while another process ${action === "list" ? "lists" : "resolves"} a task with its file open`, { timeout: 15_000 }, async (context) => {
+    const { runtime, root } = await runtimeFixture(context);
+    const store = new ProjectTaskStore(new PosixLoomService(runtime));
+    const definition = { id: "existing", title: "Original", steps: [{ id: "step", input: { kind: "argv", argv: ["node", "-e", "0"] } }] };
+    await store.save(definition);
+    const reader = stateStoreWorker(context, { root, dataRoot: runtime.config.dataRoot, kind: "tasks", action, taskId: "existing", pauseDuringRead: true });
+    await reader.waitFor("reading");
+    let settled = false;
+    const saved = store.save({ ...definition, title: "Replacement" }).finally(() => { settled = true; });
+    void saved.catch(() => undefined);
+    try {
+      await delay(100);
+      assert.equal(settled, false, "Saving must wait until the reader closes the old manifest handle");
+    } finally { reader.release(); }
+    const result = await reader.waitFor("result");
+    assert.equal(result.ok, true);
+    if (action === "resolve") assert.equal(result.label, "Original");
+    else assert.deepEqual(result.ids, ["existing"]);
+    await saved;
+    await reader.exited;
+    assert.equal((await store.list())[0].title, "Replacement");
+  });
+}
+
+test("public task reads wait for a writing process and observe its committed manifest", { timeout: 15_000 }, async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const store = new ProjectTaskStore(new PosixLoomService(runtime));
+  await store.save(task);
+  const writer = stateStoreWorker(context, { root, dataRoot: runtime.config.dataRoot, kind: "tasks", taskId: "added", pauseAfterRead: true });
+  await writer.waitFor("read");
+  let settled = 0;
+  const listed = store.list().finally(() => { settled += 1; });
+  const resolved = store.resolve("added").finally(() => { settled += 1; });
+  void listed.catch(() => undefined); void resolved.catch(() => undefined);
+  try {
+    await delay(100);
+    assert.equal(settled, 0, "Public reads must not enter a write transaction");
+  } finally { writer.release(); }
+  assert.equal((await writer.waitFor("result")).ok, true);
+  assert.deepEqual((await listed).map((item) => item.id), ["inspect", "added"]);
+  assert.equal((await resolved).label, "added");
+  await writer.exited;
+});
+
+test("task reads coordinate with same-process updates without transient filesystem failures", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const store = new ProjectTaskStore(new PosixLoomService(runtime));
+  await store.save(task);
+  await Promise.all([
+    (async () => { for (let index = 0; index < 20; index += 1) await store.save({ ...task, title: `Revision ${index}` }); })(),
+    (async () => { for (let index = 0; index < 60; index += 1) assert.equal((await store.list()).length, 1); })(),
+  ]);
+  assert.equal((await store.list())[0].title, "Revision 19");
+});
+
+test("reading missing task state never creates directories or lock files", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const store = new ProjectTaskStore(new PosixLoomService(runtime));
+  assert.deepEqual(await store.list(), []);
+  await assert.rejects(store.resolve("absent"), { code: "TASK_NOT_FOUND" });
+  assert.equal((await readdir(root)).includes(".posixloom"), false);
+  await mkdir(dirname(store.manifestPath));
+  assert.deepEqual(await store.list(), []);
+  assert.deepEqual(await readdir(dirname(store.manifestPath)), []);
+});
+
+test("task declarations remain readable in a directory without write permission", async (context) => {
+  if (process.platform !== "win32" && process.getuid?.() === 0) { context.skip("Root bypasses directory write permissions"); return; }
+  const { runtime, root } = await runtimeFixture(context);
+  const store = new ProjectTaskStore(new PosixLoomService(runtime));
+  await store.save(task);
+  const directory = dirname(store.manifestPath);
+  assert.equal(dirname(directory), root);
+  let restore: () => Promise<void>;
+  if (process.platform === "win32") {
+    const system32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const sid = execFileSync(join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).match(/S-1-(?:\d+-)+\d+/)?.[0];
+    assert.ok(sid, "The current user's SID is required for the isolated ACL fixture");
+    const icacls = join(system32, "icacls.exe");
+    execFileSync(icacls, [directory, "/deny", `*${sid}:(WD,AD,DC)`], { windowsHide: true, stdio: "pipe" });
+    restore = async () => { execFileSync(icacls, [directory, "/remove:d", `*${sid}`], { windowsHide: true, stdio: "pipe" }); };
+  } else {
+    await chmod(directory, 0o555);
+    restore = () => chmod(directory, 0o700);
+  }
+  try {
+    assert.equal((await store.list())[0].id, "inspect");
+    assert.equal((await store.resolve("inspect", { target: "src" })).label, "Inspect project");
+    await assert.rejects(store.save({ ...task, title: "Denied" }), (error: NodeJS.ErrnoException) => error.code === "EACCES" || error.code === "EPERM");
+    assert.deepEqual(await readdir(directory), ["tasks.json"]);
+  } finally { await restore(); }
+  assert.equal((await store.list())[0].title, "Inspect project");
+});
+
 test("task transactions recover an exited owner and release the lock after a failed operation", { timeout: 15_000 }, async (context) => {
   const { runtime, root } = await runtimeFixture(context);
   const abandoned = stateStoreWorker(context, { root, dataRoot: runtime.config.dataRoot, kind: "tasks", taskId: "abandoned", pauseAfterRead: true });
   await abandoned.waitFor("read");
   await abandoned.stop();
   const store = new ProjectTaskStore(new PosixLoomService(runtime));
-  const list = store.list.bind(store);
-  store.list = async () => { throw new Error("Injected transaction failure"); };
+  const reader = manifestReader(store), list = reader.readManifest.bind(store);
+  reader.readManifest = async () => { throw new Error("Injected transaction failure"); };
   await assert.rejects(store.save({ ...task, id: "failed" }), /Injected transaction failure/);
-  store.list = list;
+  reader.readManifest = list;
   await store.save({ ...task, id: "retained" });
   assert.deepEqual((await store.list()).map((entry) => entry.id), ["retained"]);
   assert.deepEqual(await readdir(dirname(store.manifestPath)), ["tasks.json"]);
@@ -171,6 +267,7 @@ test("task transactions recover an exited owner and release the lock after a fai
 test("task transaction wait expires without stealing a live owner's lock", async (context) => {
   const { runtime } = await runtimeFixture(context);
   const store = new ProjectTaskStore(new PosixLoomService(runtime));
+  await store.save(task);
   const lockPath = fileLaneKey(join(dirname(store.manifestPath), ".tasks.json.lock"));
   const held = acquireFileLock(lockPath, { isStale: () => false, readLegacy: JSON.parse, busyError: () => new Error("Busy") });
   const owner = await readdir(lockPath);
@@ -179,7 +276,7 @@ test("task transaction wait expires without stealing a live owner's lock", async
   try {
     await assert.rejects(store.save(task), { code: "STATE_STORAGE_BUSY" });
     assert.deepEqual(await readdir(lockPath), owner);
-    assert.deepEqual(await store.list(), []);
+    await assert.rejects(store.list(), { code: "STATE_STORAGE_BUSY" });
   } finally { now.mock.restore(); held.release(); }
   await store.save(task);
   assert.equal((await store.list())[0].id, task.id);
@@ -223,11 +320,12 @@ for (const aliasKind of ["junction", "short-path"] as const) {
       const first = new ProjectTaskStore(new PosixLoomService(runtime));
       const second = new ProjectTaskStore(new PosixLoomService(aliasRuntime));
       assert.notEqual(first.manifestPath.toLowerCase(), second.manifestPath.toLowerCase());
-      const firstList = first.list.bind(first), secondList = second.list.bind(second);
+      const firstReader = manifestReader(first), secondReader = manifestReader(second);
+      const firstList = firstReader.readManifest.bind(first), secondList = secondReader.readManifest.bind(second);
       for (const phase of ["create", "update"]) {
         const entered = deferred(), release = deferred();
         let overlappingRead = false;
-        first.list = async () => {
+        firstReader.readManifest = async () => {
           const tasks = await firstList();
           if (phase === "create") {
             // The first caller acquired its lane before these paths existed;
@@ -239,7 +337,7 @@ for (const aliasKind of ["junction", "short-path"] as const) {
           await release.promise;
           return tasks;
         };
-        second.list = async () => { overlappingRead = true; return secondList(); };
+        secondReader.readManifest = async () => { overlappingRead = true; return secondList(); };
         const writes = [first.save({ ...task, id: `${phase}-first` })];
         try {
           await Promise.race([entered.promise, writes[0]]);
@@ -279,8 +377,9 @@ test("task writes reject a linked transaction lock without touching its target",
   const store = new ProjectTaskStore(new PosixLoomService(runtime));
   const outside = join(root, "outside");
   await mkdir(outside);
-  await mkdir(dirname(store.manifestPath));
+  await store.save(task);
   await symlink(outside, join(dirname(store.manifestPath), ".tasks.json.lock"), process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(store.list(), { code: "STATE_STORAGE_UNSAFE" });
   await assert.rejects(store.save(task), { code: "STATE_STORAGE_UNSAFE" });
   assert.deepEqual(await readdir(outside), []);
 });

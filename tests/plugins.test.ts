@@ -110,6 +110,40 @@ test("plugin marketplace discovers an explicitly configured loopback catalog", a
   assert.throws(() => new PluginMarketplace(dataRoot, { marketplaceUrl: "http://example.com/catalog.json" }), (error: any) => error?.code === "PLUGIN_MARKETPLACE_URL_INVALID");
 });
 
+test("plugin marketplace accepts IPv6 loopback HTTP catalogs", async (context) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-ipv6-plugins-"));
+  context.after(() => rm(dataRoot, { recursive: true, force: true }));
+  assert.doesNotThrow(() => new PluginMarketplace(dataRoot, { marketplaceUrl: "http://[::1]/catalog.json" }));
+  assert.doesNotThrow(() => new PluginMarketplace(dataRoot, { marketplaceUrl: "http://[0:0:0:0:0:0:0:1]/catalog.json" }));
+  assert.throws(() => new PluginMarketplace(dataRoot, { marketplaceUrl: "http://[2001:db8::1]/catalog.json" }), (error: any) => error?.code === "PLUGIN_MARKETPLACE_URL_INVALID");
+  const server = createServer((_request, response) => {
+    response.end(JSON.stringify({ schemaVersion: 1, plugins: [remoteManifest("ipv6-loopback")] }));
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "::1", () => { server.off("error", reject); resolve(); });
+    });
+  } catch (error) {
+    if (["EAFNOSUPPORT", "EADDRNOTAVAIL"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      context.skip("IPv6 loopback is unavailable on this host");
+      return;
+    }
+    throw error;
+  }
+  try {
+    const url = `http://[::1]:${(server.address() as AddressInfo).port}/catalog.json`;
+    const marketplace = new PluginMarketplace(dataRoot, { marketplaceUrl: url });
+    const item = (await marketplace.catalog()).find((entry) => entry.manifest.id === "ipv6-loopback");
+    assert.equal(item?.manifest.version, "1.0.0");
+    assert.equal(item?.source, url);
+    assert.equal((await marketplace.install("ipv6-loopback")).source, url);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
 test("remote catalogs are streamed under a byte limit and cannot redefine built-in ids", async (context) => {
   const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-bounded-catalog-"));
   context.after(() => rm(dataRoot, { recursive: true, force: true }));

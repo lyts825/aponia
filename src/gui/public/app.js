@@ -63,6 +63,7 @@ const state = {
   selectedJob: null,
   followVersion: 0,
   sessionVersion: 0,
+  previewVersion: 0,
   sessionChanging: false,
   pollTimer: null,
   interactive: null,
@@ -115,7 +116,7 @@ function requestToken(message = "请输入远程服务的访问令牌。") {
   requestAnimationFrame(() => elements.tokenInput.focus());
 }
 
-async function api(path, options = {}, connection = state) {
+async function api(path, options = {}, connection = state, isCurrent = () => true) {
   const headers = new Headers(options.headers || {});
   headers.set("accept", "application/json");
   if (connection.token) headers.set("authorization", `Bearer ${connection.token}`);
@@ -124,7 +125,7 @@ async function api(path, options = {}, connection = state) {
   try {
     response = await fetch(`${connection.apiBaseUrl}${path}`, { ...options, headers });
   } catch (error) {
-    setConnection("offline", "连接失败");
+    if (isCurrent()) setConnection("offline", "连接失败");
     throw new ApiError("NETWORK_ERROR", `无法连接 ${connection.apiBaseUrl}: ${errorText(error)}`);
   }
   let payload;
@@ -136,10 +137,10 @@ async function api(path, options = {}, connection = state) {
   if (!response.ok) {
     const remote = payload.error || {};
     const error = new ApiError(remote.code || `HTTP_${response.status}`, remote.message || response.statusText, response.status, remote.details || {});
-    if (response.status === 401) requestToken("令牌无效或已失效，请重新输入。");
+    if (response.status === 401 && isCurrent()) requestToken("令牌无效或已失效，请重新输入。");
     throw error;
   }
-  setConnection("online", "已连接");
+  if (isCurrent()) setConnection("online", "已连接");
   return payload;
 }
 
@@ -182,7 +183,8 @@ function commandRequest(stream = false) {
   return { input, cwd: elements.cwdInput.value || undefined, stream };
 }
 
-function clearTerminal() {
+function clearTerminal(preservePreview = false) {
+  if (!preservePreview) state.previewVersion += 1;
   terminal.clear();
   state.interactive?.terminal.clear();
   elements.routeChip.hidden = true;
@@ -416,6 +418,7 @@ function openInteractive(job) {
 
 async function runCommand() {
   if (state.executing || state.submitting) return;
+  state.previewVersion += 1;
   state.submitting = true;
   setExecuting(state.executing);
   try {
@@ -629,14 +632,22 @@ async function downloadArtifact(jobId, artifact) {
 }
 
 async function explainCommand() {
+  const version = ++state.previewVersion;
+  let sessionVersion = state.sessionVersion;
+  let followVersion = state.followVersion;
+  const isCurrent = () => version === state.previewVersion && sessionVersion === state.sessionVersion && followVersion === state.followVersion;
   try {
     const body = commandRequest(false);
     const sessionId = await ensureSession();
+    if (version !== state.previewVersion) return;
     requireCurrentSession(sessionId);
-    const payload = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/explain`, { method: "POST", body: JSON.stringify(body) });
+    sessionVersion = state.sessionVersion;
+    followVersion = state.followVersion;
+    const payload = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/explain`, { method: "POST", body: JSON.stringify(body) }, state, isCurrent);
+    if (!isCurrent()) return;
     const plan = payload.preview;
     if (state.interactive) showTerminal(false);
-    clearTerminal();
+    clearTerminal(true);
     elements.routeChip.textContent = `${plan.commandKind} → ${plan.backend}`;
     elements.routeChip.hidden = false;
     appendTerminal(`[执行计划]\n`, "system");
@@ -651,7 +662,7 @@ async function explainCommand() {
     for (const limitation of plan.limitations || []) appendTerminal(`note      ${limitation}\n`, "terminal-muted");
     elements.executionTime.textContent = "仅预览";
   } catch (error) {
-    toast(errorText(error), "error");
+    if (isCurrent()) toast(errorText(error), "error");
   }
 }
 
@@ -765,8 +776,16 @@ async function loadTasks(replaceEditor = false, editVersion = manifestEditVersio
   } catch (error) { if (version === tasksRequestVersion) toast(errorText(error), "error"); }
 }
 
+let renderedTaskId = null;
 function renderTaskParameters() {
   const task = state.tasks.find((candidate) => candidate.id === elements.taskSelect.value);
+  const draft = new Map();
+  let editing;
+  if (task?.id === renderedTaskId) elements.taskParameters.querySelectorAll("[data-parameter]").forEach((field) => {
+    draft.set(field.dataset.parameter, field.value);
+    if (field === document.activeElement) editing = { name: field.dataset.parameter, start: field.selectionStart, end: field.selectionEnd, direction: field.selectionDirection };
+  });
+  renderedTaskId = task?.id ?? null;
   elements.taskParameters.replaceChildren();
   elements.taskStepsPreview.replaceChildren();
   setExecuting(state.executing);
@@ -778,14 +797,31 @@ function renderTaskParameters() {
     field.dataset.parameter = name;
     field.name = name;
     field.required = Boolean(definition.required);
+    const value = draft.has(name) ? draft.get(name) : definition.default ?? "";
     if (definition.type === "enum") {
+      const allowed = (candidate) => definition.values?.includes(candidate) || (candidate === "" && !definition.required && definition.default === undefined);
       if (!definition.required && definition.default === undefined) field.append(createElement("option", "", ""));
       for (const value of definition.values || []) { const option = createElement("option", "", value); option.value = value; field.append(option); }
-    }
-    field.value = definition.default ?? "";
+      if (!allowed(value)) {
+        const obsolete = createElement("option", "", `${value || "空值"}（已失效，请重新选择）`);
+        obsolete.value = value;
+        obsolete.disabled = true;
+        field.append(obsolete);
+      }
+      const validate = () => field.setCustomValidity(allowed(field.value) ? "" : "参数值已失效，请重新选择。");
+      field.addEventListener("input", validate);
+      field.addEventListener("change", validate);
+      field.value = value;
+      validate();
+    } else field.value = value;
     label.append(field);
     if (definition.description) label.append(createElement("small", "subtle", definition.description));
     elements.taskParameters.append(label);
+  }
+  if (editing) {
+    const field = [...elements.taskParameters.querySelectorAll("[data-parameter]")].find((candidate) => candidate.dataset.parameter === editing.name);
+    field?.focus();
+    if (typeof editing.start === "number" && typeof editing.end === "number") field?.setSelectionRange?.(editing.start, editing.end, editing.direction);
   }
   for (const [index, step] of (task.steps || []).entries()) {
     const row = createElement("div", "step-row");
@@ -799,6 +835,7 @@ async function runTask(event) {
   if (state.submitting) return;
   const task = state.tasks.find((candidate) => candidate.id === elements.taskSelect.value);
   if (!task) return;
+  state.previewVersion += 1;
   state.submitting = true;
   setExecuting(state.executing);
   elements.runTaskButton.disabled = true;
@@ -1050,7 +1087,7 @@ function bindEvents() {
     elements.cancelButton.disabled = true;
     void terminalRequest(state.selectedJob.jobId, "cancel").then(() => toast("已请求停止任务。")).catch((error) => toast(errorText(error), "error")).finally(() => { elements.cancelButton.disabled = false; });
   });
-  elements.clearButton.addEventListener("click", clearTerminal);
+  elements.clearButton.addEventListener("click", () => clearTerminal());
   elements.newSessionButton.addEventListener("click", () => void ensureSession(true).then(() => toast("已创建新会话")).catch((error) => toast(errorText(error), "error")));
   elements.sessionSelect.addEventListener("change", () => void selectSession(elements.sessionSelect.value));
   elements.saveCheckpointButton.addEventListener("click", () => void saveCheckpoint());

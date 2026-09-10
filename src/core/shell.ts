@@ -52,6 +52,7 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     .filter(([key]) => key !== "PWD" && key !== "SHELLOPTS" && key !== "BASHOPTS")
     .map(([key, value]) => `export ${key}=${quotePosix(value)}`)
     .join("\n");
+  const commandScriptPath = toMixedPath(`${plan.stateReportPath}.command`);
   return [
     // SHELLOPTS can enable tracing before the first script line. Save flags in
     // an array (never exported by allexport) and hide bootstrap environment
@@ -66,17 +67,17 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     exports,
     `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
     // verbose prints source as Bash parses it, so restore it before the user
-    // group is read. The complete bootstrap has already been parsed by now.
+    // command is sourced. The command file is parsed incrementally after this
+    // bootstrap, preserving options such as extglob and expand_aliases that the
+    // command itself enables.
     'if [[ ${__posixloom_startup_options[0]} == *v* ]]; then builtin set -v; fi',
-    // Keep declarations at script scope: a function would make declare/typeset
-    // local and discard exported values before the report is collected.
-    "{",
     'if [[ ${__posixloom_startup_options[0]} == *e* ]]; then builtin set -e; fi',
     'if [[ ${__posixloom_startup_options[0]} == *x* ]]; then builtin set -x; fi',
-    plan.commandBody,
-    // In batch mode stdin carries this script, not user input. Keep the script
-    // stream private while leaving terminal input and explicit redirects usable.
-    plan.terminal ? "}" : "} </dev/null",
+    // Keep the command in the current shell so cwd, exports and declarations
+    // remain available to StateReport. A regular sourced file makes Bash parse
+    // one command at a time, while redirecting source keeps batch stdin private.
+    `builtin printf '%s' ${quotePosix(plan.commandBody)} > ${quotePosix(commandScriptPath)} || exit 244`,
+    `builtin source ${quotePosix(commandScriptPath)}${plan.terminal ? "" : " </dev/null"}`,
     "__posixloom_command_code=$?",
     `builtin source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,
     "",

@@ -131,6 +131,22 @@ test("Shell xtrace preserves user traces without exposing collected environment 
   assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_PRIVATE_VALUE, secret);
 });
 
+test("Shell preserves options that change parsing of later commands", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const completion = await service.execute({ sessionId, raw: [
+    "shopt -s expand_aliases",
+    "alias posixloom_alias=\"printf '%s ' alias-ok\"",
+    "posixloom_alias",
+    "shopt -s extglob",
+    "case foo in @(foo|bar)) printf 'extglob-ok\n';; esac",
+  ].join("\n") });
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+  assert.equal(completion.stdout.toString(), "alias-ok extglob-ok\n");
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+});
+
 for (const options of ["-x", "-v", "-aeuxv"]) {
   test(`inherited Shell trace options ${options} hide bootstrap values and retain user tracing`, async (context) => {
     const { runtime } = await runtimeFixture(context);

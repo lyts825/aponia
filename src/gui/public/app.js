@@ -1133,6 +1133,7 @@ async function connect() {
   setConnection("", "正在连接");
   try {
     const capabilities = await api("/api/v1/capabilities");
+    if (version !== state.sessionVersion) return;
     state.capabilities = capabilities.capabilities || [];
     if (elements.authDialog.open) elements.authDialog.close();
     elements.authError.textContent = "";

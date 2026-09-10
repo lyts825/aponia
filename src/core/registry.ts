@@ -247,9 +247,11 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
       continue;
     }
     if (!afterSeparator && valueOptions.has(token)) { index += 1; continue; }
-    if (inlineSeen) { entrypointSeen = true; continue; }
     if (!afterSeparator && token === "-") { entrypointSeen = true; continue; }
+    // Options are still valid after -e/-p. Skip an ordinary option before
+    // treating a later positional token as the first script argument.
     if (!afterSeparator && token.startsWith("-")) continue;
+    if (inlineSeen) { entrypointSeen = true; continue; }
 
     // 第一个非选项 token 是脚本入口（相对入口无需翻译，但仍会结束入口搜索）。
     translate(index, "execute");

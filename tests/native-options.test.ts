@@ -68,6 +68,7 @@ test("native node translates path options that follow inline code", async (conte
     ["node", "-p", "process.env.POSIXLOOM_OPTION_FIXTURE", "--env-file", "/workspace/options.env"],
     ["node", "-p", "process.env.POSIXLOOM_OPTION_FIXTURE", "--env-file=/workspace/options.env"],
     ["node", "-p", "globalThis.POSIXLOOM_PRELOADED", "--require", "/workspace/preload.cjs"],
+    ["node", "-p", "globalThis.POSIXLOOM_PRELOADED", "--no-warnings", "--require", "/workspace/preload.cjs"],
   ]) {
     const completion = await service.execute({ kind: "argv", sessionId, argv });
     assert.equal(completion.backend, "native");

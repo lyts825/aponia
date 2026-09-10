@@ -205,6 +205,7 @@ const shellBackend: ExecutionBackend = {
       });
     } finally {
       rmSync(plan.stateReportPath, { force: true });
+      rmSync(`${plan.stateReportPath}.command`, { force: true });
     }
   },
 };

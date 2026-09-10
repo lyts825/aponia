@@ -1282,8 +1282,16 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
     const originalFetch = globalThis.fetch;
     const oldPoll = { entered: deferred(), release: deferred() };
     let heldPoll = false;
+    const delayedCapabilities = { entered: deferred(), release: deferred() };
+    let holdCapabilities = false;
     globalThis.fetch = async (input, options) => {
-      if (new Headers(options?.headers).get("authorization") === `Bearer ${incorrectToken}`) {
+      const authorization = new Headers(options?.headers).get("authorization");
+      if (holdCapabilities && authorization === `Bearer ${correctToken}` && String(input).includes("/api/v1/capabilities")) {
+        holdCapabilities = false;
+        delayedCapabilities.entered.resolve();
+        await delayedCapabilities.release.promise;
+      }
+      if (authorization === `Bearer ${incorrectToken}`) {
         if (String(input).includes("/events?") && !heldPoll) {
           heldPoll = true;
           oldPoll.entered.resolve();
@@ -1308,9 +1316,24 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       await until(() => node("authDialog").open);
       assert.equal(node("tokenInput").value, incorrectToken, "A newly opened authorization prompt starts with the current token");
       await oldPoll.entered.promise;
+
+      // An older successful reconnect may finish after a newer authorization
+      // attempt has opened the dialog. It must not close that newer prompt.
+      node("tokenInput").value = correctToken;
+      holdCapabilities = true;
+      node("authForm").fire("submit");
+      await delayedCapabilities.entered.promise;
+      node("connectionButton").fire("click");
+      node("tokenInput").value = incorrectToken;
+      node("authForm").fire("submit");
+      await until(() => node("authDialog").open && /令牌无效/.test(node("authError").textContent));
       node("tokenInput").value = "replacement-token-being-entered";
       node("tokenInput").fire("input");
       const scheduledFrames = frames.size;
+      delayedCapabilities.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(node("authDialog").open, true, "A stale successful reconnect does not close the current authorization prompt");
+      assert.equal(node("tokenInput").value, "replacement-token-being-entered", "A stale successful reconnect preserves the token draft");
       oldPoll.release.resolve();
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(node("tokenInput").value, "replacement-token-being-entered", "A later poll's 401 does not replace the token being corrected");

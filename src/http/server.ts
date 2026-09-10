@@ -561,7 +561,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
   });
   server.on("clientError", (_error, socket) => {
     const response = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
-    if (socket.writable) socket.end(response, () => socket.destroy());
+    if (socket.writable) socket.write(response, () => socket.destroy());
     else socket.destroy();
   });
 

@@ -102,7 +102,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
     else response.end(asset.bytes);
   });
   server.on("clientError", (_error, socket) => {
-    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    const response = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+    if (socket.writable) socket.write(response, () => socket.destroy());
+    else socket.destroy();
   });
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error): void => { server.off("listening", onListening); reject(error); };

@@ -378,6 +378,7 @@ export class PluginMarketplace {
       try {
         value = JSON.parse(await readFile(path, "utf8"));
       } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw new PosixLoomError("PLUGIN_RECORD_INVALID", `Installed plugin record is unreadable: ${entry.name}`, { path, cause: String(error) });
       }
       if (!isRecord(value) || value.recordVersion !== 1 || typeof value.installedAt !== "string" || typeof value.source !== "string") {

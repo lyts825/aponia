@@ -123,11 +123,14 @@ async function api(path, options = {}, connection = state, isCurrent = () => tru
   headers.set("accept", "application/json");
   if (connection.token) headers.set("authorization", `Bearer ${connection.token}`);
   if (options.body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
+  const tokenAtStart = connection.token;
+  const requestApiBaseUrl = connection.apiBaseUrl;
+  const isCurrentRequest = () => isCurrent() && (connection !== state || (state.token === tokenAtStart && state.apiBaseUrl === requestApiBaseUrl));
   let response;
   try {
     response = await fetch(`${connection.apiBaseUrl}${path}`, { ...options, headers });
   } catch (error) {
-    if (isCurrent()) setConnection("offline", "连接失败");
+    if (isCurrentRequest()) setConnection("offline", "连接失败");
     throw new ApiError("NETWORK_ERROR", `无法连接 ${connection.apiBaseUrl}: ${errorText(error)}`);
   }
   let payload;
@@ -139,10 +142,10 @@ async function api(path, options = {}, connection = state, isCurrent = () => tru
   if (!response.ok) {
     const remote = payload.error || {};
     const error = new ApiError(remote.code || `HTTP_${response.status}`, remote.message || response.statusText, response.status, remote.details || {});
-    if (response.status === 401 && isCurrent()) requestToken("令牌无效或已失效，请重新输入。");
+    if (response.status === 401 && isCurrentRequest()) requestToken("令牌无效或已失效，请重新输入。");
     throw error;
   }
-  if (isCurrent()) setConnection("online", "已连接");
+  if (isCurrentRequest()) setConnection("online", "已连接");
   return payload;
 }
 

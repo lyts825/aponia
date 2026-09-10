@@ -196,6 +196,7 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
     "--trace-require-module", "--unhandled-rejections", "--use-largepages", "--v8-pool-size", "--watch-kill-signal",
   ]);
   let afterSeparator = false;
+  let inlineSeen = false;
   let entrypointSeen = false;
 
   const translate = (index: number, intent: PathIntent): void => {
@@ -237,16 +238,17 @@ function nodeAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapt
 
     // eval/print/run 的下一个 token 是代码或 npm script 名称；组合形式同样终止入口搜索。
     if (!afterSeparator && inlineCodeOptions.has(token)) {
-      entrypointSeen = true;
+      inlineSeen = true;
       index += 1;
       continue;
     }
     if (!afterSeparator && (/^-(?:e|p).+/.test(token) || /^--(?:eval|print|run)=/.test(token))) {
-      entrypointSeen = true;
+      inlineSeen = true;
       continue;
     }
-    if (!afterSeparator && token === "-") { entrypointSeen = true; continue; }
     if (!afterSeparator && valueOptions.has(token)) { index += 1; continue; }
+    if (inlineSeen) { entrypointSeen = true; continue; }
+    if (!afterSeparator && token === "-") { entrypointSeen = true; continue; }
     if (!afterSeparator && token.startsWith("-")) continue;
 
     // 第一个非选项 token 是脚本入口（相对入口无需翻译，但仍会结束入口搜索）。

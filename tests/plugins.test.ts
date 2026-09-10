@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
+import fs from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { syncBuiltinESMExports } from "node:module";
 import { PluginMarketplace, validatePluginManifest } from "../src/plugins/marketplace.js";
 
 function remoteManifest(id: string, version = "1.0.0"): Record<string, unknown> {
@@ -45,6 +47,33 @@ test("plugin marketplace installs declarative built-ins without executing them",
   await marketplace.uninstall("workspace-inspector");
   assert.deepEqual(await marketplace.installed(), []);
   await assert.rejects(marketplace.command("workspace-inspector", "git-status"), (error: any) => error?.code === "PLUGIN_NOT_INSTALLED");
+});
+
+test("plugin reads tolerate a concurrent uninstall of another record", async (context) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-plugin-race-"));
+  context.after(() => rm(dataRoot, { recursive: true, force: true }));
+  const marketplace = new PluginMarketplace(dataRoot);
+  await marketplace.install("workspace-inspector");
+  await marketplace.install("git-review");
+  const originalRead = fs.readFile;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const reader = context.mock.method(fs, "readFile", async (...args: Parameters<typeof fs.readFile>) => {
+    if (String(args[0]).endsWith("git-review.json")) { entered(); await gate; }
+    return (originalRead as any)(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const pending = marketplace.command("workspace-inspector", "git-status");
+    await started;
+    await marketplace.uninstall("git-review");
+    release();
+    assert.equal((await pending).id, "git-status");
+  } finally {
+    release(); reader.mock.restore(); syncBuiltinESMExports();
+  }
 });
 
 test("plugin manifests reject traversal ids, duplicate commands, and executable code fields", () => {

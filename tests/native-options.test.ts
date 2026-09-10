@@ -59,6 +59,23 @@ test("native node reads env files without losing the following virtual entrypoin
   }
 });
 
+test("native node translates path options that follow inline code", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  await writeFile(join(root, "options.env"), "POSIXLOOM_OPTION_FIXTURE=loaded\n");
+  await writeFile(join(root, "preload.cjs"), "globalThis.POSIXLOOM_PRELOADED = 'loaded';\n");
+  for (const argv of [
+    ["node", "-p", "process.env.POSIXLOOM_OPTION_FIXTURE", "--env-file", "/workspace/options.env"],
+    ["node", "-p", "process.env.POSIXLOOM_OPTION_FIXTURE", "--env-file=/workspace/options.env"],
+    ["node", "-p", "globalThis.POSIXLOOM_PRELOADED", "--require", "/workspace/preload.cjs"],
+  ]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.equal(completion.stdout.toString().trim(), "loaded");
+  }
+});
+
 test("native git finds tracked option-like filenames after the separator", async (context) => {
   const { runtime, root } = await runtimeFixture(context);
   const service = new PosixLoomService(runtime), sessionId = service.createSession();

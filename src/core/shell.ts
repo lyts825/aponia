@@ -66,6 +66,9 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     ...(!Object.hasOwn(plan.envPosix, "TEMP") ? ["builtin unset TEMP"] : []),
     exports,
     `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
+    // Write the body while both trace modes are disabled. Otherwise Bash logs
+    // the entire script, including secrets whose commands turn tracing off.
+    `builtin printf '%s' ${quotePosix(plan.commandBody)} > ${quotePosix(commandScriptPath)} || exit 244`,
     // verbose prints source as Bash parses it, so restore it before the user
     // command is sourced. The command file is parsed incrementally after this
     // bootstrap, preserving options such as extglob and expand_aliases that the
@@ -76,7 +79,6 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     // Keep the command in the current shell so cwd, exports and declarations
     // remain available to StateReport. A regular sourced file makes Bash parse
     // one command at a time, while redirecting source keeps batch stdin private.
-    `builtin printf '%s' ${quotePosix(plan.commandBody)} > ${quotePosix(commandScriptPath)} || exit 244`,
     `builtin source ${quotePosix(commandScriptPath)}${plan.terminal ? "" : " </dev/null"}`,
     "__posixloom_command_code=$?",
     `builtin source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,

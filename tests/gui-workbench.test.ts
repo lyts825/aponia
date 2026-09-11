@@ -257,7 +257,7 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
   let taskDelay: (RequestDelay & { method: string }) | undefined;
   let inputDelay: RequestDelay | undefined;
   let jobsDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
-  let requestDelay: (RequestDelay & { path: string; method: string }) | undefined;
+  let requestDelay: (RequestDelay & { path: string; method: string; status?: number; networkError?: boolean }) | undefined;
   let previewDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
   let jobEvents: Array<Record<string, unknown>> | undefined;
   let checkpoints: Array<Record<string, unknown>> = [];
@@ -275,6 +275,8 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       requestDelay = undefined;
       delay.entered.resolve();
       await delay.release.promise;
+      if (delay.networkError) throw new Error("Delayed connection network failure");
+      if (delay.status) return Response.json({ error: { code: "CONNECTION_FAILED", message: "Delayed connection error" } }, { status: delay.status });
     }
     let payload: unknown;
     if (url.pathname === "/config.json") payload = { apiBaseUrl: "http://api.test" };
@@ -376,6 +378,50 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
   }
   assert.deepEqual(node("sessionSelect").children.map((option) => option.value), ["session-1"]);
   assert.equal(saved.get(storageKey("http://api.test"))!.includes("expired-"), false);
+  await context.test("stale connection failures leave the latest connection and authorization state intact", async () => {
+    for (const path of ["/api/v1/capabilities", "/api/v1/sessions"]) {
+      for (const changeToken of [false, true]) {
+        for (const failure of ["network", 500, 401] as const) {
+          const delay = { path, method: "GET", entered: deferred(), release: deferred(),
+            networkError: failure === "network", status: failure === "network" ? undefined : failure };
+          requestDelay = delay;
+          try {
+            node("tokenInput").value = "older-connection-token";
+            node("authForm").fire("submit");
+            await delay.entered.promise;
+            if (changeToken) node("tokenInput").value = "newer-connection-token";
+            node("authForm").fire("submit");
+            await until(() => !node("runButton").disabled);
+            assert.equal(node("connectionLabel").textContent, "已连接");
+            node("toast").textContent = "";
+            delay.release.resolve();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const scenario = `${path}: ${failure}, ${changeToken ? "changed" : "same"} token`;
+            assert.equal(node("connectionLabel").textContent, "已连接", scenario);
+            assert.equal(node("authDialog").open, false, scenario);
+            assert.equal(node("toast").textContent, "", scenario);
+            assert.equal(node("runButton").disabled, false, scenario);
+          } finally { delay.release.resolve(); requestDelay = undefined; }
+        }
+      }
+    }
+  });
+  await context.test("current connection failures still report network and HTTP errors", async () => {
+    for (const failure of ["network", 500] as const) {
+      const delay = { path: "/api/v1/capabilities", method: "GET", entered: deferred(), release: deferred(),
+        networkError: failure === "network", status: failure === "network" ? undefined : failure };
+      requestDelay = delay;
+      delay.release.resolve();
+      node("toast").textContent = "";
+      node("authForm").fire("submit");
+      await until(() => !node("runButton").disabled);
+      assert.equal(node("connectionLabel").textContent, "连接失败");
+      assert.match(node("toast").textContent, failure === "network" ? /NETWORK_ERROR/ : /CONNECTION_FAILED/);
+    }
+    node("authForm").fire("submit");
+    await until(() => !node("runButton").disabled);
+    assert.equal(node("connectionLabel").textContent, "已连接");
+  });
   node("newSessionButton").fire("click");
   await until(() => node("sessionSelect").children.length === 2);
   assert.equal(requests.some((request) => request.method === "DELETE"), false);

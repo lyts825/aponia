@@ -1109,7 +1109,8 @@ async function loadPlugins(force = false) {
 }
 
 async function synchronizeSessions(version) {
-  const payload = await api("/api/v1/sessions");
+  const isCurrent = () => version === state.sessionVersion;
+  const payload = await api("/api/v1/sessions", {}, state, isCurrent);
   if (version !== state.sessionVersion) return false;
   const sessions = (payload.sessions || []).filter((session) => typeof session.sessionId === "string" && typeof session.state?.cwd === "string");
   const selected = sessions.find((session) => session.sessionId === state.sessionId) || sessions[0];
@@ -1121,7 +1122,7 @@ async function synchronizeSessions(version) {
     elements.sessionSelect.replaceChildren();
     elements.sessionLabel.textContent = "正在创建";
     persistSessions();
-    const created = await api("/api/v1/sessions", { method: "POST", body: JSON.stringify({ cwd: elements.cwdInput.value || "/workspace" }) });
+    const created = await api("/api/v1/sessions", { method: "POST", body: JSON.stringify({ cwd: elements.cwdInput.value || "/workspace" }) }, state, isCurrent);
     if (version !== state.sessionVersion) { adoptSession(created, false); return false; }
     adoptSession(created);
   }
@@ -1132,12 +1133,11 @@ async function connect() {
   const version = beginSessionChange();
   setConnection("", "正在连接");
   try {
-    const capabilities = await api("/api/v1/capabilities");
+    const capabilities = await api("/api/v1/capabilities", {}, state, () => version === state.sessionVersion);
     if (version !== state.sessionVersion) return;
     state.capabilities = capabilities.capabilities || [];
     if (elements.authDialog.open) elements.authDialog.close();
     elements.authError.textContent = "";
-    if (version !== state.sessionVersion) return;
     if (!await synchronizeSessions(version)) return;
     await Promise.all([loadRuntime(), loadJobs(), loadCheckpoints(), loadTasks()]);
     if (version !== state.sessionVersion) return;
@@ -1145,6 +1145,7 @@ async function connect() {
     if (latest) await selectJob(latest.jobId);
     if (state.capabilities.includes("plugins")) await loadPlugins(true);
   } catch (error) {
+    if (version !== state.sessionVersion) return;
     if (!(error instanceof ApiError && error.status === 401)) {
       setConnection("offline", "连接失败");
       toast(errorText(error), "error");

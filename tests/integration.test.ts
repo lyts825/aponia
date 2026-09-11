@@ -131,6 +131,39 @@ test("Shell xtrace preserves user traces without exposing collected environment 
   assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_PRIVATE_VALUE, secret);
 });
 
+for (const shellopts of ["xtrace", "verbose", "verbose:xtrace"]) {
+  test(`inherited Shell ${shellopts} respects trace suppression around command secrets`, async (context) => {
+    const { runtime } = await runtimeFixture(context);
+    if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+    const service = new PosixLoomService(runtime), secret = "private-command-sentinel-5812";
+    for (const terminal of process.platform === "win32" ? [false, true] : [false]) {
+      const sessionId = service.createSession();
+      const streamed: Buffer[] = [];
+      const completion = await service.execute({ sessionId, envDelta: { SHELLOPTS: shellopts },
+        interactive: terminal ? new InteractiveProcessController() : undefined,
+        terminal: terminal ? { columns: 160, rows: 24 } : undefined, timeoutMs: 10000,
+        raw: [
+          "# POSIXLOOM_COMMAND_VERBOSE_MARKER",
+          "builtin printf '%s\\n' command-trace-marker",
+          "builtin set +x +v",
+          `export POSIXLOOM_COMMAND_SECRET=${quotePosix(secret)}`,
+          "builtin printf '%s\\n' public-output",
+        ].join("\n"),
+      }, { onOutput(event) { streamed.push(event.data); } });
+      const output = Buffer.concat([completion.stdout, completion.stderr]);
+      assert.equal(output.includes(Buffer.from(secret)), false, `${terminal ? "terminal" : "batch"} command secrets must stay out of captured output`);
+      assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false, "Command secrets must stay out of streamed output");
+      assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 });
+      assert.equal(completion.state.kind, "committed", inspect(completion.state));
+      assert.match(output.toString(), /public-output/);
+      if (shellopts.includes("xtrace")) assert.match(output.toString(), /\+ builtin printf .*command-trace-marker/);
+      if (shellopts.includes("verbose")) assert.match(output.toString(), /# POSIXLOOM_COMMAND_VERBOSE_MARKER/);
+      if (!terminal) assert.equal(completion.stdout.toString(), "command-trace-marker\npublic-output\n");
+      assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_COMMAND_SECRET, secret);
+    }
+  });
+}
+
 test("Shell preserves options that change parsing of later commands", async (context) => {
   const { runtime } = await runtimeFixture(context);
   if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }

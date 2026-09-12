@@ -569,8 +569,11 @@ function renderJob(job) {
 async function selectJob(id) {
   resetSelectedJob();
   const version = state.followVersion;
-  const payload = await api(`/api/v1/jobs/${encodeURIComponent(id)}`);
-  if (version !== state.followVersion) return;
+  const sessionVersion = state.sessionVersion;
+  const tokenAtStart = state.token;
+  const isCurrent = () => version === state.followVersion && sessionVersion === state.sessionVersion && state.token === tokenAtStart;
+  const payload = await api(`/api/v1/jobs/${encodeURIComponent(id)}`, {}, state, isCurrent);
+  if (!isCurrent()) return;
   const job = payload.job;
   renderJob(job);
   const hasTerminal = Boolean(job.terminal || job.steps?.some((step) => stepRequest(step).terminal));
@@ -582,7 +585,7 @@ async function selectJob(id) {
     let pendingBytes = 0;
     let painted = Promise.resolve();
     for (const event of events) {
-      if (version !== state.followVersion) return;
+      if (!isCurrent()) return;
       cursor.consume([event], appendTerminal, (bytes) => {
         if (!interactive) return;
         pendingBytes += bytes.length;
@@ -594,25 +597,25 @@ async function selectJob(id) {
     await painted;
   }
   async function poll() {
-    if (version !== state.followVersion) return;
+    if (!isCurrent()) return;
     try {
-      const page = await api(`/api/v1/jobs/${encodeURIComponent(id)}/events?after=${cursor.sequence}&limit=256`);
-      if (version !== state.followVersion) return;
+      const page = await api(`/api/v1/jobs/${encodeURIComponent(id)}/events?after=${cursor.sequence}&limit=256`, {}, state, isCurrent);
+      if (!isCurrent()) return;
       await consumePage(page.events);
-      if (version !== state.followVersion) return;
+      if (!isCurrent()) return;
       terminal.flush();
       if (page.hasMore) { state.pollTimer = setTimeout(() => void poll(), 0); return; }
-      const current = (await api(`/api/v1/jobs/${encodeURIComponent(id)}`)).job;
-      if (version !== state.followVersion) return;
+      const current = (await api(`/api/v1/jobs/${encodeURIComponent(id)}`, {}, state, isCurrent)).job;
+      if (!isCurrent()) return;
       renderJob(current);
       failures = 0;
       if (activeJob(current)) state.pollTimer = setTimeout(() => void poll(), state.interactive ? 90 : 750);
       else {
         // Completion and its last output can occur between the event page and job query.
-        const tail = await api(`/api/v1/jobs/${encodeURIComponent(id)}/events?after=${cursor.sequence}&limit=256`);
-        if (version !== state.followVersion) return;
+        const tail = await api(`/api/v1/jobs/${encodeURIComponent(id)}/events?after=${cursor.sequence}&limit=256`, {}, state, isCurrent);
+        if (!isCurrent()) return;
         await consumePage(tail.events);
-        if (version !== state.followVersion) return;
+        if (!isCurrent()) return;
         if (tail.hasMore) { state.pollTimer = setTimeout(() => void poll(), 0); return; }
         cursor.finish(appendTerminal);
         terminal.flush();
@@ -620,7 +623,7 @@ async function selectJob(id) {
         if (current.sessionId === state.sessionId) await refreshSession();
       }
     } catch (error) {
-      if (version !== state.followVersion) return;
+      if (!isCurrent()) return;
       failures += 1;
       elements.executionTime.textContent = error.status === 401 ? "等待授权" : "连接中断 · 正在续接";
       if (failures === 1) toast(errorText(error), "error");
@@ -745,41 +748,53 @@ async function explainCommand() {
   }
 }
 
+let checkpointsRequestVersion = 0;
 async function loadCheckpoints() {
-  const payload = await api("/api/v1/checkpoints");
-  elements.checkpointList.replaceChildren();
-  if (!payload.checkpoints?.length) elements.checkpointList.append(createElement("p", "list-empty", "尚未保存会话快照。"));
-  for (const checkpoint of payload.checkpoints || []) {
-    const row = createElement("div", "checkpoint-row");
-    const copy = createElement("div", "checkpoint-copy");
-    copy.append(createElement("strong", "", checkpoint.name || checkpoint.checkpointId.slice(0, 12)), createElement("small", "subtle", `${checkpoint.cwd} · ${new Date(checkpoint.createdAt).toLocaleString()} · ${(checkpoint.envKeys || []).length} 个环境变量`));
-    const restore = createElement("button", "button secondary", "恢复为新会话");
-    restore.type = "button";
-    restore.addEventListener("click", async () => {
-      restore.disabled = true;
-      const version = beginSessionChange();
-      try {
-        const session = await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/restore`, { method: "POST", body: "{}" });
-        if (version !== state.sessionVersion) { adoptSession(session, false); toast("快照已恢复，可从会话列表切换。"); return; }
-        resetSelectedJob();
-        adoptSession(session);
-        await loadJobs();
-        toast("快照已恢复为新会话。");
-      } catch (error) { toast(errorText(error), "error"); }
-      finally { finishSessionChange(version); restore.disabled = false; }
-    });
-    const remove = createElement("button", "text-button", "删除");
-    remove.type = "button";
-    remove.addEventListener("click", async () => {
-      remove.disabled = true;
-      try {
-        await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}`, { method: "DELETE" });
-        await loadCheckpoints();
-        toast("快照已删除。");
-      } catch (error) { toast(errorText(error), "error"); remove.disabled = false; }
-    });
-    row.append(copy, restore, remove);
-    elements.checkpointList.append(row);
+  const version = ++checkpointsRequestVersion;
+  const sessionVersion = state.sessionVersion;
+  const tokenAtStart = state.token;
+  const isCurrent = () => version === checkpointsRequestVersion
+    && sessionVersion === state.sessionVersion
+    && tokenAtStart === state.token;
+  try {
+    const payload = await api("/api/v1/checkpoints", {}, state, isCurrent);
+    if (!isCurrent()) return;
+    elements.checkpointList.replaceChildren();
+    if (!payload.checkpoints?.length) elements.checkpointList.append(createElement("p", "list-empty", "尚未保存会话快照。"));
+    for (const checkpoint of payload.checkpoints || []) {
+      const row = createElement("div", "checkpoint-row");
+      const copy = createElement("div", "checkpoint-copy");
+      copy.append(createElement("strong", "", checkpoint.name || checkpoint.checkpointId.slice(0, 12)), createElement("small", "subtle", `${checkpoint.cwd} · ${new Date(checkpoint.createdAt).toLocaleString()} · ${(checkpoint.envKeys || []).length} 个环境变量`));
+      const restore = createElement("button", "button secondary", "恢复为新会话");
+      restore.type = "button";
+      restore.addEventListener("click", async () => {
+        restore.disabled = true;
+        const version = beginSessionChange();
+        try {
+          const session = await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/restore`, { method: "POST", body: "{}" });
+          if (version !== state.sessionVersion) { adoptSession(session, false); toast("快照已恢复，可从会话列表切换。"); return; }
+          resetSelectedJob();
+          adoptSession(session);
+          await loadJobs();
+          toast("快照已恢复为新会话。");
+        } catch (error) { toast(errorText(error), "error"); }
+        finally { finishSessionChange(version); restore.disabled = false; }
+      });
+      const remove = createElement("button", "text-button", "删除");
+      remove.type = "button";
+      remove.addEventListener("click", async () => {
+        remove.disabled = true;
+        try {
+          await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}`, { method: "DELETE" });
+          await loadCheckpoints();
+          toast("快照已删除。");
+        } catch (error) { toast(errorText(error), "error"); remove.disabled = false; }
+      });
+      row.append(copy, restore, remove);
+      elements.checkpointList.append(row);
+    }
+  } catch (error) {
+    if (isCurrent()) throw error;
   }
 }
 
@@ -968,10 +983,21 @@ function metricCard(icon, label, value, detail) {
   return card;
 }
 
+let runtimeRequestVersion = 0;
 async function loadRuntime() {
+  const version = ++runtimeRequestVersion;
+  const sessionVersion = state.sessionVersion;
+  const tokenAtStart = state.token;
+  const isCurrent = () => version === runtimeRequestVersion
+    && sessionVersion === state.sessionVersion
+    && tokenAtStart === state.token;
   elements.refreshRuntimeButton.disabled = true;
   try {
-    const [runtimePayload, doctorPayload] = await Promise.all([api("/api/v1/runtime"), api("/api/v1/runtime/doctor")]);
+    const [runtimePayload, doctorPayload] = await Promise.all([
+      api("/api/v1/runtime", {}, state, isCurrent),
+      api("/api/v1/runtime/doctor", {}, state, isCurrent),
+    ]);
+    if (!isCurrent()) return;
     const runtime = runtimePayload.runtime;
     const report = doctorPayload.report;
     elements.runtimeMetrics.replaceChildren(
@@ -999,9 +1025,9 @@ async function loadRuntime() {
       elements.doctorChecks.append(item);
     }
   } catch (error) {
-    toast(errorText(error), "error");
+    if (isCurrent()) toast(errorText(error), "error");
   } finally {
-    elements.refreshRuntimeButton.disabled = false;
+    if (version === runtimeRequestVersion) elements.refreshRuntimeButton.disabled = false;
   }
 }
 

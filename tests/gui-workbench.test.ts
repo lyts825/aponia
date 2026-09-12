@@ -257,7 +257,7 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
   let taskDelay: (RequestDelay & { method: string }) | undefined;
   let inputDelay: RequestDelay | undefined;
   let jobsDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
-  let requestDelay: (RequestDelay & { path: string; method: string; status?: number; networkError?: boolean }) | undefined;
+  let requestDelay: (RequestDelay & { path: string; method: string; status?: number; networkError?: boolean; response?: unknown }) | undefined;
   let previewDelay: (RequestDelay & { status?: number; networkError?: boolean }) | undefined;
   let jobEvents: Array<Record<string, unknown>> | undefined;
   let checkpoints: Array<Record<string, unknown>> = [];
@@ -277,6 +277,7 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       await delay.release.promise;
       if (delay.networkError) throw new Error("Delayed connection network failure");
       if (delay.status) return Response.json({ error: { code: "CONNECTION_FAILED", message: "Delayed connection error" } }, { status: delay.status });
+      if (delay.response !== undefined) return Response.json(delay.response);
     }
     let payload: unknown;
     if (url.pathname === "/config.json") payload = { apiBaseUrl: "http://api.test" };
@@ -404,6 +405,35 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
           } finally { delay.release.resolve(); requestDelay = undefined; }
         }
       }
+    }
+  });
+  await context.test("stale connection data cannot replace the latest runtime or checkpoint view", async () => {
+    const cases = [
+      {
+        path: "/api/v1/runtime",
+        response: { runtime: { runtimeSemver: "old-runtime", runtimeId: "old-runtime-id", mode: "native", snapshotId: "old-snapshot", source: "old-source", policyProfile: "old-policy", nativeCommands: [], mounts: [] } },
+        current: () => !node("runtimeMetrics").textContent.includes("old-runtime"),
+      },
+      {
+        path: "/api/v1/checkpoints",
+        response: { checkpoints: [{ checkpointId: "old-checkpoint", name: "old-checkpoint", cwd: "/workspace/old", createdAt: "2026-09-09T00:00:00Z", envKeys: [] }] },
+        current: () => !node("checkpointList").textContent.includes("old-checkpoint"),
+      },
+    ];
+    for (const scenario of cases) {
+      const delay = { path: scenario.path, method: "GET", entered: deferred(), release: deferred(), response: scenario.response };
+      requestDelay = delay;
+      try {
+        node("tokenInput").value = "older-connection-token";
+        node("authForm").fire("submit");
+        await delay.entered.promise;
+        node("tokenInput").value = "newer-connection-token";
+        node("authForm").fire("submit");
+        await until(() => node("connectionLabel").textContent === "已连接" && !node("runButton").disabled && scenario.current());
+        delay.release.resolve();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(scenario.current(), true, `${scenario.path} response from an older connection must be ignored`);
+      } finally { delay.release.resolve(); requestDelay = undefined; }
     }
   });
   await context.test("current connection failures still report network and HTTP errors", async () => {
@@ -1328,6 +1358,7 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
     const originalFetch = globalThis.fetch;
     const oldPoll = { entered: deferred(), release: deferred() };
     let heldPoll = false;
+    let holdNextPoll = false;
     const delayedCapabilities = { entered: deferred(), release: deferred() };
     let holdCapabilities = false;
     globalThis.fetch = async (input, options) => {
@@ -1337,12 +1368,14 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
         delayedCapabilities.entered.resolve();
         await delayedCapabilities.release.promise;
       }
+      if (holdNextPoll && String(input).includes("/events?") && !heldPoll) {
+        holdNextPoll = false;
+        heldPoll = true;
+        oldPoll.entered.resolve();
+        await oldPoll.release.promise;
+        return Response.json({ error: { code: "UNAUTHORIZED", message: "Expired token" } }, { status: 401 });
+      }
       if (authorization === `Bearer ${incorrectToken}`) {
-        if (String(input).includes("/events?") && !heldPoll) {
-          heldPoll = true;
-          oldPoll.entered.resolve();
-          await oldPoll.release.promise;
-        }
         return Response.json({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }, { status: 401 });
       }
       return originalFetch(input, options);
@@ -1357,11 +1390,12 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
     node("runButton").fire("click");
     try {
       await until(() => node("jobStatus").textContent === "运行中");
+      holdNextPoll = true;
+      await oldPoll.entered.promise;
       node("tokenInput").value = incorrectToken;
       node("authForm").fire("submit");
       await until(() => node("authDialog").open);
       assert.equal(node("tokenInput").value, incorrectToken, "A newly opened authorization prompt starts with the current token");
-      await oldPoll.entered.promise;
 
       // An older successful reconnect may finish after a newer authorization
       // attempt has opened the dialog. It must not close that newer prompt.
@@ -1380,9 +1414,13 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(node("authDialog").open, true, "A stale successful reconnect does not close the current authorization prompt");
       assert.equal(node("tokenInput").value, "replacement-token-being-entered", "A stale successful reconnect preserves the token draft");
+      node("toast").textContent = "";
+      const executionBeforeStalePoll = node("executionTime").textContent;
       oldPoll.release.resolve();
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(node("tokenInput").value, "replacement-token-being-entered", "A later poll's 401 does not replace the token being corrected");
+      assert.equal(node("toast").textContent, "", "A stale poll's 401 does not create an error toast");
+      assert.equal(node("executionTime").textContent, executionBeforeStalePoll, "A stale poll's 401 does not change the execution status");
       assert.equal(frames.size, scheduledFrames, "Repeated authorization failures do not request focus again");
       assert.equal(node("authDialog").open, true);
       assert.match(node("authError").textContent, /令牌无效/);

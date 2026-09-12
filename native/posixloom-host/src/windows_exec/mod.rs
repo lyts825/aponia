@@ -15,6 +15,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
@@ -111,9 +112,48 @@ fn env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
 /// 在独立线程上持续读取一条输出管道，按 32KB 块逐段转发为流式事件，
 /// 返回“结束信号”接收端供主循环做有界等待。读错误一律按流结束处理：
 /// 管道破裂后继续等待只会永久阻塞排水线程。
+pub(super) struct OutputState {
+    terminal: AtomicBool,
+    gate: Mutex<()>,
+}
+
+impl OutputState {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            terminal: AtomicBool::new(false),
+            gate: Mutex::new(()),
+        })
+    }
+
+    pub(super) fn finish(&self, code: i32, outcome: &str) {
+        // Serialize the terminal event with every output event. A reader that
+        // wakes after the bounded drain deadline observes `terminal` while
+        // holding the gate and drops its bytes instead of writing after exit.
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.terminal.store(true, Ordering::SeqCst);
+        send_exit(code, outcome);
+    }
+
+    fn with_output(&self, emit: impl FnOnce()) -> bool {
+        let _guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.terminal.load(Ordering::SeqCst) {
+            return false;
+        }
+        emit();
+        true
+    }
+}
+
 fn emit_stream<R: Read + Send + 'static>(
     mut stream: R,
     kind: &'static str,
+    state: Arc<OutputState>,
 ) -> std::sync::mpsc::Receiver<()> {
     let (finished_tx, finished_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -121,7 +161,11 @@ fn emit_stream<R: Read + Send + 'static>(
         loop {
             match stream.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(size) => send_stream(kind, &buffer[..size]),
+                Ok(size) => {
+                    if !state.with_output(|| send_stream(kind, &buffer[..size])) {
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
@@ -201,5 +245,19 @@ mod tests {
     #[test]
     fn empty_environment_has_double_nul() {
         assert_eq!(env_block(&BTreeMap::new()), vec![0, 0]);
+    }
+
+    #[test]
+    fn output_state_suppresses_events_after_terminal() {
+        let state = OutputState::new();
+        let emitted = std::sync::atomic::AtomicUsize::new(0);
+        assert!(state.with_output(|| {
+            emitted.fetch_add(1, Ordering::SeqCst);
+        }));
+        state.terminal.store(true, Ordering::SeqCst);
+        assert!(!state.with_output(|| {
+            emitted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(emitted.load(Ordering::SeqCst), 1);
     }
 }

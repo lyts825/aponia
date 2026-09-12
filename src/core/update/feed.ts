@@ -34,9 +34,14 @@ interface SemverParts {
   prerelease?: string[];
 }
 
+// SemVer 2.0 core and prerelease grammar.  In particular, numeric identifiers
+// cannot contain leading zeroes and prerelease components cannot be empty.
+const SEMVER_IDENTIFIER = "(?:0|[1-9]\\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)";
+const STRICT_SEMVER = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(${SEMVER_IDENTIFIER}(?:\\.${SEMVER_IDENTIFIER})*))?$`);
+
 /** 解析完整 semver 主版本三元组与 prerelease 标识；无效或带尾随垃圾时返回 undefined。 */
 function semverParts(value: string): SemverParts | undefined {
-  const match = value.trim().replace(/^v/, "").match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  const match = value.trim().replace(/^v/, "").match(STRICT_SEMVER);
   if (!match) return undefined;
   return {
     core: [match[1], match[2], match[3]],
@@ -64,7 +69,7 @@ export function isRuntimeRelease(value: unknown): value is RuntimeRelease {
   return typeof release.runtimeId === "string"
     && isSafeRuntimeId(release.runtimeId)
     && typeof release.runtimeSemver === "string"
-    && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release.runtimeSemver)
+    && STRICT_SEMVER.test(release.runtimeSemver)
     && (release.updateSequence === undefined || (Number.isSafeInteger(release.updateSequence) && release.updateSequence >= 0))
     && typeof release.platform === "string"
     && /^[a-z0-9]+-[A-Za-z0-9._-]+$/.test(release.platform)

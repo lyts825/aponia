@@ -105,6 +105,22 @@ test("remote HTTP service authenticates, manages sessions, executes, and streams
   assert.equal(closed.closed, true);
 });
 
+test("remote HTTP session state redacts credential-like environment values", async (context) => {
+  const key = "GITHUB_TOKEN";
+  const previous = process.env[key];
+  process.env[key] = "http-secret-value";
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+
+  const runtime = await RuntimeManager.create(process.cwd());
+  const server = await startRemoteHttpServer(runtime, { host: "127.0.0.1", port: 0, token: TOKEN });
+  context.after(() => server.close());
+  const response = await fetch(`${server.origin}/api/v1/sessions`, { method: "POST", headers: authHeaders({ "content-type": "application/json" }), body: JSON.stringify({ cwd: "/workspace" }) });
+  assert.equal(response.status, 201);
+  const payload = await response.json();
+  assert.equal(payload.state.exportedEnv.GITHUB_TOKEN, undefined);
+  assert.equal(JSON.stringify(payload).includes("http-secret-value"), false);
+});
+
 test("remote HTTP service enforces non-loopback auth and explicit CORS", async (context) => {
   const runtime = await RuntimeManager.create(process.cwd());
   await assert.rejects(startRemoteHttpServer(runtime, { host: "0.0.0.0", port: 0 }), (error: any) => error?.code === "HTTP_AUTH_REQUIRED");

@@ -16,6 +16,7 @@ import { summarizeTraces } from "../core/trace-summary.js";
 import type { ProcessOutputEvent } from "../core/process.js";
 import { RuntimeManager } from "../core/runtime.js";
 import { PosixLoomService, type ExecuteOptions } from "../core/service.js";
+import { redactEnvForTransport } from "../core/env.js";
 import type { CommandCompletion, SessionState, StateOutcome } from "../core/types.js";
 
 export const HTTP_API_VERSION = 1;
@@ -66,7 +67,7 @@ function loopbackHost(host: string): boolean {
 }
 
 function jsonState(state: SessionState): Record<string, unknown> {
-  return { version: state.version.toString(), cwd: state.cwd, exportedEnv: state.exportedEnv };
+  return { version: state.version.toString(), cwd: state.cwd, exportedEnv: redactEnvForTransport(state.exportedEnv) };
 }
 
 function jsonStateOutcome(outcome: StateOutcome): Record<string, unknown> {

@@ -41,6 +41,7 @@ import { startRemoteHttpServer, type RemoteHttpServer } from "../http/server.js"
 import { startGuiServer, type GuiServer } from "../gui/server.js";
 import { createPluginMarketplaceHttpExtension } from "../composition/plugin-http.js";
 import type { CommandCompletion, TerminalSize } from "../core/types.js";
+import { readStandardInput } from "./stdin.js";
 
 // dist/src/cli/main.js → project root is three levels up.
 // 应用根目录：从编译产物（dist/src/cli/main.js）向上三级回到项目根，
@@ -81,22 +82,6 @@ async function writeTerminalOutput(data: Buffer): Promise<void> {
     process.stdout.once("drain", onDrain);
     process.stdout.once("error", onError);
   });
-}
-
-/**
- * 读取全部标准输入为 UTF-8 文本（`posixloom shell --stdin` 的脚本来源）。
- * 逐块累积后一次性合并，避免大输入反复拼接字符串；同时剥离开头的 BOM。
- */
-async function readStandardInput(): Promise<string> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of process.stdin) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > 1024 * 1024) throw new Error("Shell stdin script exceeds 1 MiB");
-    chunks.push(buffer);
-  }
-  return Buffer.concat(chunks).toString("utf8").replace(/^\uFEFF/, "");
 }
 
 function marketplaceFor(dataRoot: string, marketplaceUrl?: string): PluginMarketplace {

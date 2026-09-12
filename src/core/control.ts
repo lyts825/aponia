@@ -32,6 +32,7 @@ import { ReplayWindow } from "./replay-window.js";
 import { summarizeTraces } from "./trace-summary.js";
 import { parseExecutionRequest } from "./execution-request.js";
 import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { redactEnvForTransport } from "./env.js";
 import { InteractiveProcessController, NATIVE_MAX_FRAME_BYTES, NativeFrameDecoder, encodeNativeFrame, validateTerminalSize } from "./process.js";
 import { RuntimeManager } from "./runtime.js";
 import { PosixLoomService, type ExecuteOptions } from "./service.js";
@@ -86,7 +87,7 @@ function jsonStateOutcome(outcome: StateOutcome): Record<string, unknown> {
 
 /** 会话快照转 JSON 负载：bigint 版本号转字符串，cwd / exportedEnv 原样保留。 */
 function jsonSessionState(state: { version: bigint; cwd: string; exportedEnv: Record<string, string> }): Record<string, unknown> {
-  return { version: state.version.toString(), cwd: state.cwd, exportedEnv: state.exportedEnv };
+  return { version: state.version.toString(), cwd: state.cwd, exportedEnv: redactEnvForTransport(state.exportedEnv) };
 }
 
 /**

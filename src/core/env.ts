@@ -41,6 +41,29 @@ const BACKEND_CONTROLLED = new Set(["MSYS2_ARG_CONV_EXCL", "MSYS2_ENV_CONV_EXCL"
 const RUNTIME_DERIVED = new Set(["HOME", "TMP", "TMPDIR", "PWD", "SHELL", "POSIXLOOM_RUNTIME", "HOST_PLATFORM", "RUNTIME_PLATFORM"]);
 
 /**
+ * Environment names that conventionally contain credentials or bearer
+ * material.  Host variables matching this pattern must not become part of a
+ * session by default, and their values are redacted from transport payloads.
+ * The match is intentionally based on complete underscore-delimited tokens so
+ * ordinary variables such as USERNAME or POSIXLOOM_NATIVE_TEST remain usable.
+ */
+const SENSITIVE_ENV_KEY = /(?:^|_)(?:KEY|API[_-]?KEY|ACCESS[_-]?KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE[_-]?KEY|AUTH(?:ORIZATION)?)(?:$|_)/i;
+
+/** Return true when an environment name is likely to carry a secret. */
+export function isSensitiveEnvKey(key: string): boolean {
+  return SENSITIVE_ENV_KEY.test(key);
+}
+
+/**
+ * Copy an environment map for API/control responses without exposing values
+ * for credential-like names.  Keys remain visible so clients can inspect the
+ * shape of the session while the redacted marker makes accidental use clear.
+ */
+export function redactEnvForTransport(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).map(([key, value]) => [key, isSensitiveEnvKey(key) ? "[REDACTED]" : value]));
+}
+
+/**
  * 环境变量变更分级（约束力度从松到紧）：
  * - user-mutable: 用户可自由增删改，可持久化；
  * - runtime-derived: 运行时按视图派生，禁止写入持久状态；
@@ -287,14 +310,14 @@ export function validateStatePatch(patch: StatePatch, state: SessionState, polic
 }
 
 /**
- * 构建会话初始 exportedEnv：继承宿主进程环境（剔除 PATH 与非 POSIX 键名），
- * 并把 PATH 重置为最小 POSIX 前缀 /posixloom/bin:/usr/bin，保证新会话的命令
- * 解析不依赖宿主 PATH。
+ * 构建会话初始 exportedEnv：继承宿主进程环境（剔除 PATH、敏感变量与非 POSIX
+ * 键名），并把 PATH 重置为最小 POSIX 前缀 /posixloom/bin:/usr/bin，保证新会话
+ * 的命令解析不依赖宿主 PATH。
  */
 export function initialSessionEnv(): Record<string, string> {
   const posixEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (key.toUpperCase() !== "PATH" && value !== undefined && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) posixEnv[key] = value;
+    if (key.toUpperCase() !== "PATH" && !isSensitiveEnvKey(key) && value !== undefined && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) posixEnv[key] = value;
   }
   return { ...normalizeEnv(posixEnv), PATH: "/posixloom/bin:/usr/bin" };
 }

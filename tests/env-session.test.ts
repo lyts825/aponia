@@ -1,11 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildNativeEnv, normalizeEnv, validateStatePatch } from "../src/core/env.js";
+import { buildNativeEnv, initialSessionEnv, isSensitiveEnvKey, normalizeEnv, redactEnvForTransport, validateStatePatch } from "../src/core/env.js";
 import { SessionStateStore } from "../src/core/session.js";
 
 test("environment keys are case-folded and collisions are rejected", () => {
   assert.deepEqual(normalizeEnv({ Foo: "a" }), { FOO: "a" });
   assert.throws(() => normalizeEnv({ PATH: "a", Path: "b" }), /collide/);
+});
+
+test("initial session environment excludes credential-like host variables", (context) => {
+  const entries = {
+    GITHUB_TOKEN: "gh-secret",
+    AWS_SECRET_ACCESS_KEY: "aws-secret",
+    POSIXLOOM_NATIVE_SAFE_TEST: "safe-value",
+  } as const;
+  const previous = Object.fromEntries(Object.keys(entries).map((key) => [key, process.env[key]]));
+  context.after(() => {
+    for (const key of Object.keys(entries)) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  for (const [key, value] of Object.entries(entries)) process.env[key] = value;
+
+  const env = initialSessionEnv();
+  assert.equal(env.GITHUB_TOKEN, undefined);
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(env.POSIXLOOM_NATIVE_SAFE_TEST, "safe-value");
+  assert.equal(isSensitiveEnvKey("github_token"), true);
+  assert.equal(isSensitiveEnvKey("POSIXLOOM_NATIVE_SAFE_TEST"), false);
+  assert.deepEqual(redactEnvForTransport({ GITHUB_TOKEN: "gh-secret", SAFE_VALUE: "visible" }), { GITHUB_TOKEN: "[REDACTED]", SAFE_VALUE: "visible" });
 });
 
 test("native command environment removal does not restore a host variable", (context) => {

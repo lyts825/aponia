@@ -140,7 +140,8 @@ pub(super) fn execute_pty(
     let child = job.assign_and_resume(process_info)?;
     send_started(child.id);
 
-    let output_finished = emit_stream(output_read.into_file(), "stdout");
+    let output_state = OutputState::new();
+    let output_finished = emit_stream(output_read.into_file(), "stdout", output_state.clone());
     let (input_tx, input_rx) =
         std::sync::mpsc::sync_channel::<Vec<u8>>(MAX_PENDING_INTERACTIVE_EVENTS);
     let (input_finished_tx, input_finished_rx) = std::sync::mpsc::channel();
@@ -249,6 +250,6 @@ pub(super) fn execute_pty(
     if let Some(error) = control_error {
         return Err(error);
     }
-    send_exit(exit_code?, outcome);
+    output_state.finish(exit_code?, outcome);
     Ok(())
 }

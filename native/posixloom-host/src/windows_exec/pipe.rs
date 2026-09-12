@@ -107,8 +107,9 @@ pub(super) fn execute_pipe(
         let _ = stdin_finished_tx.send(result);
     });
     // stdout/stderr 各起一个排水线程，边读边转发为流式事件。
-    let stdout_finished = emit_stream(stdout_read.into_file(), "stdout");
-    let stderr_finished = emit_stream(stderr_read.into_file(), "stderr");
+    let output_state = OutputState::new();
+    let stdout_finished = emit_stream(stdout_read.into_file(), "stdout", output_state.clone());
+    let stderr_finished = emit_stream(stderr_read.into_file(), "stderr", output_state.clone());
     // 主循环：50ms 轮询一次，兼顾取消/超时的响应速度与 CPU 占用。
     // 四种结局：正常退出（WAIT_OBJECT_0）、协作取消、超时、等待调用本身失败。
     // 取消/超时用 TerminateJobObject 强杀整棵进程树（对齐退出码 130/124）。
@@ -146,6 +147,6 @@ pub(super) fn execute_pipe(
     let _ = stdout_finished.recv_timeout(Duration::from_secs(2));
     let _ = stderr_finished.recv_timeout(Duration::from_secs(2));
     let exit_code = job.exit_code(child.handle.0, outcome)?;
-    send_exit(exit_code, outcome);
+    output_state.finish(exit_code, outcome);
     Ok(())
 }

@@ -317,6 +317,7 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
   const subcommandIndex = gitSubcommandIndex(argv);
   const subcommand = argv[subcommandIndex];
   const initDestination = subcommand === "init" ? gitInitDestinationIndex(argv, subcommandIndex) : -1;
+  const pathArgumentCommands = new Set(["add", "archive", "checkout", "clean", "clone", "diff", "grep", "log", "ls-files", "mv", "read-tree", "reset", "restore", "rm", "show", "status"]);
   let afterDoubleDash = false;
   // 逐 token 解析：先处理五种路径选项（独立参数 / -Cdir 组合 / --opt=val 等号），再处理 init 目标与 pathspec。
   for (let index = 1; index < output.length; index += 1) {
@@ -358,6 +359,15 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
     // 跳过 ":(!...)" 等 magic pathspec：它们是 pathspec 语法而非路径字面量，不应翻译。
     if (afterDoubleDash && token.startsWith(":(")) continue;
     if (afterDoubleDash && token.startsWith("/")) {
+      const translated = translatePathToken(token, table, "pathspec", "read", index, roots(gate, "read"), check(gate));
+      output[index] = translated.token;
+      decisions.push(translated.decision);
+      continue;
+    }
+    // These subcommands accept ordinary positional filesystem paths before `--`.
+    // Leaving virtual /workspace paths untouched sends them to MinGit as invalid
+    // Windows paths and silently breaks the native fast path.
+    if (!afterDoubleDash && pathArgumentCommands.has(subcommand) && token.startsWith("/") && !token.startsWith("//")) {
       const translated = translatePathToken(token, table, "pathspec", "read", index, roots(gate, "read"), check(gate));
       output[index] = translated.token;
       decisions.push(translated.decision);

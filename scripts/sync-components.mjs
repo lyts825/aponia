@@ -47,6 +47,8 @@ const COMPONENT_IDS = ["node", "msys2", "mingit", "ripgrep"];
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES = 200_000;
 const MAX_EXPANDED_BYTES = 8 * 1024 * 1024 * 1024;
+// 上游索引与发布清单应当很小；限制响应体避免异常服务器导致内存耗尽。
+const MAX_TEXT_RESPONSE_BYTES = 16 * 1024 * 1024;
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 /**
@@ -218,7 +220,25 @@ function githubHeaders() {
 async function fetchText(url, headers = {}) {
   const response = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(60_000) });
   if (!response.ok) throw new Error(`HTTP ${response.status} while reading ${url}`);
-  return response.text();
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_TEXT_RESPONSE_BYTES) throw new Error(`response from ${url} exceeds ${MAX_TEXT_RESPONSE_BYTES} bytes`);
+      chunks.push(Buffer.from(value));
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /**
@@ -451,6 +471,13 @@ async function extractArchive(archive, destination) {
   // Windows 自带 tar.exe（System32）；其他平台直接用 PATH 中的 tar
   const tar = process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
   const listed = await execFileAsync(tar, ["-tf", archive], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: 120_000 });
+  // 元数据列表用于在任何文件落盘前拒绝符号链接与硬链接。解包后检查仍保留，
+  // 但不能作为唯一防线，因为链接在解包期间就可能改变后续写入目标。
+  const verbose = await execFileAsync(tar, ["-tvf", archive], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024, windowsHide: true, timeout: 120_000 });
+  for (const line of verbose.stdout.split(/\r?\n/)) {
+    const mode = line.trimStart()[0];
+    if (mode === "l" || mode === "h") throw new Error(`component archive contains a symbolic or hard link: ${line}`);
+  }
   const seen = new Set();
   let count = 0;
   for (const raw of listed.stdout.split(/\r?\n/)) {

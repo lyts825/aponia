@@ -43,6 +43,15 @@ test("git translates a combined global -C option", async () => {
   assert.equal(resolved.adapter.argv[1], `-C${runtime.config.workspace}`);
 });
 
+test("git translates positional repository and path arguments", async () => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const resolved = runtime.registry.resolve("git", ["git", "clone", "/workspace/source", "/workspace/destination"], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(resolved);
+  assert.deepEqual(resolved.adapter.argv, ["git", "clone", join(runtime.config.workspace, "source"), join(runtime.config.workspace, "destination")]);
+  assert.deepEqual(resolved.adapter.decisions.map((decision) => decision.argumentIndex), [2, 3]);
+});
+
 test("git leaves magic pathspecs untouched after the separator", async () => {
   const runtime = await RuntimeManager.create(process.cwd());
   const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);

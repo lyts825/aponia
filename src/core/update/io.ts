@@ -6,6 +6,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { PosixLoomError } from "../errors.js";
 import { isHistoryEntry, type UpdateState } from "./contracts.js";
+import { assertPathChainNoLinks } from "./paths.js";
 
 /**
  * 把 feed 中的 archiveUrl 解析为可下载的绝对地址：
@@ -108,13 +109,21 @@ export async function hashFile(path: string): Promise<string> {
  * 读者要么看到旧内容、要么看到完整新内容，不会读到写了一半的 JSON；
  * 无论成败都清理临时文件（仅当无业务错误时才把清理失败抛出）。
  */
-export async function atomicWrite(path: string, contents: string): Promise<void> {
+export async function atomicWrite(path: string, contents: string, root?: string): Promise<void> {
+  const boundary = root ?? dirname(path);
+  // Validate the destination before and after creating its parent chain. This
+  // prevents a pre-existing junction/symlink from redirecting update state or
+  // the runtime pointer outside the configured data root.
+  await assertPathChainNoLinks(boundary, path);
   await mkdir(dirname(path), { recursive: true });
+  await assertPathChainNoLinks(boundary, path);
   const temporary = `${path}.next-${randomUUID()}`;
   let operationError: unknown;
   try {
     await writeFile(temporary, contents, "utf8");
+    await assertPathChainNoLinks(boundary, path);
     await rename(temporary, path);
+    await assertPathChainNoLinks(boundary, path);
   } catch (error) {
     operationError = error;
     throw error;

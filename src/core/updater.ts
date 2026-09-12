@@ -183,7 +183,7 @@ export class RuntimeUpdater {
   private async recordStatus(status: Pick<UpdateState, "lastCheckedAt" | "lastError">): Promise<void> {
     return this.withMetadataLock(async () => {
       const state = await readState(this.statePath);
-      await atomicWrite(this.statePath, `${JSON.stringify({ ...state, ...status }, null, 2)}\n`);
+      await atomicWrite(this.statePath, `${JSON.stringify({ ...state, ...status }, null, 2)}\n`, this.updateRoot);
     });
   }
 
@@ -422,6 +422,12 @@ export class RuntimeUpdater {
    */
   private async commitSelection(runtimeId: string | undefined, state: UpdateState): Promise<void> {
     const pointer = join(this.runtime.config.dataRoot, "runtime", "current");
+    const runtimeRoot = join(this.runtime.config.dataRoot, "runtime");
+    // Revalidate both commit destinations under their configured roots before
+    // reading or replacing either file. This also rejects a swapped parent
+    // junction/symlink instead of allowing the transaction to escape dataRoot.
+    await assertPathChainNoLinks(runtimeRoot, pointer);
+    await assertPathChainNoLinks(this.updateRoot, this.statePath);
     let previousPointer: string | undefined;
     try {
       previousPointer = await readFile(pointer, "utf8");
@@ -429,14 +435,22 @@ export class RuntimeUpdater {
       if (error?.code !== "ENOENT") throw error;
     }
     // 先切换指针再写状态；状态写入失败时按提交前内容恢复指针（见下方补偿逻辑）。
-    if (runtimeId === undefined) await rm(pointer, { force: true });
-    else await atomicWrite(pointer, runtimeId);
+    if (runtimeId === undefined) {
+      await assertPathChainNoLinks(runtimeRoot, pointer);
+      await rm(pointer, { force: true });
+      await assertPathChainNoLinks(runtimeRoot, pointer);
+    }
+    else await atomicWrite(pointer, runtimeId, runtimeRoot);
     try {
-      await atomicWrite(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
+      await atomicWrite(this.statePath, `${JSON.stringify(state, null, 2)}\n`, this.updateRoot);
     } catch (error) {
       try {
-        if (previousPointer === undefined) await rm(pointer, { force: true });
-        else await atomicWrite(pointer, previousPointer);
+        if (previousPointer === undefined) {
+          await assertPathChainNoLinks(runtimeRoot, pointer);
+          await rm(pointer, { force: true });
+          await assertPathChainNoLinks(runtimeRoot, pointer);
+        }
+        else await atomicWrite(pointer, previousPointer, runtimeRoot);
       } catch (rollbackError) {
         throw new PosixLoomError("UPDATE_TRANSACTION_ROLLBACK_FAILED", "Update state commit failed and the Runtime pointer could not be restored", {
           cause: String(error),

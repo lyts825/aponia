@@ -301,6 +301,13 @@ async function verifyArchiveContents(archive, expectedManifestHash, expectedTree
   try {
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const extractedRoot = join(inspectionRoot, "runtime");
+    // PowerShell helper 不需要继承调用方环境；只传递自身定位及两个输入路径，
+    // 避免 GitHub、云凭据等宿主变量进入解包进程。
+    const helperEnv = {
+      SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
+      POSIXLOOM_FEED_ARCHIVE: archive,
+      POSIXLOOM_FEED_EXTRACTED: extractedRoot,
+    };
     await execFileAsync(powershell, [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
       [
@@ -333,7 +340,7 @@ async function verifyArchiveContents(archive, expectedManifestHash, expectedTree
         "  [IO.Compression.ZipFileExtensions]::ExtractToDirectory($zip, $destination)",
         "} finally { $zip.Dispose() }",
       ].join("; "),
-    ], { env: { ...process.env, POSIXLOOM_FEED_ARCHIVE: archive, POSIXLOOM_FEED_EXTRACTED: extractedRoot }, windowsHide: true, timeout: 600_000 });
+    ], { env: helperEnv, windowsHide: true, timeout: 600_000 });
     // 归档内的 manifest.json 必须与 RuntimeRoot 的一字不差
     if (await hashFile(join(extractedRoot, "manifest.json")) !== expectedManifestHash) throw new Error("archive manifest does not match --runtime-root manifest.json");
     // 归档完整文件树必须与 RuntimeRoot 的树哈希 / 文件数一致

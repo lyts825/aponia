@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { canonicalEnvKey, envMutationClass, initialSessionEnv, normalizeEnv, validateStatePatch } from "./env.js";
+import { canonicalEnvKey, envMutationClass, normalizeEnv, validateStatePatch } from "./env.js";
 import { PosixLoomError } from "./errors.js";
 import { isRecord } from "./execution-request.js";
 import { normalizeVirtual } from "./path.js";
@@ -122,7 +122,11 @@ export class SessionCheckpointStore {
       readOnly: true,
       ifMissing: () => { throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint"); },
     });
-    const exportedEnv = { ...normalizeEnv(mutableEnvironment(initialSessionEnv())), ...checkpoint.exportedEnv };
+    // Restore exactly the environment captured in the checkpoint.  Rebuilding
+    // from initialSessionEnv() here would reintroduce whatever host variables
+    // happen to exist on the machine performing the restore (and would undo
+    // explicit removals made before the checkpoint was saved).
+    const exportedEnv = normalizeEnv(mutableEnvironment(checkpoint.exportedEnv));
     // createSession revalidates cwd against current mounts, policy and filesystem.
     return this.service.createSession(checkpoint.cwd, exportedEnv);
   }

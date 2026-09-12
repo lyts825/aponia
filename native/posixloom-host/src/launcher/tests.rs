@@ -217,3 +217,21 @@ fn package_entrypoint_checksum_is_enforced() {
         .contains("SHA-256 mismatch"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn canonical_runtime_paths_reject_parent_symlink_escape() {
+    let root = temp_root("launcher-canonical-root");
+    let trusted = root.join("trusted");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&trusted).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let candidate = trusted.join("node");
+    std::fs::write(&candidate, b"inside").unwrap();
+    std::fs::write(outside.join("node"), b"outside").unwrap();
+    std::os::unix::fs::symlink(&outside, trusted.join("redirect")).unwrap();
+    let escaped = trusted.join("redirect").join("node");
+    assert!(ensure_path_under_root(&trusted, &candidate, "node").is_err());
+    assert!(ensure_path_under_root(&trusted, &escaped, "node").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -45,6 +45,37 @@ pub(crate) fn launch(forwarded: Vec<std::ffi::OsString>) -> ! {
     };
     // 固定入口脚本：它位于 dist/ 下，属于应用包完整性校验的覆盖范围。
     let script = root.join("dist").join("src").join("cli").join("main.js");
+    // Re-run the complete selection immediately before spawning Node and require
+    // the same executable.  This closes the large verification-to-exec window
+    // and catches pointer, manifest, junction, or hash changes made while the
+    // launcher was preparing arguments.  The final root check also rejects a
+    // Windows junction/reparse point redirecting the script outside RunRoot.
+    let rechecked = if recovery_command {
+        select_recovery_launcher_node(&root)
+    } else {
+        select_launcher_node(&root.to_string_lossy())
+    };
+    let rechecked = match rechecked {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("posixloom launcher: executable changed during validation: {error}");
+            std::process::exit(1);
+        }
+    };
+    if node != rechecked {
+        eprintln!("posixloom launcher: executable changed during validation");
+        std::process::exit(1);
+    }
+    if let Err(error) = ensure_path_under_root(&root, &script, "launcher entrypoint") {
+        eprintln!("posixloom launcher: {error}");
+        std::process::exit(1);
+    }
+    if root.join("SHA256SUMS").is_file() {
+        if let Err(error) = verify_package_checksum(&root, "dist/src/cli/main.js") {
+            eprintln!("posixloom launcher: {error}");
+            std::process::exit(1);
+        }
+    }
     let status = Command::new(node).arg(script).args(forwarded).status();
     std::process::exit(status.map(|value| value.code().unwrap_or(1)).unwrap_or(1));
 }
@@ -347,6 +378,10 @@ fn release_node(
     if !candidate.is_file() {
         return Err("release Runtime is missing its packaged Node executable".to_string());
     }
+    // Reject junctions/reparse points in a bundled Runtime.  A final-file
+    // symlink check alone is insufficient on Windows because a parent
+    // directory junction can redirect the executable outside the package.
+    ensure_path_under_root(&runtime.root, &candidate, "Node component")?;
     let expected_hash = node
         .sha256
         .as_deref()
@@ -386,6 +421,9 @@ fn runtime_node_candidate(
     runtime: SelectedRuntime,
     package_integrity_required: bool,
 ) -> Result<std::path::PathBuf, String> {
+    if runtime.bundled {
+        ensure_path_under_root(run_root, &runtime.root, "bundled Runtime")?;
+    }
     let manifest_path = runtime.root.join("manifest.json");
     // 捆绑在 RunRoot 内且要求完整性时，manifest 自身也在 SHA256SUMS 覆盖范围内，
     // 必须先校验再读取其中的哈希声明。
@@ -414,6 +452,7 @@ fn runtime_node_candidate(
     for name in ["node.exe", "node"] {
         let candidate = runtime.root.join("node").join(name);
         if candidate.is_file() {
+            ensure_path_under_root(&runtime.root, &candidate, "development Runtime Node")?;
             return Ok(candidate);
         }
     }
@@ -614,6 +653,9 @@ fn select_launcher_node(root: &str) -> Result<String, String> {
     // 有指针：解析 manifest 并逐项校验；捆绑的 release 运行时还要先校验
     // manifest 自身的 SHA256SUMS 记录（防止改 manifest 哈希来洗白 node）。
     if let Some(runtime) = selected {
+        if runtime.bundled {
+            ensure_path_under_root(&root_path, &runtime.root, "bundled Runtime")?;
+        }
         let manifest_path = runtime.root.join("manifest.json");
         if runtime.release && runtime.bundled {
             let relative_manifest = manifest_path
@@ -641,6 +683,7 @@ fn select_launcher_node(root: &str) -> Result<String, String> {
         for name in ["node.exe", "node"] {
             let candidate = runtime.root.join("node").join(name);
             if candidate.exists() {
+                ensure_path_under_root(&runtime.root, &candidate, "development Runtime Node")?;
                 return Ok(candidate.to_string_lossy().into_owned());
             }
         }

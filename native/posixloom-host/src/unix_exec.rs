@@ -33,6 +33,11 @@ pub(crate) fn execute(
     if request.shell_namespace.is_some() {
         return Err("shellNamespace coordination is only supported on Windows".to_string());
     }
+    // Linux subreaper mode makes descendants which call setsid(2) reparent to
+    // this host instead of PID 1.  The cleanup path can then enumerate and
+    // terminate them together with the original process group.  Other Unix
+    // systems do not expose this facility, but still get process-group cleanup.
+    enable_child_subreaper();
     drop(controls);
     let input = decode_input(request.input_base64)?;
     let mut command = Command::new(&request.program);
@@ -56,6 +61,7 @@ pub(crate) fn execute(
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let process_group = child.id();
+    crate::protocol::set_active_process_group(process_group);
     send_started(child.id());
     let stop_readers = Arc::new(AtomicBool::new(false));
     let output_state = OutputState::new();
@@ -77,6 +83,10 @@ pub(crate) fn execute(
     // 轮询循环：正常退出 / 协作取消 / 超时。try_wait 非阻塞，
     // sleep 25ms 控制轮询频率。
     let (code, outcome) = loop {
+        if crate::protocol::termination_requested() {
+            terminate_process_group(process_group);
+            break (143, "cancelled");
+        }
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             // Match Windows Job Object semantics: a command is not allowed to
             // leave detached descendants behind after its leader exits.
@@ -102,14 +112,15 @@ pub(crate) fn execute(
     }
     let _ = child.wait();
     if let Some(thread) = stdin {
-        finish_with_deadline(thread, outcome == "exited");
+        finish_with_deadline(thread, &stop_readers, outcome == "exited");
     }
     if let Some(thread) = stdout {
-        finish_with_deadline(thread, outcome == "exited");
+        finish_with_deadline(thread, &stop_readers, outcome == "exited");
     }
     if let Some(thread) = stderr {
-        finish_with_deadline(thread, outcome == "exited");
+        finish_with_deadline(thread, &stop_readers, outcome == "exited");
     }
+    crate::protocol::clear_active_process_group(process_group);
     output_state.finish(code, outcome);
     Ok(())
 }
@@ -199,30 +210,127 @@ fn spawn_with_done<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) 
 /// A peer that stops reading stdout must not hold the host forever.  Waiting
 /// for completion is preferred, but after this deadline the thread is detached
 /// and its pipe/read loop is allowed to finish independently.
-fn finish_with_deadline<T>(thread: DoneThread<T>, wait_for_eof: bool) {
+fn finish_with_deadline<T>(thread: DoneThread<T>, stop: &Arc<AtomicBool>, wait_for_eof: bool) {
+    // Even the normal-exit path is bounded.  A descendant which called
+    // setsid(2) can retain stdout/stderr after its leader exits, so waiting for
+    // EOF indefinitely would hang the host forever.  Give already-buffered
+    // bytes a short drain window, then tell the reader to stop and detach it.
     let done = if wait_for_eof {
-        thread.done.recv().is_ok()
+        thread.done.recv_timeout(Duration::from_secs(2)).is_ok()
     } else {
         thread.done.recv_timeout(Duration::from_secs(2)).is_ok()
     };
     if done {
         let _ = thread.handle.join();
+    } else {
+        stop.store(true, Ordering::SeqCst);
+        let _ = thread.done.recv_timeout(Duration::from_millis(250));
     }
 }
 
 #[cfg(unix)]
 fn terminate_process_group(group: u32) {
     if let Ok(group) = libc::pid_t::try_from(group) {
-        unsafe {
-            // Negative pid addresses the entire process group. ESRCH is benign
-            // when the leader already exited and the group was reaped.
-            let _ = libc::kill(-group, libc::SIGKILL);
-        }
+        terminate_process_group_id(group);
     }
+}
+
+/// Kill a process group and descendants reparented to the Linux subreaper.
+/// This is also called by the protocol writer when the controller disconnects.
+#[cfg(unix)]
+pub(crate) fn terminate_process_group_id(group: libc::pid_t) {
+    unsafe {
+        // Negative pid addresses the entire process group. ESRCH is benign
+        // when the leader already exited and the group was reaped.
+        let _ = libc::kill(-group, libc::SIGKILL);
+    }
+    terminate_reparented_descendants();
 }
 
 #[cfg(not(unix))]
 fn terminate_process_group(_group: u32) {}
+
+#[cfg(target_os = "linux")]
+fn enable_child_subreaper() {
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enable_child_subreaper() {}
+
+#[cfg(target_os = "linux")]
+fn terminate_reparented_descendants() {
+    // Reparenting happens asynchronously after the group leader dies.  Repeat
+    // the scan for a short bounded period; each pass kills direct and indirect
+    // children of this host and reaps any resulting zombies.
+    let host_pid = std::process::id() as i32;
+    for _ in 0..40 {
+        let descendants = linux_descendants(host_pid);
+        if descendants.is_empty() {
+            unsafe {
+                let mut status = 0;
+                while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+            }
+            break;
+        }
+        for pid in descendants {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    unsafe {
+        let mut status = 0;
+        while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_descendants(root: i32) -> Vec<i32> {
+    use std::collections::{HashMap, HashSet};
+    let mut parents = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(end) = stat.rfind(") ") else {
+            continue;
+        };
+        let fields: Vec<_> = stat[end + 2..].split_whitespace().collect();
+        // After the comm field, state is field 3 and ppid is field 4.
+        if fields.len() > 1 {
+            if let Ok(ppid) = fields[1].parse::<i32>() {
+                parents.insert(pid, ppid);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (&pid, &ppid) in &parents {
+            if ppid == parent && pid != root && seen.insert(pid) {
+                result.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    result
+}
+
+#[cfg(not(target_os = "linux"))]
+fn terminate_reparented_descendants() {}
 
 #[cfg(unix)]
 fn set_nonblocking(fd: RawFd) {

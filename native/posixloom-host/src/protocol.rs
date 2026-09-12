@@ -2,6 +2,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
@@ -17,6 +19,72 @@ pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// 交互控制与待写终端输入各自最多缓存的事件数。单个 input 帧上限 64 KiB，
 /// 两级有界通道把宿主内部积压限制在约 2 MiB，并把背压传回控制端管道。
 pub(crate) const MAX_PENDING_INTERACTIVE_EVENTS: usize = 16;
+
+// The active Unix process group is registered by unix_exec immediately after
+// spawn.  If the controller closes stdout, send_event can terminate that group
+// before exiting the host; otherwise a disconnected controller would leave the
+// command running independently of the host lifetime.
+#[cfg(unix)]
+static ACTIVE_PROCESS_GROUP: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+static TERMINATION_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+pub(crate) fn set_active_process_group(group: u32) {
+    if let Ok(group) = i32::try_from(group) {
+        ACTIVE_PROCESS_GROUP.store(group, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn clear_active_process_group(group: u32) {
+    if let Ok(group) = i32::try_from(group) {
+        let _ = ACTIVE_PROCESS_GROUP.compare_exchange(group, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn terminate_active_process_group() {
+    let group = ACTIVE_PROCESS_GROUP.load(Ordering::SeqCst);
+    if group > 0 {
+        crate::unix_exec::terminate_process_group_id(group);
+    }
+}
+
+/// Install minimal async-signal-safe handlers for host termination.  The Node
+/// side watchdog may kill the host directly (without giving send_event a chance
+/// to observe a broken pipe); SIGTERM must still take the active command tree
+/// down before the host exits.
+#[cfg(unix)]
+pub(crate) fn install_termination_handlers() {
+    unsafe {
+        let handler = terminate_active_process_group_on_signal as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGHUP, handler);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn termination_requested() -> bool {
+    TERMINATION_REQUESTED.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+extern "C" fn terminate_active_process_group_on_signal(signal: libc::c_int) {
+    let group = ACTIVE_PROCESS_GROUP.load(Ordering::Relaxed);
+    if group > 0 {
+        TERMINATION_REQUESTED.store(true, Ordering::Relaxed);
+        unsafe {
+            let _ = libc::kill(-group, libc::SIGKILL);
+        }
+    } else {
+        unsafe {
+            libc::_exit(128 + signal);
+        }
+    }
+}
 
 /// 控制端发来的 exec 请求帧（stdin 上的首帧，JSON 反序列化目标）。
 /// 注意 env 是“完整环境”而非增量：宿主自身的环境变量不会泄漏给子进程。
@@ -187,7 +255,9 @@ pub(crate) fn send_event(event: Event) {
     let mut stdout = std::io::stdout().lock();
     if write_frame(&mut stdout, &event).is_err() {
         // A disconnected controller must not leave this host (and therefore its
-        // kill-on-close Job Object) alive with an orphaned child process.
+        // command process group) alive with an orphaned child process.
+        #[cfg(unix)]
+        terminate_active_process_group();
         std::process::exit(1);
     }
 }

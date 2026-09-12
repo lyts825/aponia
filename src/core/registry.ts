@@ -126,8 +126,11 @@ function rgAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapter
   // 通用翻译闭包：把 output[index] 处的 token 翻译为宿主路径并记录决策。
   const translate = (index: number): void => {
     const token = output[index];
-    // 路径判定：必须以 "/" 开头，且要么命中某个挂载点、要么形如 "/c/..." 的盘符路径；否则不是路径，跳过。
-    if (!token?.startsWith("/") || (!table.findMount(token) && !/^\/[A-Za-z](?:\/|$)/.test(token))) return;
+    // Every slash-prefixed token in a path position is a virtual path.  Do not
+    // pre-filter by the mount table here: translatePathToken must see
+    // unmounted drive paths and UNC paths so that the policy gate can reject
+    // them instead of passing the original token to ripgrep unchanged.
+    if (!token?.startsWith("/")) return;
     const translated = translatePathToken(token, table, "path-scalar", "read", index, roots(gate, "read"), check(gate));
     output[index] = translated.token;
     decisions.push(translated.decision);
@@ -318,6 +321,24 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
   const subcommand = argv[subcommandIndex];
   const initDestination = subcommand === "init" ? gitInitDestinationIndex(argv, subcommandIndex) : -1;
   const pathArgumentCommands = new Set(["add", "archive", "checkout", "clean", "clone", "diff", "grep", "log", "ls-files", "mv", "read-tree", "reset", "restore", "rm", "show", "status"]);
+  // These commands mutate the work tree or index.  Their path arguments must
+  // use the write policy roots; treating them as reads would allow a guarded
+  // command to target the read-only runtime mount.
+  const writePathCommands = new Set(["checkout", "clean", "mv", "read-tree", "reset", "restore", "rm"]);
+  // Clone's first positional argument is the source repository; subsequent
+  // positional arguments name newly-created destinations.  The options below
+  // consume a value and therefore must not be counted as clone positionals.
+  const cloneValueOptions = new Set([
+    "--branch", "-b", "--config", "--depth", "--filter", "--jobs", "-j",
+    "--origin", "-o", "--reference", "--reference-if-able", "--separate-git-dir",
+    "--shallow-since", "--template", "--upload-pack", "-u",
+  ]);
+  const clonePathValueOptions = new Set(["--reference", "--reference-if-able"]);
+  let clonePositionalCount = 0;
+  let grepPatternSeen = false;
+  const worktreeAction = subcommand === "worktree" ? argv[subcommandIndex + 1] : undefined;
+  const worktreeValueOptions = new Set(["-b", "-B", "--reason"]);
+  let worktreePositionalCount = 0;
   let afterDoubleDash = false;
   // 逐 token 解析：先处理五种路径选项（独立参数 / -Cdir 组合 / --opt=val 等号），再处理 init 目标与 pathspec。
   for (let index = 1; index < output.length; index += 1) {
@@ -327,7 +348,7 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
     if (!afterDoubleDash && (token === "-C" || token === "--git-dir" || token === "--work-tree" || token === "--separate-git-dir" || token === "--template")) {
       const next = output[index + 1];
       if (next?.startsWith("/")) {
-        const intent: PathIntent = subcommand === "init" && token === "--separate-git-dir" ? "create" : "read";
+        const intent: PathIntent = (subcommand === "init" || subcommand === "clone") && token === "--separate-git-dir" ? "create" : "read";
         const translated = translatePathToken(next, table, "path-scalar", intent, index + 1, roots(gate, intent), check(gate));
         output[index + 1] = translated.token;
         decisions.push(translated.decision);
@@ -344,7 +365,7 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
     }
     const equals = !afterDoubleDash ? token.match(/^(--git-dir|--work-tree|--separate-git-dir|--template)=(.*)$/) : undefined;
     if (equals?.[2]?.startsWith("/")) {
-      const intent: PathIntent = subcommand === "init" && equals[1] === "--separate-git-dir" ? "create" : "read";
+      const intent: PathIntent = (subcommand === "init" || subcommand === "clone") && equals[1] === "--separate-git-dir" ? "create" : "read";
       const translated = translatePathToken(equals[2], table, "path-scalar", intent, index, roots(gate, intent), check(gate));
       output[index] = `${equals[1]}=${translated.token}`;
       decisions.push(translated.decision);
@@ -356,19 +377,85 @@ function gitAdapter(argv: string[], table: MountTable, gate: PolicyGate): Adapte
       decisions.push(translated.decision);
       continue;
     }
+    // The subcommand token itself is not a positional argument.  This is
+    // particularly important for clone's source/destination count and for
+    // grep's first positional pattern.
+    if (index === subcommandIndex) continue;
+    if (!afterDoubleDash && subcommand === "worktree") {
+      if (index === subcommandIndex + 1) continue;
+      if (worktreeValueOptions.has(token)) { index += 1; continue; }
+      if (token.startsWith("-")) continue;
+      const pathIntent: PathIntent | undefined = worktreeAction === "add"
+        ? (worktreePositionalCount++ === 0 ? "create" : undefined)
+        : worktreeAction === "move"
+          ? (++worktreePositionalCount <= 2 ? "write" : undefined)
+          : ["remove", "lock", "unlock"].includes(worktreeAction ?? "")
+            ? (worktreePositionalCount++ === 0 ? "write" : undefined)
+            : undefined;
+      if (pathIntent && token.startsWith("/")) {
+        const translated = translatePathToken(token, table, "path-scalar", pathIntent, index, roots(gate, pathIntent), check(gate));
+        output[index] = translated.token;
+        decisions.push(translated.decision);
+      }
+      continue;
+    }
     // 跳过 ":(!...)" 等 magic pathspec：它们是 pathspec 语法而非路径字面量，不应翻译。
     if (afterDoubleDash && token.startsWith(":(")) continue;
     if (afterDoubleDash && token.startsWith("/")) {
-      const translated = translatePathToken(token, table, "pathspec", "read", index, roots(gate, "read"), check(gate));
+      const intent: PathIntent = writePathCommands.has(subcommand) ? "write" : "read";
+      const translated = translatePathToken(token, table, "pathspec", intent, index, roots(gate, intent), check(gate));
       output[index] = translated.token;
       decisions.push(translated.decision);
       continue;
     }
+    // git grep's first positional argument is a pattern, even when it starts
+    // with '/'.  Explicit -e/--regexp forms consume the following pattern.
+    // Without this distinction a valid expression such as `git grep /foo`
+    // is incorrectly sent through virtual-path translation.
+    if (!afterDoubleDash && subcommand === "grep") {
+      if (token === "-e" || token === "--regexp") { index += 1; grepPatternSeen = true; continue; }
+      if ((token.startsWith("-e") && token !== "-e") || token.startsWith("--regexp=")) { grepPatternSeen = true; continue; }
+      if (token.startsWith("-")) continue;
+      if (!grepPatternSeen) { grepPatternSeen = true; continue; }
+    }
+    // Clone has two distinct path intents: the source is read, while the
+    // destination (and any explicit separate git dir) is created.  Count
+    // relative positionals too so a non-path source does not shift the intent
+    // assigned to a slash-prefixed destination.
+    if (!afterDoubleDash && subcommand === "clone") {
+      if (clonePathValueOptions.has(token)) {
+        const next = output[index + 1];
+        if (next?.startsWith("/")) {
+          const translated = translatePathToken(next, table, "path-scalar", "read", index + 1, roots(gate, "read"), check(gate));
+          output[index + 1] = translated.token;
+          decisions.push(translated.decision);
+        }
+        index += 1;
+        continue;
+      }
+      const clonePathEquals = token.match(/^(--reference|--reference-if-able)=(.*)$/);
+      if (clonePathEquals?.[2]?.startsWith("/")) {
+        const translated = translatePathToken(clonePathEquals[2], table, "path-scalar", "read", index, roots(gate, "read"), check(gate));
+        output[index] = `${clonePathEquals[1]}=${translated.token}`;
+        decisions.push(translated.decision);
+        continue;
+      }
+      if (cloneValueOptions.has(token)) { index += 1; continue; }
+      if (token.startsWith("-")) continue;
+      const intent: PathIntent = clonePositionalCount++ === 0 ? "read" : "create";
+      if (token.startsWith("/")) {
+        const translated = translatePathToken(token, table, "pathspec", intent, index, roots(gate, intent), check(gate));
+        output[index] = translated.token;
+        decisions.push(translated.decision);
+      }
+      continue;
+    }
     // These subcommands accept ordinary positional filesystem paths before `--`.
-    // Leaving virtual /workspace paths untouched sends them to MinGit as invalid
-    // Windows paths and silently breaks the native fast path.
-    if (!afterDoubleDash && pathArgumentCommands.has(subcommand) && token.startsWith("/") && !token.startsWith("//")) {
-      const translated = translatePathToken(token, table, "pathspec", "read", index, roots(gate, "read"), check(gate));
+    // Translate every slash-prefixed token here, including UNC paths, so native
+    // Git receives host paths and the policy gate sees every filesystem access.
+    if (!afterDoubleDash && pathArgumentCommands.has(subcommand) && token.startsWith("/")) {
+      const intent: PathIntent = writePathCommands.has(subcommand) ? "write" : "read";
+      const translated = translatePathToken(token, table, "pathspec", intent, index, roots(gate, intent), check(gate));
       output[index] = translated.token;
       decisions.push(translated.decision);
     }

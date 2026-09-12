@@ -250,6 +250,12 @@ test("HTTP terminal jobs support real ConPTY input, resize and cancellation", { 
   const { sessionId } = await api("/sessions", "POST", {});
   const { job } = await api("/jobs", "POST", { sessionId, terminal: { columns: 80, rows: 24 }, timeoutMs: 10000, input: { kind: "argv", argv: ["node", "-e", "process.stdin.setEncoding('utf8');process.stdin.on('data',s=>{console.log('heard:'+s.trim());process.exit(0)})"] } });
   await api(`/jobs/${job.jobId}/resize`, "POST", { columns: 100, rows: 30 });
+  const oversized = await fetch(server.origin + `/api/v1/jobs/${job.jobId}/input`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ dataBase64: "AAAA".repeat(21_846) }),
+  });
+  assert.equal(oversized.status, 400);
   await api(`/jobs/${job.jobId}/input`, "POST", { dataBase64: Buffer.from("terminal-test\r").toString("base64") });
   const completed = await until(async () => (await api(`/jobs/${job.jobId}`)).job, done);
   assert.equal(completed.status, "completed");

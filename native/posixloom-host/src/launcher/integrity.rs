@@ -67,6 +67,27 @@ pub(super) fn verify_hash(
     Ok(())
 }
 
+/// Resolve a candidate and require that it remains below the expected root.
+/// On Windows `symlink_metadata` does not consistently identify junctions and
+/// other reparse points as symlinks; canonicalization does, and also catches a
+/// parent directory redirected outside the packaged Runtime.  Callers use this
+/// before hashing and again immediately before launch to reduce replacement and
+/// junction attacks.
+pub(super) fn ensure_path_under_root(
+    root: &std::path::Path,
+    candidate: &std::path::Path,
+    label: &str,
+) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| format!("cannot resolve {} root: {error}", label))?;
+    let canonical_candidate = std::fs::canonicalize(candidate)
+        .map_err(|error| format!("cannot resolve {}: {error}", label))?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return Err(format!("{label} escapes its trusted root"));
+    }
+    Ok(())
+}
+
 /// 解析并严格校验 RunRoot 下的 SHA256SUMS 清单，返回 (相对路径, 小写哈希) 列表。
 /// 清单自身必须是真实文件而非符号链接。逐行校验规则（任一不满足整体拒绝）：
 ///   - 行格式必须是 "<64 位十六进制哈希><两个空格><路径>"（GNU sha256sum 格式）；
@@ -127,6 +148,7 @@ pub(super) fn verify_package_checksum(
     if !safe_relative_path(relative) {
         return Err(format!("unsafe package checksum path: {relative}"));
     }
+    ensure_path_under_root(run_root, &run_root.join(relative), relative)?;
     let records = package_checksum_records(run_root)?;
     let matches: Vec<&String> = records
         .iter()

@@ -122,8 +122,11 @@ export class WorkbenchHttp {
       if (action === "events" && method === "GET") return ok(await jobs.events(id, integer(url.searchParams.get("after"), -1, -1, Number.MAX_SAFE_INTEGER), integer(url.searchParams.get("limit"), 256, 1, 1024)));
       if (action === "cancel" && method === "POST") { await jobs.cancel(id); return ok({ job: jobs.get(id) }); }
       if (action === "input" && method === "POST") {
-        if (typeof body.dataBase64 !== "string" || body.dataBase64.length > 87384 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(body.dataBase64)) return invalid("Terminal input must be canonical Base64 up to 64 KiB");
-        await jobs.input(id, Buffer.from(body.dataBase64, "base64")); return ok({ delivered: true });
+        const encoded = body.dataBase64;
+        if (typeof encoded !== "string" || encoded.length % 4 !== 0 || encoded.length > 87384 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return invalid("Terminal input must be canonical Base64 up to 64 KiB");
+        const data = Buffer.from(encoded, "base64");
+        if (data.toString("base64") !== encoded || data.length > 64 * 1024) return invalid("Terminal input must be canonical Base64 up to 64 KiB");
+        await jobs.input(id, data); return ok({ delivered: true });
       }
       if (action === "resize" && method === "POST") { await jobs.resize(id, body.columns as number, body.rows as number); return ok({ resized: true }); }
       if (action === "eof" && method === "POST") { await jobs.eof(id); return ok({ delivered: true }); }

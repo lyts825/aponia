@@ -33,6 +33,27 @@ function terminateWindowsTree(child: ChildProcessWithoutNullStreams): Promise<bo
 }
 
 /**
+ * On POSIX, detached children are process-group leaders.  Signal the whole
+ * group so shell grandchildren are terminated together with the direct child;
+ * child.kill() alone only reaches the leader.  ESRCH means the process already
+ * exited, which is a successful termination for our purposes.
+ */
+function terminateUnixGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): boolean {
+  if (!child.pid) return true;
+  try {
+    process.kill(-child.pid, signal);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    try {
+      return child.kill(signal);
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
  * Node 回退执行路径：直接用 node:child_process 启动目标程序。
  *
  * 触发条件：宿主缺失，或命令需要 reportFd（fd=3 报告管道）--报告通道由
@@ -59,6 +80,9 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
       stdio,
       windowsHide: true,
       shell: false,
+      // A separate process group is required on POSIX so cancellation and
+      // timeout can signal descendants rather than only the direct child.
+      detached: process.platform !== "win32",
     }) as ChildProcessWithoutNullStreams;
     child.once("spawn", () => { timings.spawnMs = performance.now() - started; });
     child.once("exit", () => { timings.exitMs = performance.now() - started; });
@@ -129,10 +153,10 @@ export async function runViaNode(options: ProcessRunOptions): Promise<ProcessRun
         });
         return;
       }
-      child.kill("SIGTERM");
+      treeTermination = Promise.resolve(terminateUnixGroup(child, "SIGTERM"));
       // 宽限期兜底：SIGKILL 无法被进程捕获/忽略，之后按首次终止原因收场。
       graceTimer = setTimeout(() => {
-        child.kill("SIGKILL");
+        terminateUnixGroup(child, "SIGKILL");
         finish(outcome);
       }, grace);
     };

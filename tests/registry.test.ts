@@ -176,3 +176,74 @@ test("git treats option-like pathspecs after the separator as literal data", asy
   assert.equal(init.adapter.argv[3], join(runtime.config.workspace, "new-repository"));
   assert.equal(init.adapter.decisions[0].intent, "create");
 });
+
+test("native path adapters do not pass unmounted or UNC paths through", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "rg" || descriptor.name === "git" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  const trusted = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+
+  assert.throws(
+    () => registry.resolve("rg", ["rg", "needle", "/unmounted-root"], runtime.snapshot, runtime.mountTable, trusted),
+    (error: any) => error?.code === "PATH_UNMOUNTED",
+  );
+  const unc = registry.resolve("rg", ["rg", "needle", "//server/share"], runtime.snapshot, runtime.mountTable, trusted);
+  assert.ok(unc);
+  assert.equal(unc.adapter.argv[2], "\\\\server\\share");
+
+  const guarded = new PolicyGate("workspace-guard", runtime.config.runtime.policy.profiles["workspace-guard"], runtime.mountTable, runtime.snapshot);
+  assert.throws(
+    () => registry.resolve("rg", ["rg", "needle", "//server/share"], runtime.snapshot, runtime.mountTable, guarded),
+    (error: any) => error?.code === "POLICY_PATH_DENIED",
+  );
+});
+
+test("git grep preserves slash-prefixed patterns", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "git" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  const resolved = registry.resolve("git", ["git", "grep", "/foo"], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(resolved);
+  assert.deepEqual(resolved.adapter.argv, ["git", "grep", "/foo"]);
+  assert.deepEqual(resolved.adapter.decisions, []);
+});
+
+test("git write commands use write/create policy intents", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "git" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  const clone = registry.resolve("git", ["git", "clone", "/workspace/source", "/workspace/destination"], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(clone);
+  assert.deepEqual(clone.adapter.decisions.map(({ intent }) => intent), ["read", "create"]);
+  const cloneWithOptions = registry.resolve("git", ["git", "clone", "--local", "--reference", "/workspace/cache", "/workspace/source", "/workspace/destination"], runtime.snapshot, runtime.mountTable, gate);
+  assert.ok(cloneWithOptions);
+  assert.deepEqual(cloneWithOptions.adapter.decisions.map(({ intent }) => intent), ["read", "read", "create"]);
+  for (const command of ["mv", "rm", "clean"] as const) {
+    const resolved = registry.resolve("git", ["git", command, "/workspace/path"], runtime.snapshot, runtime.mountTable, gate);
+    assert.ok(resolved);
+    assert.equal(resolved.adapter.decisions[0]?.intent, "write");
+  }
+
+  const guarded = new PolicyGate("workspace-guard", runtime.config.runtime.policy.profiles["workspace-guard"], runtime.mountTable, runtime.snapshot);
+  for (const command of ["clone", "mv", "rm", "clean"] as const) {
+    const argv = command === "clone"
+      ? ["git", command, "/workspace/source", "/posixloom/runtime/evil"]
+      : ["git", command, "/posixloom/runtime/evil"];
+    assert.throws(
+      () => registry.resolve("git", argv, runtime.snapshot, runtime.mountTable, guarded),
+      (error: any) => error?.code === "POLICY_RUNTIME_READ_ONLY" || error?.code === "POLICY_PATH_DENIED",
+    );
+  }
+  assert.throws(
+    () => registry.resolve("git", ["git", "worktree", "add", "/posixloom/runtime/evil"], runtime.snapshot, runtime.mountTable, guarded),
+    (error: any) => error?.code === "POLICY_RUNTIME_READ_ONLY" || error?.code === "POLICY_PATH_DENIED",
+  );
+});

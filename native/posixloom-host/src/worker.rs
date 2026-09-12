@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub(crate) fn run() {
+    #[cfg(unix)]
+    crate::protocol::install_termination_handlers();
     // 握手第一步：hello 事件声明协议版本与本端单帧上限。
     let mut hello = Event::new("hello");
     hello.max_frame_bytes = Some(MAX_FRAME_BYTES);

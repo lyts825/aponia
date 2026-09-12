@@ -436,6 +436,29 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       } finally { delay.release.resolve(); requestDelay = undefined; }
     }
   });
+  await context.test("stale task responses cannot replace the latest authorization view", async () => {
+    await until(() => !node("runButton").disabled);
+    const oldTasks = {
+      tasks: [{ id: "stale-task", title: "stale task", steps: [{ id: "step", input: { kind: "argv", argv: ["echo", "stale"] } }] }],
+    };
+    const taskDelay = { path: "/api/v1/tasks", method: "GET", entered: deferred(), release: deferred(), response: oldTasks };
+    requestDelay = taskDelay;
+    try {
+      node("tokenInput").value = "older-connection-token";
+      node("authForm").fire("submit");
+      await taskDelay.entered.promise;
+      const failure = { path: "/api/v1/capabilities", method: "GET", entered: deferred(), release: deferred(), status: 401 };
+      requestDelay = failure;
+      node("tokenInput").value = "newer-connection-token";
+      node("authForm").fire("submit");
+      await failure.entered.promise;
+      failure.release.resolve();
+      await until(() => node("authDialog").open);
+      taskDelay.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(node("taskSelect").children.some((option) => option.value === "stale-task"), false);
+    } finally { taskDelay.release.resolve(); requestDelay = undefined; }
+  });
   await context.test("current connection failures still report network and HTTP errors", async () => {
     for (const failure of ["network", 500] as const) {
       const delay = { path: "/api/v1/capabilities", method: "GET", entered: deferred(), release: deferred(),

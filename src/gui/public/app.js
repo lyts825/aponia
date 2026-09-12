@@ -845,9 +845,14 @@ const exampleManifest = {
 
 async function loadTasks(replaceEditor = false, editVersion = manifestEditVersion) {
   const version = ++tasksRequestVersion;
+  const sessionVersion = state.sessionVersion;
+  const tokenAtStart = state.token;
+  const isCurrent = () => version === tasksRequestVersion
+    && sessionVersion === state.sessionVersion
+    && tokenAtStart === state.token;
   try {
-    const payload = await api("/api/v1/tasks");
-    if (version !== tasksRequestVersion) return;
+    const payload = await api("/api/v1/tasks", {}, state, isCurrent);
+    if (!isCurrent()) return;
     state.tasks = payload.tasks || payload.manifest?.tasks || [];
     const selected = elements.taskSelect.value;
     elements.taskSelect.replaceChildren();
@@ -867,7 +872,7 @@ async function loadTasks(replaceEditor = false, editVersion = manifestEditVersio
       manifestDirty = false;
     }
     elements.tasksLocation.textContent = payload.path || payload.manifestPath || "";
-  } catch (error) { if (version === tasksRequestVersion) toast(errorText(error), "error"); }
+  } catch (error) { if (isCurrent()) toast(errorText(error), "error"); }
 }
 
 let renderedTaskId = null;
@@ -1121,14 +1126,19 @@ async function loadPlugins(force = false) {
   }
   if (state.plugins.length && !force && !elements.pluginSearch.value.trim()) { renderPlugins(); return; }
   const current = ++pluginRequest;
+  const sessionVersion = state.sessionVersion;
+  const tokenAtStart = state.token;
+  const isCurrent = () => current === pluginRequest
+    && sessionVersion === state.sessionVersion
+    && tokenAtStart === state.token;
   try {
     const query = elements.pluginSearch.value.trim();
-    const payload = await api(`/api/v1/plugins/catalog${query ? `?q=${encodeURIComponent(query)}` : ""}`);
-    if (current !== pluginRequest) return;
+    const payload = await api(`/api/v1/plugins/catalog${query ? `?q=${encodeURIComponent(query)}` : ""}`, {}, state, isCurrent);
+    if (!isCurrent()) return;
     state.plugins = payload.plugins;
     renderPlugins();
   } catch (error) {
-    if (current !== pluginRequest) return;
+    if (!isCurrent()) return;
     elements.pluginCount.textContent = "载入失败";
     toast(errorText(error), "error");
   }

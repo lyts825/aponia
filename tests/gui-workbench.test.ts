@@ -459,6 +459,34 @@ for (const storageUnavailable of [false, true]) test(storageUnavailable
       assert.equal(node("taskSelect").children.some((option) => option.value === "stale-task"), false);
     } finally { taskDelay.release.resolve(); requestDelay = undefined; }
   });
+  await context.test("stale session responses cannot change the latest connection state", async () => {
+    await until(() => !node("runButton").disabled);
+    liveSessions.set("session-other", "/workspace/other");
+    liveSessions.set("session-fresh", "/workspace/fresh");
+    const older = { path: "/api/v1/sessions/session-other", method: "GET", entered: deferred(), release: deferred(), networkError: true };
+    requestDelay = older;
+    try {
+      node("sessionSelect").value = "session-other";
+      node("sessionSelect").fire("change");
+      await older.entered.promise;
+      const newer = { path: "/api/v1/sessions/session-fresh", method: "GET", entered: deferred(), release: deferred() };
+      requestDelay = newer;
+      node("sessionSelect").value = "session-fresh";
+      node("sessionSelect").fire("change");
+      await newer.entered.promise;
+      newer.release.resolve();
+      await until(() => node("sessionSelect").value === "session-fresh" && !node("runButton").disabled);
+      assert.equal(node("connectionLabel").textContent, "已连接");
+      older.release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(node("connectionLabel").textContent, "已连接");
+    } finally {
+      older.release.resolve();
+      liveSessions.delete("session-other");
+      liveSessions.delete("session-fresh");
+      requestDelay = undefined;
+    }
+  });
   await context.test("current connection failures still report network and HTTP errors", async () => {
     for (const failure of ["network", 500] as const) {
       const delay = { path: "/api/v1/capabilities", method: "GET", entered: deferred(), release: deferred(),

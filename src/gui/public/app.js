@@ -232,11 +232,12 @@ async function ensureSession(replace = false) {
   if (!replace) requireCurrentSession();
   if (state.sessionId && !replace) return state.sessionId;
   const version = beginSessionChange();
+  const isCurrent = () => version === state.sessionVersion;
   try {
     const payload = await api("/api/v1/sessions", {
       method: "POST",
       body: JSON.stringify({ cwd: elements.cwdInput.value || "/workspace" }),
-    });
+    }, state, isCurrent);
     if (version !== state.sessionVersion) { adoptSession(payload, false); return payload.sessionId; }
     adoptSession(payload);
     if (replace) resetSelectedJob();
@@ -258,8 +259,10 @@ async function refreshSession() {
   const id = state.sessionId;
   const version = state.sessionVersion;
   const editVersion = cwdEditVersion;
+  const tokenAtStart = state.token;
+  const isCurrent = () => version === state.sessionVersion && id === state.sessionId && tokenAtStart === state.token;
   try {
-    const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`);
+    const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`, {}, state, isCurrent);
     if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId) adoptSession({ ...payload, sessionId: id }, true, !cwdDirty && editVersion === cwdEditVersion);
   } catch (error) {
     if (version === state.sessionVersion && !state.sessionChanging && id === state.sessionId && error instanceof ApiError && error.status === 404) await ensureSession(true);
@@ -309,7 +312,7 @@ function resetSelectedJob() {
 async function selectSession(id) {
   const version = beginSessionChange();
   try {
-    const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`);
+    const payload = await api(`/api/v1/sessions/${encodeURIComponent(id)}`, {}, state, () => version === state.sessionVersion);
     if (version !== state.sessionVersion) return;
     resetSelectedJob();
     adoptSession({ ...payload, sessionId: id });
@@ -771,13 +774,13 @@ async function loadCheckpoints() {
         restore.disabled = true;
         const version = beginSessionChange();
         try {
-          const session = await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/restore`, { method: "POST", body: "{}" });
+          const session = await api(`/api/v1/checkpoints/${encodeURIComponent(checkpoint.checkpointId)}/restore`, { method: "POST", body: "{}" }, state, () => version === state.sessionVersion);
           if (version !== state.sessionVersion) { adoptSession(session, false); toast("快照已恢复，可从会话列表切换。"); return; }
           resetSelectedJob();
           adoptSession(session);
           await loadJobs();
           toast("快照已恢复为新会话。");
-        } catch (error) { toast(errorText(error), "error"); }
+        } catch (error) { if (version === state.sessionVersion) toast(errorText(error), "error"); }
         finally { finishSessionChange(version); restore.disabled = false; }
       });
       const remove = createElement("button", "text-button", "删除");
@@ -800,15 +803,20 @@ async function loadCheckpoints() {
 
 async function saveCheckpoint() {
   elements.saveCheckpointButton.disabled = true;
+  let isCurrent = () => true;
   try {
     const sessionId = await ensureSession();
     requireCurrentSession(sessionId);
+    const version = state.sessionVersion;
+    isCurrent = () => version === state.sessionVersion && sessionId === state.sessionId;
     const envKeys = [...new Set(elements.checkpointEnvKeys.value.split(/[,\s]+/).filter(Boolean))];
     const name = elements.checkpointName.value.trim();
-    await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/checkpoint`, { method: "POST", body: JSON.stringify({ ...(name ? { name } : {}), envKeys }) });
+    await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/checkpoint`, { method: "POST", body: JSON.stringify({ ...(name ? { name } : {}), envKeys }) }, state, isCurrent);
+    if (!isCurrent()) return;
     await loadCheckpoints();
+    if (!isCurrent()) return;
     toast("会话快照已保存，可在服务重启后恢复。");
-  } catch (error) { toast(errorText(error), "error"); }
+  } catch (error) { if (isCurrent()) toast(errorText(error), "error"); }
   finally { elements.saveCheckpointButton.disabled = false; }
 }
 
@@ -819,13 +827,13 @@ async function forkSession() {
     const sessionId = await ensureSession();
     requireCurrentSession(sessionId);
     version = beginSessionChange();
-    const session = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/fork`, { method: "POST", body: "{}" });
+    const session = await api(`/api/v1/sessions/${encodeURIComponent(sessionId)}/fork`, { method: "POST", body: "{}" }, state, () => version === state.sessionVersion);
     if (version !== state.sessionVersion) { adoptSession(session, false); toast("已创建分叉，可从会话列表切换。"); return; }
     resetSelectedJob();
     adoptSession(session);
     await loadJobs();
     toast("已从当前目录和环境创建独立会话。");
-  } catch (error) { toast(errorText(error), "error"); }
+  } catch (error) { if (version === undefined || version === state.sessionVersion) toast(errorText(error), "error"); }
   finally { finishSessionChange(version); elements.forkSessionButton.disabled = false; }
 }
 

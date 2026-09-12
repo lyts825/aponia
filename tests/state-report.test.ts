@@ -58,6 +58,9 @@ test("state report parser rejects ambiguous metadata, trailing bytes and environ
   for (const entry of ["INVALID-NAME=value", "BASH_FUNC_reusable%%=() { :; }"]) {
     assert.throws(() => parseStateReport(stateReport("/workspace", [entry])), /Invalid environment key/);
   }
+  for (const entry of ["INVALID", "=missing-key"]) {
+    assert.throws(() => parseStateReport(stateReport("/workspace", [entry])), /missing a key\/value separator/);
+  }
   assert.throws(() => parseStateReport(Buffer.from("not-a-state-report")), /header/);
 });
 

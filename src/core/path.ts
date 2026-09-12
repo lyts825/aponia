@@ -192,10 +192,37 @@ export function toMixedHostPath(hostPath: HostPath): string {
 export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], intent: PathIntent): PathDecision["physicalCheck"] {
   // 先上溯到最深现存祖先：对尚未创建的路径（如输出文件）只能校验其祖先
   const existing = findExistingAncestor(hostPath);
-  // realpathSync.native 展开符号链接与相对段，得到真实物理位置；
-  // 允许根也做同样处理，保证比较双方处于同一形态
-  const physical = existsSync(existing) ? realpathSync.native(existing) : existing;
-  const normalizedRoots = allowedRoots.map((root) => existsSync(root) ? realpathSync.native(root) : win32.normalize(root));
+  // findExistingAncestor 使用 lstat，因此即使祖先是悬空符号链接也会停在该链接上。
+  // realpath 无法解析悬空链接；此时不能退回词法路径放行，否则链接随后被创建/写入时
+  // 就能把访问导向允许根之外。把解析失败统一转换为策略拒绝。
+  let physical: string;
+  try {
+    physical = realpathSync.native(existing);
+  } catch (error) {
+    throw new PosixLoomError("POLICY_PATH_DENIED", `Physical path cannot be resolved: ${hostPath}`, {
+      hostPath,
+      physical: existing,
+      intent,
+      cause: String(error),
+    });
+  }
+  // 允许根也做同样处理，保证比较双方处于同一形态；悬空根不能作为安全边界。
+  const normalizedRoots = allowedRoots.map((root) => {
+    // A genuinely absent root is still a valid boundary for a future create;
+    // retain the previous lexical fallback. A present (including dangling)
+    // symlink must resolve physically or be rejected.
+    if (!isLstatPresent(root)) return win32.normalize(root);
+    try {
+      return realpathSync.native(root);
+    } catch (error) {
+      throw new PosixLoomError("POLICY_PATH_DENIED", `Allowed root cannot be resolved: ${root}`, {
+        hostPath,
+        root,
+        intent,
+        cause: String(error),
+      });
+    }
+  });
   if (!normalizedRoots.some((root) => isHostPathInside(root, physical))) {
     throw new PosixLoomError("POLICY_PATH_DENIED", `Physical path is outside allowed roots: ${hostPath}`, {
       hostPath,
@@ -214,12 +241,29 @@ export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], inte
  */
 function findExistingAncestor(hostPath: HostPath): HostPath {
   let current = win32.normalize(hostPath);
-  while (!existsSync(current)) {
+  // existsSync follows links and returns false for dangling links. lstatSync lets
+  // us distinguish a genuinely missing path from a present (possibly dangling)
+  // link, so physicalCheck can reject the latter rather than skipping to its parent.
+  while (!isLstatPresent(current)) {
     const parent = dirname(current);
     if (parent === current) return current; // 已到卷根仍不存在，返回根
     current = parent;
   }
   return current;
+}
+
+function isLstatPresent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw new PosixLoomError("POLICY_PATH_DENIED", `Cannot inspect physical path: ${path}`, {
+      path,
+      cause: String(error),
+    });
+  }
 }
 
 /** 判定命令行参数是否按"虚拟路径"处理：PosixLoom 约定仅以 / 开头的参数才是绝对路径，

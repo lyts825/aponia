@@ -139,6 +139,23 @@ test("plugin marketplace discovers an explicitly configured loopback catalog", a
   assert.throws(() => new PluginMarketplace(dataRoot, { marketplaceUrl: "http://example.com/catalog.json" }), (error: any) => error?.code === "PLUGIN_MARKETPLACE_URL_INVALID");
 });
 
+test("plugin marketplace rejects URL credentials and redacts query tokens in sources", async (context) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-redacted-plugins-"));
+  context.after(() => rm(dataRoot, { recursive: true, force: true }));
+  assert.throws(() => new PluginMarketplace(dataRoot, { marketplaceUrl: "https://user:password@example.com/catalog.json?token=secret" }), (error: any) => {
+    assert.equal(error?.code, "PLUGIN_MARKETPLACE_URL_INVALID");
+    assert.doesNotMatch(JSON.stringify(error?.details), /password|secret/);
+    return true;
+  });
+  const marketplace = new PluginMarketplace(dataRoot, {
+    marketplaceUrl: "https://marketplace.example/catalog.json?token=secret&channel=stable",
+    fetch: (async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [remoteManifest("redacted-source")] }), { status: 200 })) as typeof fetch,
+  });
+  const item = (await marketplace.catalog()).find((candidate) => candidate.manifest.id === "redacted-source");
+  assert.equal(item?.source, "https://marketplace.example/catalog.json?token=%5BREDACTED%5D&channel=stable");
+  assert.equal((await marketplace.install("redacted-source")).source, item?.source);
+});
+
 test("plugin marketplace accepts IPv6 loopback HTTP catalogs", async (context) => {
   const dataRoot = await mkdtemp(join(tmpdir(), "posixloom-ipv6-plugins-"));
   context.after(() => rm(dataRoot, { recursive: true, force: true }));

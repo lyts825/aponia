@@ -71,5 +71,13 @@ export function readAndRemoveReport(
   } catch (error) {
     failure ??= error;
   }
+  try {
+    // Shell commands are materialized beside the report while Bash sources
+    // them. A forced process termination can bypass the shell EXIT trap, so
+    // remove the companion file from the host-side cleanup path as well.
+    rmSync(`${path}.command`, { force: true });
+  } catch (error) {
+    failure ??= error;
+  }
   return { data, error: failure };
 }

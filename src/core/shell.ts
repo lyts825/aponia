@@ -23,6 +23,7 @@ export function canonicalShellHostPath(path: string): string {
 const reportHelper = toMixedPath(fileURLToPath(new URL("./assets/state-report.sh", import.meta.url)));
 
 export function buildShellScript(plan: ShellExecutionPlan): string {
+  const cleanupFunction = `__posixloom_cleanup_${plan.commandId.replace(/[^A-Za-z0-9_]/g, "_")}`;
   const mountFunction = [
     "__posixloom_mount() {",
     "  mount -f \"$1\" \"$2\" >/dev/null 2>&1 && return 0",
@@ -66,6 +67,12 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     ...(!Object.hasOwn(plan.envPosix, "TEMP") ? ["builtin unset TEMP"] : []),
     exports,
     `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
+    // The command body is temporarily materialized so Bash can source it in the
+    // current shell. Register cleanup before writing it: this covers early exits,
+    // startup failures, and signal-driven termination in addition to the backend's
+    // normal finally cleanup. Remove it as soon as sourcing completes below.
+    `${cleanupFunction}() { builtin local __posixloom_status=$?; command rm -f -- ${quotePosix(commandScriptPath)}; return "$__posixloom_status"; }`,
+    `trap ${cleanupFunction} EXIT HUP INT TERM`,
     // Write the body while both trace modes are disabled. Otherwise Bash logs
     // the entire script, including secrets whose commands turn tracing off.
     `builtin printf '%s' ${quotePosix(plan.commandBody)} > ${quotePosix(commandScriptPath)} || exit 244`,
@@ -80,6 +87,7 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     // remain available to StateReport. A regular sourced file makes Bash parse
     // one command at a time, while redirecting source keeps batch stdin private.
     `builtin source ${quotePosix(commandScriptPath)}${plan.terminal ? "" : " </dev/null"}`,
+    cleanupFunction,
     "__posixloom_command_code=$?",
     `builtin source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,
     "",

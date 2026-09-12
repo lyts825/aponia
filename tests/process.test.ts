@@ -363,6 +363,7 @@ test("StateReport files and fd streams are rejected before they can exceed their
   const reportPath = join(fixture, "oversized.report");
   try {
     writeFileSync(reportPath, Buffer.alloc(2048));
+    writeFileSync(`${reportPath}.command`, "secret command");
     const fileResult = await runProcess({
       program: process.execPath,
       args: ["-e", ""],
@@ -375,6 +376,7 @@ test("StateReport files and fd streams are rejected before they can exceed their
     });
     assert.deepEqual(fileResult.outcome, { kind: "crashed", errorCode: "REPORT_IO_FAILED" });
     assert.equal(existsSync(reportPath), false);
+    assert.equal(existsSync(`${reportPath}.command`), false);
 
     const fdResult = await runProcess({
       program: process.execPath,

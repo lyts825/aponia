@@ -3,12 +3,19 @@ use std::io::{Read, Write};
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 /// 与 windows_exec::execute 同构的 Unix 实现：spawn 后轮询 try_wait，
-/// 期间响应协作取消与超时；三路 IO 各占一个线程，最后 join 排水
-/// 线程保证 exit 之前所有流式事件都已发出。
+/// 期间响应协作取消与超时；三路 IO 各占一个线程，退出时在有限期限内
+/// 排水并回收，避免控制端断开后因继承管道而永久阻塞宿主。
 pub(crate) fn execute(
     request: ExecRequest,
     cancelled: Arc<AtomicBool>,
@@ -35,46 +42,69 @@ pub(crate) fn execute(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Put the command in its own process group.  Killing only the direct child
+    // leaves shell grandchildren holding our pipes open indefinitely.
+    #[cfg(unix)]
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let process_group = child.id();
     send_started(child.id());
+    let stop_readers = Arc::new(AtomicBool::new(false));
     let stdin = child
         .stdin
         .take()
-        .map(|mut stream| std::thread::spawn(move || stream.write_all(&input)));
-    let stdout = child
-        .stdout
-        .take()
-        .map(|stream| std::thread::spawn(move || stream_bytes(stream, "stdout")));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|stream| std::thread::spawn(move || stream_bytes(stream, "stderr")));
+        .map(|mut stream| spawn_with_done(move || stream.write_all(&input)));
+    let stdout = child.stdout.take().map(|stream| {
+        let stop = stop_readers.clone();
+        spawn_with_done(move || stream_bytes(stream, "stdout", stop))
+    });
+    let stderr = child.stderr.take().map(|stream| {
+        let stop = stop_readers.clone();
+        spawn_with_done(move || stream_bytes(stream, "stderr", stop))
+    });
     let started = Instant::now();
     // 轮询循环：正常退出 / 协作取消 / 超时。try_wait 非阻塞，
     // sleep 25ms 控制轮询频率。
     let (code, outcome) = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            // Match Windows Job Object semantics: a command is not allowed to
+            // leave detached descendants behind after its leader exits.
+            terminate_process_group(process_group);
             break (status.code().unwrap_or(1), "exited");
         }
         if cancelled.load(Ordering::SeqCst) {
+            terminate_process_group(process_group);
             let _ = child.kill();
             break (130, "cancelled");
         }
         if started.elapsed() >= Duration::from_millis(request.timeout_ms) {
+            terminate_process_group(process_group);
             let _ = child.kill();
             break (124, "timed-out");
         }
         std::thread::sleep(Duration::from_millis(25));
     };
+    // On cancellation/timeout stop immediately; after a normal exit, drain
+    // bytes already buffered before the process-group cleanup closes the pipes.
+    if outcome != "exited" {
+        stop_readers.store(true, Ordering::SeqCst);
+    }
     let _ = child.wait();
     if let Some(thread) = stdin {
-        let _ = thread.join();
+        finish_with_deadline(thread);
     }
     if let Some(thread) = stdout {
-        let _ = thread.join();
+        finish_with_deadline(thread);
     }
     if let Some(thread) = stderr {
-        let _ = thread.join();
+        finish_with_deadline(thread);
     }
     send_exit(code, outcome);
     Ok(())
@@ -82,13 +112,99 @@ pub(crate) fn execute(
 
 /// 排空一条输出管道，把读到的字节逐块（32KB）转发为流式事件；
 /// 读错误按流结束处理。
-fn stream_bytes<R: Read>(mut stream: R, kind: &'static str) {
+fn stream_bytes<R: Read + AsRawFd>(mut stream: R, kind: &'static str, stop: Arc<AtomicBool>) {
+    set_nonblocking(stream.as_raw_fd());
     let mut buffer = [0u8; 32 * 1024];
     loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(size) => send_stream(kind, &buffer[..size]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(_) => break,
         }
+    }
+}
+
+struct DoneThread<T> {
+    handle: JoinHandle<T>,
+    done: Receiver<()>,
+}
+
+fn spawn_with_done<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> DoneThread<T> {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let value = job();
+        let _ = done_tx.send(());
+        value
+    });
+    DoneThread {
+        handle,
+        done: done_rx,
+    }
+}
+
+/// A peer that stops reading stdout must not hold the host forever.  Waiting
+/// for completion is preferred, but after this deadline the thread is detached
+/// and its pipe/read loop is allowed to finish independently.
+fn finish_with_deadline<T>(thread: DoneThread<T>) {
+    if thread.done.recv_timeout(Duration::from_secs(2)).is_ok() {
+        let _ = thread.handle.join();
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_group(group: u32) {
+    if let Ok(group) = libc::pid_t::try_from(group) {
+        unsafe {
+            // Negative pid addresses the entire process group. ESRCH is benign
+            // when the leader already exited and the group was reaped.
+            let _ = libc::kill(-group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_group: u32) {}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn process_group_termination_reaches_shell_descendants() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn shell process group");
+        let started = Instant::now();
+        terminate_process_group(child.id());
+        let _ = child.wait();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "process group did not terminate promptly"
+        );
     }
 }

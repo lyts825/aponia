@@ -267,16 +267,47 @@ function compareVersions(left: string, right: string): number {
   return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
 }
 
+function safeMarketplaceSource(value: string): string {
+  if (value === "builtin") return value;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? redactMarketplaceUrl(url) : value;
+  } catch {
+    return value;
+  }
+}
+
+const SENSITIVE_MARKETPLACE_QUERY = /(token|key|secret|password|passwd|auth|credential|signature|sig)/i;
+
+/** Return a marketplace URL safe for API responses, records, and diagnostics. */
+function redactMarketplaceUrl(value: URL | string): string {
+  let url: URL;
+  try {
+    url = value instanceof URL ? new URL(value.toString()) : new URL(value);
+  } catch {
+    return "[invalid marketplace URL]";
+  }
+  url.username = "";
+  url.password = "";
+  for (const key of [...url.searchParams.keys()]) {
+    if (SENSITIVE_MARKETPLACE_QUERY.test(key)) url.searchParams.set(key, "[REDACTED]");
+  }
+  return url.toString();
+}
+
 function validateMarketplaceUrl(value: string): URL {
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must be an absolute URL", { url: value });
+    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must be an absolute URL", { url: redactMarketplaceUrl(value) });
+  }
+  if (url.username || url.password) {
+    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must not contain embedded credentials", { url: redactMarketplaceUrl(url) });
   }
   const localHttp = url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
   if (url.protocol !== "https:" && !localHttp) {
-    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Remote marketplaces must use HTTPS (plain HTTP is only allowed on loopback)", { url: value });
+    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Remote marketplaces must use HTTPS (plain HTTP is only allowed on loopback)", { url: redactMarketplaceUrl(url) });
   }
   return url;
 }
@@ -311,7 +342,7 @@ export class PluginMarketplace {
         redirect: "error",
         signal: controller.signal,
       });
-      if (!response.ok) throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", `Marketplace returned HTTP ${response.status}`, { url: this.marketplaceUrl.toString(), status: response.status });
+      if (!response.ok) throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", `Marketplace returned HTTP ${response.status}`, { url: redactMarketplaceUrl(this.marketplaceUrl), status: response.status });
       const declaredLength = Number(response.headers.get("content-length") ?? "0");
       if (declaredLength > this.maxCatalogBytes) throw new PosixLoomError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { declaredLength, maximum: this.maxCatalogBytes });
       const chunks: Buffer[] = [];
@@ -351,12 +382,14 @@ export class PluginMarketplace {
         }
         if (seen.has(manifest.id)) throw new PosixLoomError("PLUGIN_MARKETPLACE_INVALID", "Remote marketplace plugin ids must be unique", { id: manifest.id });
         seen.add(manifest.id);
-        return { manifest, source: this.marketplaceUrl!.toString() };
+        return { manifest, source: redactMarketplaceUrl(this.marketplaceUrl!) };
       });
     } catch (error) {
       if (error instanceof PosixLoomError) throw error;
-      if (controller.signal.aborted) throw new PosixLoomError("PLUGIN_MARKETPLACE_TIMEOUT", "Marketplace request timed out", { url: this.marketplaceUrl.toString(), timeoutMs: this.requestTimeoutMs });
-      throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", "Marketplace request failed", { url: this.marketplaceUrl.toString(), cause: String(error) });
+      if (controller.signal.aborted) throw new PosixLoomError("PLUGIN_MARKETPLACE_TIMEOUT", "Marketplace request timed out", { url: redactMarketplaceUrl(this.marketplaceUrl), timeoutMs: this.requestTimeoutMs });
+      // Do not expose the underlying fetch exception: implementations may include
+      // the request URL (including query credentials) or local transport details.
+      throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", "Marketplace request failed", { url: redactMarketplaceUrl(this.marketplaceUrl) });
     } finally {
       clearTimeout(timer);
       if (!bodyConsumed) {
@@ -388,9 +421,9 @@ export class PluginMarketplace {
       if (`${manifest.id}.json` !== entry.name) throw new PosixLoomError("PLUGIN_RECORD_INVALID", "Installed plugin filename does not match its id", { path, id: manifest.id });
       const builtin = BUILTIN_BY_ID.get(manifest.id);
       if (builtin) {
-        if (value.source !== "builtin") throw new PosixLoomError("PLUGIN_RECORD_INVALID", "A built-in plugin id cannot be supplied by another source", { path, id: manifest.id, source: value.source });
+        if (value.source !== "builtin") throw new PosixLoomError("PLUGIN_RECORD_INVALID", "A built-in plugin id cannot be supplied by another source", { path, id: manifest.id, source: safeMarketplaceSource(value.source) });
         records.set(manifest.id, { recordVersion: 1, installedAt: value.installedAt, source: "builtin", manifest: cloneManifest(builtin) });
-      } else records.set(manifest.id, { recordVersion: 1, installedAt: value.installedAt, source: value.source, manifest });
+      } else records.set(manifest.id, { recordVersion: 1, installedAt: value.installedAt, source: safeMarketplaceSource(value.source), manifest });
     }
     return records;
   }

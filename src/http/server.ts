@@ -7,7 +7,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
-import { PosixLoomError, asPosixLoomError } from "../core/errors.js";
+import { PosixLoomError } from "../core/errors.js";
 import { parseExecutionRequest, executionRequestSchema, type ExecutionRequest } from "../core/execution-request.js";
 import { IdempotencyStore, requestFingerprint, type Receipt } from "./idempotency.js";
 import { openApiDocument } from "./openapi.js";
@@ -93,6 +93,7 @@ function jsonText(value: unknown): string {
 }
 
 function statusFor(error: PosixLoomError): number {
+  if (["HTTP_INTERNAL_ERROR", "HTTP_WORKBENCH_FAILED", "HTTP_EXECUTION_FAILED"].includes(error.code)) return 500;
   if (error.code === "HTTP_UNAUTHORIZED") return 401;
   if (error.code === "HTTP_FORBIDDEN") return 403;
   if (error.code === "HTTP_NOT_FOUND" || error.code === "SESSION_NOT_FOUND" || error.code.endsWith("_NOT_FOUND") || error.code.endsWith("_NOT_INSTALLED")) return 404;
@@ -107,6 +108,11 @@ function statusFor(error: PosixLoomError): number {
   if (error.code === "STATE_PATCH_REJECTED") return 400;
   if (error.code.startsWith("HTTP_") || error.code.endsWith("_INVALID") || error.code === "TIMEOUT_INVALID") return 400;
   return 500;
+}
+
+/** Unknown exceptions may contain local paths, command lines, or other host details. */
+function normalizeHttpError(error: unknown, fallbackCode: string): PosixLoomError {
+  return error instanceof PosixLoomError ? error : new PosixLoomError(fallbackCode, "Internal server error");
 }
 
 function setCommonHeaders(response: ServerResponse): void {
@@ -125,7 +131,7 @@ async function writeJson(response: ServerResponse, status: number, value: unknow
 
 async function writeError(response: ServerResponse, error: unknown, requestId: string, timeoutMs: number, signal: AbortSignal): Promise<void> {
   if (response.headersSent) { response.destroy(); return; }
-  const normalized = asPosixLoomError(error, "HTTP_INTERNAL_ERROR");
+  const normalized = normalizeHttpError(error, "HTTP_INTERNAL_ERROR");
   await writeJson(response, statusFor(normalized), {
     error: { code: normalized.code, message: normalized.message, details: normalized.details },
     requestId,
@@ -389,7 +395,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         try { result = await workbench.handle(method, url, body, clientId); }
         catch (error) {
           if (key !== undefined) {
-            const normalized = asPosixLoomError(error, "HTTP_WORKBENCH_FAILED");
+            const normalized = normalizeHttpError(error, "HTTP_WORKBENCH_FAILED");
             // Store ownership and submission capacity failures occur before a
             // job is accepted. Background failures belong to its stored result.
             if (["JOB_STORE_LOCKED", "JOB_LIMIT_REACHED", "JOB_STORAGE_FULL"].includes(normalized.code)) receipts.retryAfterRejection(key);
@@ -517,7 +523,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           await sendEvent({ type: "completed", result, requestId });
           await endResponse();
         } catch (error) {
-          const normalized = asPosixLoomError(error, "HTTP_EXECUTION_FAILED");
+          const normalized = normalizeHttpError(error, "HTTP_EXECUTION_FAILED");
           const payload = { error: { code: normalized.code, message: normalized.message, details: normalized.details } };
           if (key !== undefined && !admitted && (normalized.code === "SERVER_BUSY" || normalized.code === "QUEUE_TIMEOUT")) receipts.retryAfterRejection(key);
           else save({ status: statusFor(normalized), body: payload });

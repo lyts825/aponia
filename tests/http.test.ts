@@ -157,3 +157,20 @@ test("tokenless loopback HTTP rejects DNS-rebinding Host headers and invalid ses
   });
   assert.equal(invalidCwd.status, 400);
 });
+
+test("remote HTTP service hides messages from unknown extension failures", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  const server = await startRemoteHttpServer(runtime, {
+    host: "127.0.0.1",
+    port: 0,
+    extensions: [{ capabilities: ["test-error"], handle: async () => { throw new Error("open C:\\Users\\secret\\config.json"); } }],
+  });
+  context.after(() => server.close());
+  const response = await fetch(`${server.origin}/api/v1/test-error`);
+  assert.equal(response.status, 500);
+  const payload = await response.json();
+  assert.equal(payload.error.code, "HTTP_INTERNAL_ERROR");
+  assert.equal(payload.error.message, "Internal server error");
+  assert.deepEqual(payload.error.details, {});
+  assert.doesNotMatch(JSON.stringify(payload), /Users|config\.json/);
+});

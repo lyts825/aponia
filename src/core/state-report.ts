@@ -72,7 +72,7 @@ export function parseStateReport(report: Buffer): ParsedStateReport | undefined 
   for (const entry of envText.split("\0")) {
     if (!entry) continue;
     const equals = entry.indexOf("=");
-    if (equals <= 0) continue;
+    if (equals <= 0) throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport environment entry is missing a key/value separator");
     const sourceKey = entry.slice(0, equals);
     const key = canonicalEnvKey(sourceKey);
     const prior = sourceKeys.get(key);

@@ -6,6 +6,7 @@
  */
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { TextDecoder } from "node:util";
 import type { AddressInfo, Socket } from "node:net";
 import { PosixLoomError } from "../core/errors.js";
 import { parseExecutionRequest, executionRequestSchema, type ExecutionRequest } from "../core/execution-request.js";
@@ -217,7 +218,8 @@ async function readJson(request: IncomingMessage, maximum: number, allowEmpty = 
   if (contentType !== "application/json") throw new PosixLoomError("HTTP_CONTENT_TYPE_INVALID", "Request body must use application/json");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    parsed = JSON.parse(decoder.decode(Buffer.concat(chunks)));
   } catch {
     throw new PosixLoomError("HTTP_JSON_INVALID", "Request body is not valid JSON");
   }

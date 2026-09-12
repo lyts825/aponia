@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PosixLoomError } from "../errors.js";
+import { isSensitiveEnvKey } from "../env.js";
 import { runProcess } from "../process.js";
 import type { RuntimeManager } from "../runtime.js";
 
@@ -28,7 +29,7 @@ export async function extractRuntimeZip(runtime: RuntimeManager, archive: string
     args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper],
     cwd: runtime.config.dataRoot,
     env: {
-      ...process.env,
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !isSensitiveEnvKey(key))),
       POSIXLOOM_UPDATE_ARCHIVE: archive,
       POSIXLOOM_UPDATE_DEST: destination,
       POSIXLOOM_UPDATE_EXPANDED_MAX: String(runtime.config.runtime.updates.maxDownloadBytes),

@@ -28,6 +28,8 @@ test("initial session environment excludes credential-like host variables", (con
   assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
   assert.equal(env.POSIXLOOM_NATIVE_SAFE_TEST, "safe-value");
   assert.equal(isSensitiveEnvKey("github_token"), true);
+  assert.equal(isSensitiveEnvKey("MYSECRET"), true);
+  assert.equal(isSensitiveEnvKey("TOKENVALUE"), true);
   assert.equal(isSensitiveEnvKey("POSIXLOOM_NATIVE_SAFE_TEST"), false);
   assert.deepEqual(redactEnvForTransport({ GITHUB_TOKEN: "gh-secret", SAFE_VALUE: "visible" }), { GITHUB_TOKEN: "[REDACTED]", SAFE_VALUE: "visible" });
 });
@@ -44,6 +46,15 @@ test("native command environment removal does not restore a host variable", (con
   assert.equal(store.snapshot(id).exportedEnv[key], "host-value");
   assert.equal(buildNativeEnv(state, undefined, "C:\\runtime", "C:\\data", "C:\\workspace")[key], "host-value");
   assert.equal(buildNativeEnv(state, { [key]: "command-value" }, "C:\\runtime", "C:\\data", "C:\\workspace")[key], "command-value");
+});
+
+test("native environment omits sensitive host-only names", (context) => {
+  const key = "AWS-SECRET", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "must-not-leak";
+  const store = new SessionStateStore(), id = store.create();
+  const native = buildNativeEnv(store.snapshot(id), undefined, "C:\\runtime", "C:\\data", "C:\\workspace");
+  assert.equal(native[key], undefined);
 });
 
 test("native environments preserve committed removals from session state", (context) => {

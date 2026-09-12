@@ -190,3 +190,23 @@ test("remote HTTP service hides messages from unknown extension failures", async
   assert.deepEqual(payload.error.details, {});
   assert.doesNotMatch(JSON.stringify(payload), /Users|config\.json/);
 });
+
+test("remote HTTP service rejects invalid UTF-8 request bodies", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  const server = await startRemoteHttpServer(runtime, { host: "127.0.0.1", port: 0 });
+  context.after(() => server.close());
+  const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = httpRequest({
+      hostname: "127.0.0.1", port: server.port, path: "/api/v1/sessions", method: "POST",
+      headers: { "content-type": "application/json", "content-length": 3, connection: "close" },
+    }, (incoming) => {
+      const chunks: Buffer[] = [];
+      incoming.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      incoming.on("end", () => resolve({ status: incoming.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    request.once("error", reject);
+    request.end(Buffer.from([0x7b, 0xc3, 0x28]));
+  });
+  assert.equal(response.status, 400);
+  assert.equal(JSON.parse(response.body).error.code, "HTTP_JSON_INVALID");
+});

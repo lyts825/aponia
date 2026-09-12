@@ -143,7 +143,7 @@ function Assert-DisjointPaths([string]$Target, [string]$InputPath, [string]$Name
 # JS 安全整数范围都在此校验，尽早失败以免留下无效半成品。
 Assert-SafeOutputPath $Output $root
 if ($RuntimeId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { throw "Invalid RuntimeId: $RuntimeId" }
-if ($RuntimeSemver -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Invalid RuntimeSemver: $RuntimeSemver" }
+if ($RuntimeSemver -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$') { throw "Invalid RuntimeSemver: $RuntimeSemver" }
 if ($Mode -eq 'development' -and $RuntimeId -ne 'runtime-dev') { throw 'Development packages must use RuntimeId runtime-dev' }
 if ($Mode -eq 'release' -and $RuntimeId -eq 'runtime-dev') { throw 'Release packages must use a versioned RuntimeId other than runtime-dev' }
 if ($UpdateSequence -lt 0 -or $UpdateSequence -gt 9007199254740991) { throw 'UpdateSequence must be a non-negative JavaScript-safe integer' }
@@ -510,6 +510,8 @@ $manifestJson = $manifest | ConvertTo-Json -Depth 10
 # 先产出 Runtime 更新归档（仅含 runtimeRoot，供更新事务下载）；
 # 再对包内全部文件（排除 SHA256SUMS 自身）按路径排序计算哈希写入 SHA256SUMS；
 # 最后打包完整分发包，两个归档路径不得相同。
+$timestampItems = @((Get-Item -LiteralPath $Output -Force)) + @(Get-ChildItem -LiteralPath $Output -Force -Recurse)
+foreach ($item in $timestampItems) { $item.LastWriteTimeUtc = $buildTime }
 $runtimeArchive = $runtimeArchiveTarget
 if (Test-Path -LiteralPath $runtimeArchive) { Remove-Item -LiteralPath $runtimeArchive -Force }
 if (!$SkipArchive) {

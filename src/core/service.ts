@@ -290,7 +290,10 @@ export class PosixLoomService {
       return await this.admitted(options, statePolicy, timing, async () =>
         this.preview(await timing.measure("prepare", () => this.prepareExecution(options, statePolicy, timing))));
     } catch (error) { errorCode = asPosixLoomError(error, "EXECUTION_FAILED").code; throw error; }
-    finally { await this.traceRecorder.record(timing.finish(options?.sessionId ?? "invalid", "explain", undefined, errorCode)); }
+    finally {
+      options?.interactive?.terminate();
+      await this.traceRecorder.record(timing.finish(options?.sessionId ?? "invalid", "explain", undefined, errorCode));
+    }
   }
 
   /**
@@ -334,6 +337,10 @@ export class PosixLoomService {
     }
     const hookContext = { runtime: this.runtime, input: this.pluginInput(options), sessionId: options.sessionId };
     try {
+      await timing.measure("integrityPreSpawn", async () => {
+        await this.runtime.assertRuntimeIntegrity("pre-spawn");
+        this.policy.assertExecutable(plan.mode === "native" ? plan.executable : plan.bashExecutable);
+      });
       const result = await timing.measure("execute", () => backend.execute({
         plan,
         runtime: this.runtime,

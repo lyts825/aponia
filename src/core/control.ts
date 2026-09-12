@@ -309,7 +309,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
       if (request.type === "session.snapshot") {
         if (!validId(request.sessionId)) invalidRequest("sessionId is required");
         const state = service.sessionSnapshot(request.sessionId);
-        await send({ type: "result", id, result: { ...state, version: state.version.toString() } });
+        await send({ type: "result", id, result: jsonSessionState(state) });
         return;
       }
       // 关闭会话：由服务层负责清理当前进程内的 cwd / exported env 状态。

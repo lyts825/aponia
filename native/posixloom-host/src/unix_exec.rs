@@ -102,13 +102,13 @@ pub(crate) fn execute(
     }
     let _ = child.wait();
     if let Some(thread) = stdin {
-        finish_with_deadline(thread);
+        finish_with_deadline(thread, outcome == "exited");
     }
     if let Some(thread) = stdout {
-        finish_with_deadline(thread);
+        finish_with_deadline(thread, outcome == "exited");
     }
     if let Some(thread) = stderr {
-        finish_with_deadline(thread);
+        finish_with_deadline(thread, outcome == "exited");
     }
     output_state.finish(code, outcome);
     Ok(())
@@ -199,8 +199,13 @@ fn spawn_with_done<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) 
 /// A peer that stops reading stdout must not hold the host forever.  Waiting
 /// for completion is preferred, but after this deadline the thread is detached
 /// and its pipe/read loop is allowed to finish independently.
-fn finish_with_deadline<T>(thread: DoneThread<T>) {
-    if thread.done.recv_timeout(Duration::from_secs(2)).is_ok() {
+fn finish_with_deadline<T>(thread: DoneThread<T>, wait_for_eof: bool) {
+    let done = if wait_for_eof {
+        thread.done.recv().is_ok()
+    } else {
+        thread.done.recv_timeout(Duration::from_secs(2)).is_ok()
+    };
+    if done {
         let _ = thread.handle.join();
     }
 }

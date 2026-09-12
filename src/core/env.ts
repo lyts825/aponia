@@ -44,10 +44,10 @@ const RUNTIME_DERIVED = new Set(["HOME", "TMP", "TMPDIR", "PWD", "SHELL", "POSIX
  * Environment names that conventionally contain credentials or bearer
  * material.  Host variables matching this pattern must not become part of a
  * session by default, and their values are redacted from transport payloads.
- * The match is intentionally based on complete underscore-delimited tokens so
- * ordinary variables such as USERNAME or POSIXLOOM_NATIVE_TEST remain usable.
+ * The match covers credential markers even when a host uses a compact name such
+ * as MYSECRET or TOKENVALUE; ordinary variables such as USERNAME remain usable.
  */
-const SENSITIVE_ENV_KEY = /(?:^|_)(?:KEY|API[_-]?KEY|ACCESS[_-]?KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE[_-]?KEY|AUTH(?:ORIZATION)?)(?:$|_)/i;
+const SENSITIVE_ENV_KEY = /(?:KEY|SECRET|TOKEN|PASS(?:WORD|WD)?|CREDENTIALS?|PRIVATE|AUTH(?:ORIZATION)?)/i;
 
 /** Return true when an environment name is likely to carry a secret. */
 export function isSensitiveEnvKey(key: string): boolean {
@@ -188,7 +188,7 @@ export function buildNativeEnv(
   // native 视图不透传用户 PATH，改由 nativePath 以 RuntimeRoot 组件优先重合成
   delete merged.PATH;
   // initialSessionEnv 已在创建时继承宿主的 POSIX 变量；再次继承会撤销 unset 或 delta 删除。
-  const hostOnly = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)));
+  const hostOnly = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !isSensitiveEnvKey(key)));
   const native = { ...normalizeEnv(hostOnly, true), ...merged };
   native.HOME = `${dataRoot}\\home`;
   native.TMP = `${dataRoot}\\tmp`;

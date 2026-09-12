@@ -39,9 +39,13 @@ interface SemverParts {
 const SEMVER_IDENTIFIER = "(?:0|[1-9]\\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)";
 const STRICT_SEMVER = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(${SEMVER_IDENTIFIER}(?:\\.${SEMVER_IDENTIFIER})*))?$`);
 
+export function isValidSemver(value: unknown): value is string {
+  return typeof value === "string" && STRICT_SEMVER.test(value);
+}
+
 /** 解析完整 semver 主版本三元组与 prerelease 标识；无效或带尾随垃圾时返回 undefined。 */
 function semverParts(value: string): SemverParts | undefined {
-  const match = value.trim().replace(/^v/, "").match(STRICT_SEMVER);
+  const match = value.match(STRICT_SEMVER);
   if (!match) return undefined;
   return {
     core: [match[1], match[2], match[3]],

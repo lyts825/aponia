@@ -37,6 +37,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const buildTimestamp = () => {
+  const epoch = Number.parseInt(process.env.SOURCE_DATE_EPOCH ?? "", 10);
+  return Number.isSafeInteger(epoch) && epoch >= 0 ? new Date(epoch * 1000).toISOString() : new Date().toISOString();
+};
 // PosixLoom 唯一允许的四个第三方环境组件；核心代码（posixloom 宿主、shim 等）不属于环境组件供应链
 const COMPONENT_IDS = ["node", "msys2", "mingit", "ripgrep"];
 // 下载与解包的资源安全上限：单归档 1 GiB、条目数 20 万、解压后总大小 8 GiB
@@ -652,7 +656,7 @@ async function materialize(policy, releases, expectedLock, outputRoot, cacheRoot
     // 第三方组件清单：记录每个组件的版本、来源 URL 与归档 SHA-256，随产物一并分发
     const notice = {
       schemaVersion: 1,
-      generatedAt: new Date().toISOString(),
+      generatedAt: buildTimestamp(),
       components: Object.fromEntries(COMPONENT_IDS.map((id) => [id, { version: records[id].version, source: records[id].archiveUrl, archiveSha256: records[id].archiveSha256 }])),
     };
     await writeFile(join(next, "licenses", "THIRD_PARTY_COMPONENTS.json"), `${JSON.stringify(notice, null, 2)}\n`, "utf8");
@@ -751,7 +755,7 @@ const nextLock = {
   lockVersion: 2,
   platform: "win32-x64",
   updateSequence,
-  generatedAt: sourceChanged ? new Date().toISOString() : existingLock.generatedAt,
+  generatedAt: sourceChanged ? buildTimestamp() : existingLock.generatedAt,
   policySha256,
   components: materialized.records,
 };

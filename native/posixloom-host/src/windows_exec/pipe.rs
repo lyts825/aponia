@@ -144,8 +144,13 @@ pub(super) fn execute_pipe(
     }
     // Some Windows console helpers keep inherited pipe handles open briefly. Do not let
     // output-drain bookkeeping outlive the CommandJob indefinitely.
-    let _ = stdout_finished.recv_timeout(Duration::from_secs(2));
-    let _ = stderr_finished.recv_timeout(Duration::from_secs(2));
+    if outcome == "exited" {
+        let _ = stdout_finished.recv();
+        let _ = stderr_finished.recv();
+    } else {
+        let _ = stdout_finished.recv_timeout(Duration::from_secs(2));
+        let _ = stderr_finished.recv_timeout(Duration::from_secs(2));
+    }
     let exit_code = job.exit_code(child.handle.0, outcome)?;
     output_state.finish(exit_code, outcome);
     Ok(())

@@ -40,7 +40,7 @@ import type { RuntimeManifest } from "./types.js";
 import type { RuntimeRelease, RuntimeUpdateFeed, UpdateHistoryEntry, UpdateState, UpdateLock, UpdateCheckResult, UpdateApplyResult } from "./update/contracts.js";
 import { compareRuntimeRelease, isRuntimeRelease, platformId, verifyUpdateFeed } from "./update/feed.js";
 import { resolveUpdateResource, readResource, downloadAndHash, hashFile, atomicWrite, readState } from "./update/io.js";
-import { safeRelativePath, pathIsInside, assertNoLinks } from "./update/paths.js";
+import { safeRelativePath, pathIsInside, assertNoLinks, assertPathChainNoLinks } from "./update/paths.js";
 import { acquireUpdateLock } from "./update/lock.js";
 import { extractRuntimeZip } from "./update/archive.js";
 
@@ -302,6 +302,7 @@ export class RuntimeUpdater {
       // 阶段 9 移入正式目录：目标不存在则 rename（同卷原子生效）；已存在则仅在
       // 「身份一致 + 校验通过 + manifest 哈希相同」时复用，否则视为冲突，绝不覆盖既有目录。
       const destination = join(this.runtime.config.dataRoot, "runtime", "versions", release.runtimeId);
+      await assertPathChainNoLinks(join(this.runtime.config.dataRoot, "runtime", "versions"), destination);
       if (!existsSync(destination)) await rename(candidate, destination);
       else {
         const existingManifestPath = join(destination, "manifest.json");

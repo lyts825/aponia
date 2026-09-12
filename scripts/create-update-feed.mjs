@@ -33,6 +33,12 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const SEMVER_IDENTIFIER = "(?:0|[1-9]\\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)";
+const STRICT_SEMVER = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-(${SEMVER_IDENTIFIER}(?:\\.${SEMVER_IDENTIFIER})*))?$`);
+const buildTimestamp = () => {
+  const epoch = Number.parseInt(process.env.SOURCE_DATE_EPOCH ?? "", 10);
+  return Number.isSafeInteger(epoch) && epoch >= 0 ? new Date(epoch * 1000).toISOString() : new Date().toISOString();
+};
 // 每个 Runtime 都必须包含的基础组件（环境组件 + 核心宿主 + 生成的 shim）
 const REQUIRED_COMPONENTS = ["node", "msys2", "mingit", "ripgrep", "posixloom", "shims"];
 // 各基础组件在 Runtime 内的“规范布局”：root 与 entrypoint 的相对路径固定，
@@ -262,7 +268,7 @@ async function validateRuntimeContents(runtimeRoot, manifest) {
 function validRuntimeRelease(release) {
   return release && typeof release === "object"
     && typeof release.runtimeId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(release.runtimeId)
-    && typeof release.runtimeSemver === "string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release.runtimeSemver)
+    && typeof release.runtimeSemver === "string" && STRICT_SEMVER.test(release.runtimeSemver)
     && (release.updateSequence === undefined || (Number.isSafeInteger(release.updateSequence) && release.updateSequence >= 0))
     && release.platform === "win32-x64"
     && typeof release.archiveUrl === "string" && release.archiveUrl.length > 0 && !release.archiveUrl.includes("\0")
@@ -358,7 +364,7 @@ if ([archive, privateKeyPath].some((path) => samePath(path, output))) usage("--o
 //    去重且包含全部必需组件
 let manifest;
 try { manifest = JSON.parse(await readFile(join(runtimeRoot, "manifest.json"), "utf8")); } catch (error) { usage(`cannot read Runtime manifest: ${error}`); }
-if (manifest.manifestVersion !== 1 || manifest.mode !== "release" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(manifest.runtimeId ?? "") || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.runtimeSemver ?? "")) {
+if (manifest.manifestVersion !== 1 || manifest.mode !== "release" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(manifest.runtimeId ?? "") || typeof manifest.runtimeSemver !== "string" || !STRICT_SEMVER.test(manifest.runtimeSemver)) {
   usage("runtime manifest must be a schema-v1 release manifest with a safe identity");
 }
 if (manifest.updateSequence !== undefined && (!Number.isSafeInteger(manifest.updateSequence) || manifest.updateSequence < 0)) usage("runtime manifest updateSequence must be a non-negative safe integer");
@@ -403,7 +409,7 @@ const release = {
   publishedAt: new Date().toISOString(),
 };
 // 8) 读取既有 feed（不存在则新建空 feed），并做结构校验
-let existing = { feedVersion: 1, signed: { channel: options.channel ?? "stable", generatedAt: new Date().toISOString(), runtimes: [] }, signatures: [] };
+let existing = { feedVersion: 1, signed: { channel: options.channel ?? "stable", generatedAt: buildTimestamp(), runtimes: [] }, signatures: [] };
 let existingOutput = false;
 try {
   const outputInfo = await lstat(output);
@@ -444,7 +450,7 @@ if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(channel)) usage("feed channel is i
 // 10) 组装新 feed：替换同身份（platform + runtimeId）的旧条目后追加新条目，
 //     对规范化后的 signed 载荷做 Ed25519 签名，最后原子写盘
 const runtimes = (existing.signed?.runtimes ?? []).filter((entry) => !(entry.platform === release.platform && entry.runtimeId === release.runtimeId));
-const signed = { channel, generatedAt: new Date().toISOString(), runtimes: [...runtimes, release] };
+const signed = { channel, generatedAt: buildTimestamp(), runtimes: [...runtimes, release] };
 // 签名对象是 canonicalJson(signed)：键排序后的唯一字节序列，与客户端验签算法一致
 const signature = sign(null, Buffer.from(canonicalJson(signed), "utf8"), privateKey).toString("base64");
 const feed = { feedVersion: 1, signed, signatures: [{ keyId: options["key-id"], algorithm: "ed25519", value: signature }] };

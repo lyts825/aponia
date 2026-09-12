@@ -5,6 +5,8 @@ import { ProjectTaskStore } from "../core/tasks.js";
 import { SessionCheckpointStore } from "../core/checkpoints.js";
 import { diagnosticReport } from "../core/diagnostics.js";
 import type { PosixLoomService } from "../core/service.js";
+import { redactEnvForTransport } from "../core/env.js";
+import type { SessionState } from "../core/types.js";
 
 export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "artifacts-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export"];
 
@@ -14,6 +16,9 @@ export function isWorkbenchRoute(path: string): boolean {
 }
 
 const invalid = (message: string): never => { throw new PosixLoomError("HTTP_WORKBENCH_INVALID", message); };
+function jsonState(state: SessionState): Record<string, unknown> {
+  return { version: state.version.toString(), cwd: state.cwd, exportedEnv: redactEnvForTransport(state.exportedEnv) };
+}
 function segment(value: string): string {
   let decoded: string;
   try { decoded = decodeURIComponent(value); } catch { return invalid("Invalid path encoding"); }
@@ -70,7 +75,7 @@ export class WorkbenchHttp {
       const id = segment(checkpoint[1]);
       if (checkpoint[2] && method === "POST") {
         const sessionId = await this.checkpoints.restore(id);
-        return ok({ sessionId, state: this.service.sessionSnapshot(sessionId) }, 201);
+        return ok({ sessionId, state: jsonState(this.service.sessionSnapshot(sessionId)) }, 201);
       }
       if (!checkpoint[2] && method === "DELETE") { await this.checkpoints.delete(id); return ok({ deleted: true }); }
     }
@@ -79,7 +84,7 @@ export class WorkbenchHttp {
       const id = segment(session[1]);
       if (session[2] === "fork") {
         const sessionId = await this.checkpoints.fork(id);
-        return ok({ sessionId, state: this.service.sessionSnapshot(sessionId) }, 201);
+        return ok({ sessionId, state: jsonState(this.service.sessionSnapshot(sessionId)) }, 201);
       }
       if (body.name !== undefined && typeof body.name !== "string") return invalid("Checkpoint name must be a string");
       return ok({ checkpoint: await this.checkpoints.save(id, { name: body.name as string | undefined, envKeys: stringList(body.envKeys) }) }, 201);

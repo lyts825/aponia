@@ -245,8 +245,13 @@ pub(super) fn execute_pty(
     let exit_code = job.exit_code(child.handle.0, outcome);
     // 输出线程已在独立线程持续排水，此时关闭 HPCON 以便它收到最终 EOF。
     drop(pseudo);
-    let _ = input_finished_rx.recv_timeout(Duration::from_secs(2));
-    let _ = output_finished.recv_timeout(Duration::from_secs(2));
+    if outcome == "exited" {
+        let _ = input_finished_rx.recv();
+        let _ = output_finished.recv();
+    } else {
+        let _ = input_finished_rx.recv_timeout(Duration::from_secs(2));
+        let _ = output_finished.recv_timeout(Duration::from_secs(2));
+    }
     if let Some(error) = control_error {
         return Err(error);
     }

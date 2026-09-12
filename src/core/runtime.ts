@@ -41,6 +41,7 @@ import { NATIVE_COMMAND_ADAPTERS, NATIVE_COMMANDS } from "../plugins/contracts.j
 import { PluginKernel, type RuntimePlugin } from "../plugins/kernel.js";
 import { ExecutionAdmission } from "./admission.js";
 import { TraceRecorder } from "./trace.js";
+import { isValidSemver } from "./update/feed.js";
 import type { HostPath, RuntimeComponentManifest, RuntimeInfo, RuntimeManifest, RuntimeSnapshot } from "./types.js";
 
 /** release Runtime 必须全部声明并标记为 required 的基础环境组件清单。 */
@@ -151,6 +152,10 @@ function hashFile(path: string): string {
  * 哈希的干净路径"在磁盘层面指向任意其他内容，是哈希校验的天敌，必须一票否决。
  */
 function listFiles(root: string): string[] {
+  const rootDetails = lstatSync(root);
+  if (rootDetails.isSymbolicLink() || !rootDetails.isDirectory()) {
+    throw new PosixLoomError("RUNTIME_LINK_FORBIDDEN", "Runtime root must be a real directory", { path: root });
+  }
   const files: string[] = [];
   const visit = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -242,7 +247,7 @@ export function validateRuntimeManifest(value: unknown, runtimeRoot: string): Do
   // 单调性检查，阻止旧 manifest（回滚攻击）被重放为"更新"。
   if (manifest.manifestVersion !== 1) add("manifest.schema", "FAIL", "Unsupported runtime manifest version", { actual: manifest.manifestVersion, expected: 1 });
   if (manifest.mode !== "development" && manifest.mode !== "release") add("manifest.mode", "FAIL", "Runtime manifest must declare development or release mode", { actual: manifest.mode });
-  if (typeof manifest.runtimeId !== "string" || !isSafeRuntimeId(manifest.runtimeId) || typeof manifest.runtimeSemver !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.runtimeSemver)) {
+  if (typeof manifest.runtimeId !== "string" || !isSafeRuntimeId(manifest.runtimeId) || !isValidSemver(manifest.runtimeSemver)) {
     add("manifest.identity", "FAIL", "Runtime manifest has an invalid runtimeId or runtimeSemver");
   }
   if (manifest.updateSequence !== undefined && (!Number.isSafeInteger(manifest.updateSequence) || manifest.updateSequence < 0)) {
@@ -765,7 +770,7 @@ export class RuntimeManager {
    * @param stage 调用时机：命令执行前（pre-command，默认）或执行后（post-command）
    * @throws PosixLoomError RUNTIME_INTEGRITY_CHANGED 复验发现 FAIL 项时抛出
    */
-  async assertRuntimeIntegrity(stage: "pre-command" | "post-command" = "pre-command"): Promise<void> {
+  async assertRuntimeIntegrity(stage: "pre-command" | "pre-spawn" | "post-command" = "pre-command"): Promise<void> {
     if (this.snapshot.manifest.mode !== "release") return;
     if (stage === "post-command" && this.integrityMonitorAvailable) {
       // post-command：等待 25ms 让 watch 事件送达，再判断是否有变化。
@@ -774,7 +779,9 @@ export class RuntimeManager {
       await new Promise<void>((resolvePromise) => setImmediate(resolvePromise));
     }
     // 快路径：监听器健康且期间无任何变化事件，无需重复全量哈希。
-    if (this.integrityMonitorAvailable && !this.integrityDirty) return;
+    // pre-spawn always performs a full validation immediately before process creation;
+    // the watcher fast path is insufficient for the final TOCTOU boundary.
+    if (stage !== "pre-spawn" && this.integrityMonitorAvailable && !this.integrityDirty) return;
     // 慢路径：监听不可用或已捕获到变化，重跑完整 manifest 验证。
     const failures = validateRuntimeManifest(this.snapshot.manifest, this.snapshot.runtimeRoot).filter((check) => check.level === "FAIL");
     if (failures.length > 0) {

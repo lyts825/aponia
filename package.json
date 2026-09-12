@@ -22,7 +22,7 @@
   },
   "description": "Portable POSIX command runtime for Windows automation and AI harnesses",
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/copy-gui-assets.mjs",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json && node scripts/copy-gui-assets.mjs",
     "build:host": "cargo build --locked --manifest-path native/posixloom-host/Cargo.toml",
     "build:all": "npm run build && npm run build:host",
     "typecheck": "tsc -p tsconfig.json --noEmit",

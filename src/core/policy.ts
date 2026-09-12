@@ -15,8 +15,8 @@
  * - 允许的宿主根由策略根与挂载表求交（allowedHostRoots）：只有同时被
  *   策略允许且已挂载的宿主目录才可访问，避免策略引用未挂载区域。
  */
-import { existsSync } from "node:fs";
-import { resolve, win32 } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { dirname, resolve, win32 } from "node:path";
 import { PosixLoomError } from "./errors.js";
 import { isHostPathInside, MountTable, physicalCheck } from "./path.js";
 import type { HostPath, PathIntent, PolicyProfile, RuntimeSnapshot, VirtualPath } from "./types.js";
@@ -97,6 +97,24 @@ export class PolicyGate {
       throw new PosixLoomError("POLICY_EXECUTABLE_DENIED", "Release execution cannot use an executable outside RuntimeRoot", { executable: resolved });
     }
     if (!existsSync(resolved)) throw new PosixLoomError("POLICY_EXECUTABLE_MISSING", `Executable does not exist: ${resolved}`, { executable: resolved });
+    // Reject symlinks/junctions in the executable path. Lexical containment alone
+    // is insufficient because a reparse point can redirect spawn outside RuntimeRoot.
+    if (runtimeOwned) {
+      let current = resolved;
+      const runtimeRoot = resolve(this.snapshot.runtimeRoot);
+      while (true) {
+        let details;
+        try { details = lstatSync(current); }
+        catch { break; }
+        if (details.isSymbolicLink()) {
+          throw new PosixLoomError("POLICY_EXECUTABLE_DENIED", "Executable path contains a symbolic link or junction", { executable: resolved, path: current });
+        }
+        if (current === runtimeRoot) break;
+        const parent = dirname(current);
+        if (parent === current || !isHostPathInside(runtimeRoot, parent)) break;
+        current = parent;
+      }
+    }
   }
 
   /**

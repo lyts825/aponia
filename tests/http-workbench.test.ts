@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PosixLoomError } from "../src/core/errors.js";
 import { startRemoteHttpServer } from "../src/http/server.js";
+import { WorkbenchHttp } from "../src/http/workbench.js";
+import { PosixLoomService } from "../src/core/service.js";
 import { EXECUTION_BACKENDS } from "../src/plugins/contracts.js";
 import type { RuntimePlugin } from "../src/plugins/kernel.js";
 import { deferred, runtimeFixture } from "./helpers/runtime-fixture.js";
@@ -221,6 +223,20 @@ test("HTTP project tasks preserve argv parameters, stop after failure, and check
   assert.equal((await api("/checkpoints")).checkpoints.length, 0);
   const openapi = await api("/openapi.json");
   assert.ok(openapi.paths["/api/v1/jobs/{id}/artifacts/{artifactId}"]); assert.ok(openapi.components.schemas.JobSubmission);
+});
+
+test("Workbench checkpoint responses redact sensitive session environment values", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime);
+  const workbench = new WorkbenchHttp(service);
+  context.after(() => workbench.close());
+  const sessionId = service.createSession();
+  service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { MYSECRET: "checkpoint-secret" }, removeEnv: [] }, "cwd-env");
+  const fork = await workbench.handle("POST", new URL(`/api/v1/sessions/${sessionId}/fork`, "http://localhost"), {}, "test");
+  assert.equal((fork.body.state as any).exportedEnv.MYSECRET, "[REDACTED]");
+  const checkpoint = await workbench.checkpoints.save(sessionId, { name: "secret", envKeys: ["MYSECRET"] });
+  const restored = await workbench.handle("POST", new URL(`/api/v1/checkpoints/${checkpoint.checkpointId}/restore`, "http://localhost"), {}, "test");
+  assert.equal((restored.body.state as any).exportedEnv.MYSECRET, "[REDACTED]");
 });
 
 test("HTTP terminal jobs support real ConPTY input, resize and cancellation", { skip: process.platform !== "win32" }, async (context) => {

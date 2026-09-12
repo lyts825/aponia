@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { PosixLoomError } from "../errors.js";
 import { DEFAULT_MAX_REPORT_BYTES } from "./output.js";
 
@@ -29,11 +29,17 @@ export function readAndRemoveReport(
   let missing = false;
   try {
     const metadata = lstatSync(path);
-    if (!metadata.isFile()) throw new PosixLoomError("REPORT_FILE_INVALID", "StateReport path must be a regular file", { path });
+    if (!metadata.isFile() || metadata.nlink !== 1) throw new PosixLoomError("REPORT_FILE_INVALID", "StateReport path must be a regular file without links", { path });
     if (metadata.size > maximum) throw reportTooLarge(metadata.size, maximum);
-    descriptor = openSync(path, "r");
+    descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const openedMetadata = fstatSync(descriptor);
-    if (!openedMetadata.isFile()) throw new PosixLoomError("REPORT_FILE_INVALID", "StateReport path must open as a regular file", { path });
+    const currentMetadata = lstatSync(path);
+    if (!openedMetadata.isFile() || openedMetadata.nlink !== 1
+      || currentMetadata.isSymbolicLink()
+      || openedMetadata.dev !== metadata.dev || openedMetadata.ino !== metadata.ino
+      || currentMetadata.dev !== metadata.dev || currentMetadata.ino !== metadata.ino) {
+      throw new PosixLoomError("REPORT_FILE_INVALID", "StateReport path changed while opening", { path });
+    }
     if (openedMetadata.size > maximum) throw reportTooLarge(openedMetadata.size, maximum);
     const chunks: Buffer[] = [];
     const scratch = Buffer.allocUnsafe(Math.min(64 * 1024, maximum + 1));

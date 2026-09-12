@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import childProcess, { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { InteractiveProcessController, NativeEventValidator, NativeFrameDecoder, OutputCollector, encodeNativeFrame, runProcess } from "../src/core/process.js";
 import { MAX_STREAM_CHUNK_BYTES, ProcessOutputForwarder } from "../src/core/process/output.js";
+import { readAndRemoveReport } from "../src/core/process/report.js";
 
 test("output collector preserves every byte up to the configured limit", () => {
   for (const size of [1, 4, 5, 8]) {
@@ -390,6 +391,20 @@ test("StateReport files and fd streams are rejected before they can exceed their
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+test("StateReport reader rejects hard-linked files", () => {
+  const fixture = mkdtempSync(join(tmpdir(), "posixloom-report-link-"));
+  const target = join(fixture, "target.txt");
+  const reportPath = join(fixture, "report");
+  try {
+    writeFileSync(target, "sensitive");
+    linkSync(target, reportPath);
+    const result = readAndRemoveReport(reportPath, Buffer.from("fallback"), 1024);
+    assert.equal((result.error as any)?.code, "REPORT_FILE_INVALID");
+    assert.equal(result.data.toString(), "fallback");
+    assert.equal(existsSync(target), true);
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
 });
 
 test("native protocol decoder accepts split length-prefixed frames", () => {

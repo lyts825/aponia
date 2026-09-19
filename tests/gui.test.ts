@@ -28,7 +28,7 @@ test("standalone GUI serves immutable assets and points at an external API", asy
   assert.match(page, /id="sessionSelect"/);
   assert.match(page, /id="taskRunForm"/);
   assert.match(page, /id="interactiveTerminal"/);
-  for (const route of ["/workbench.js", "/vendor/xterm/xterm.js", "/vendor/xterm/xterm.css", "/vendor/xterm/addon-fit.js"]) assert.equal((await fetch(`${gui.origin}${route}`)).status, 200, route);
+  for (const route of ["/appearance.js", "/workbench.js", "/vendor/xterm/xterm.js", "/vendor/xterm/xterm.css", "/vendor/xterm/addon-fit.js"]) assert.equal((await fetch(`${gui.origin}${route}`)).status, 200, route);
   assert.equal((await fetch(`${gui.origin}/missing`)).status, 404);
   assert.equal((await fetch(`${gui.origin}/`, { method: "POST" })).status, 405);
 });

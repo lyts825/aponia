@@ -3,34 +3,43 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0b0d10">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f7f8fa">
   <title>PosixLoom Console</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script src="/appearance.js"></script>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/vendor/xterm/xterm.css">
 </head>
 <body>
+  <a class="skip-link" href="#mainContent">跳到主要内容</a>
   <div class="app-shell">
     <header class="topbar">
       <a class="brand" href="#console" aria-label="PosixLoom 首页">
         <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
-        <span class="brand-copy"><strong>PosixLoom</strong><small>Control Studio</small></span>
+        <span class="brand-copy"><strong>PosixLoom<span class="brand-period">.</span></strong><small>Runtime workspace</small></span>
       </a>
+      <div class="topbar-context"><span>工作空间</span><span class="breadcrumb-divider" aria-hidden="true">/</span><strong id="currentViewLabel">控制台</strong></div>
       <div class="topbar-actions">
         <button class="connection-pill" id="connectionButton" type="button" title="连接设置">
           <span class="status-dot" id="statusDot"></span>
           <span id="connectionLabel">正在连接</span>
         </button>
-        <button class="icon-button mobile-nav-button" id="mobileNavButton" type="button" aria-label="打开导航" aria-expanded="false">
+        <button class="icon-button theme-button" id="themeButton" type="button" title="切换到深色外观" aria-label="切换到深色外观" aria-pressed="false">
+          <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13A8.5 8.5 0 0 1 11 3.5 8.5 8.5 0 1 0 20.5 13Z"/></svg>
+          <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg>
+        </button>
+        <button class="icon-button mobile-nav-button" id="mobileNavButton" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
         </button>
       </div>
     </header>
 
+    <button class="nav-backdrop" id="navBackdrop" type="button" aria-label="关闭导航" tabindex="-1" hidden></button>
     <aside class="sidebar" id="sidebar">
       <nav aria-label="主导航">
-        <button class="nav-item active" type="button" data-view="console">
+        <p class="nav-caption">工作空间</p>
+        <button class="nav-item active" type="button" data-view="console" aria-current="page">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 4 4-4 4M13 16h4"/></svg>
           <span>控制台</span>
         </button>
@@ -39,6 +48,7 @@
           <span>项目任务</span>
         </button>
         <button class="nav-item" id="automationNav" type="button" data-view="automation" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><span>触发器与密钥</span></button>
+        <p class="nav-caption nav-caption-secondary">管理</p>
         <button class="nav-item" type="button" data-view="runtime">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h5M8 17h3"/></svg>
           <span>运行时</span>
@@ -50,19 +60,20 @@
         </button>
       </nav>
       <div class="sidebar-footer">
-        <div class="api-caption">API</div>
+        <div class="sidebar-note"><span class="sidebar-note-icon" aria-hidden="true">⌘</span><strong>专注每一次执行</strong><p>从一行命令，到完整工作流。</p></div>
+        <div class="api-caption"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/><path d="M8 7h.01M8 17h.01"/></svg> 服务端点</div>
         <div class="api-address" id="apiAddress">—</div>
-        <div class="version-caption">HTTP protocol v1</div>
+        <div class="version-caption">POSIXLOOM <span>HTTP API · v1</span></div>
       </div>
     </aside>
 
-    <main class="main-content">
+    <main class="main-content" id="mainContent" tabindex="-1">
       <section class="view active" id="view-console" aria-labelledby="consoleTitle">
         <div class="page-heading">
           <div>
-            <p class="eyebrow">WORKSPACE SHELL</p>
+            <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span> COMMAND WORKSPACE</p>
             <h1 id="consoleTitle">控制台</h1>
-            <p>运行命令、续接后台任务，保存会话与执行产物。</p>
+            <p>一处编写命令，实时查看每一次执行。</p>
           </div>
           <div class="session-control">
             <span class="session-icon" aria-hidden="true"></span>
@@ -73,36 +84,30 @@
           </div>
         </div>
 
-        <details class="panel session-tools">
-          <summary>会话快照 <span>保存、恢复与分叉</span></summary>
-          <div class="session-tool-content">
-            <div class="form-row"><label class="form-field">快照名称<input id="checkpointName" placeholder="例如：构建环境"></label><label class="form-field">保存的环境变量名（可选）<input id="checkpointEnvKeys" placeholder="例如：LANG, NODE_ENV" spellcheck="false"></label></div>
-            <div class="button-row"><button class="button secondary" id="saveCheckpointButton" type="button">保存快照</button><button class="button secondary" id="forkSessionButton" type="button">分叉当前会话</button><span class="subtle">默认仅保存工作目录；环境变量按名称选择。</span></div>
-            <div class="checkpoint-list" id="checkpointList"></div>
-          </div>
-        </details>
         <div class="console-grid">
           <section class="panel composer-panel">
             <div class="panel-header compact">
+              <h2 class="editor-title">命令编辑器</h2>
               <div class="segmented" role="group" aria-label="命令输入模式">
-                <button class="active" type="button" data-mode="text">Shell</button>
-                <button type="button" data-mode="argv">argv JSON</button>
+                <button class="active" type="button" data-mode="text" aria-pressed="true">Shell</button>
+                <button type="button" data-mode="argv" aria-pressed="false">argv JSON</button>
               </div>
-              <label class="cwd-field"><span>cwd</span><input id="cwdInput" value="/workspace" spellcheck="false"></label>
             </div>
+            <label class="cwd-field"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11H3Z"/></svg><span>工作目录</span><input id="cwdInput" value="/workspace" spellcheck="false"></label>
             <div class="editor-wrap">
-              <span class="prompt" aria-hidden="true">❯</span>
+              <span class="prompt" aria-hidden="true">$</span>
               <textarea id="commandInput" rows="5" spellcheck="false" aria-label="命令" placeholder="输入命令，例如 git status --short"></textarea>
             </div>
+            <div class="command-suggestions" role="group" aria-label="载入示例命令"><span>试一试</span><button type="button" data-command="git status --short" title="载入命令，不会立即执行">git status</button><button type="button" data-command="node --version" title="载入命令，不会立即执行">node --version</button></div>
             <details class="execution-options"><summary>执行选项</summary><div class="form-row"><label class="checkbox-field"><input id="interactiveMode" type="checkbox">交互终端（支持按键与全屏程序）</label><label class="form-field">归档产物路径（每行一个）<textarea id="artifactPaths" rows="2" placeholder="/workspace/reports/result.json" spellcheck="false"></textarea></label><label class="form-field compact-field">超时（毫秒）<input id="timeoutInput" type="number" min="1" placeholder="使用默认值"></label></div></details>
             <div class="composer-footer">
-              <span class="shortcut-hint"><kbd>Ctrl</kbd><span>+</span><kbd>Enter</kbd> 后台执行</span>
+              <span class="shortcut-hint"><kbd>Ctrl</kbd><kbd>↵</kbd><span> 执行</span></span>
               <div class="button-row">
                 <button class="button secondary" id="explainButton" type="button">预览计划</button>
                 <button class="button danger" id="cancelButton" type="button" hidden>停止</button>
                 <button class="button primary" id="runButton" type="button">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 7 8 5-8 5Z"/></svg>
-                  执行
+                  执行命令
                 </button>
               </div>
             </div>
@@ -110,7 +115,7 @@
 
           <section class="panel terminal-panel">
             <div class="panel-header terminal-header">
-              <div class="terminal-title"><span class="terminal-lights" aria-hidden="true"><i></i><i></i><i></i></span><strong>输出</strong><button class="text-button" id="outputModeButton" type="button" hidden>查看日志</button></div>
+              <div class="terminal-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 7 5 5-5 5m8 0h6"/></svg><strong>实时输出</strong><button class="text-button" id="outputModeButton" type="button" hidden>查看日志</button></div>
               <div class="terminal-meta">
                 <span class="route-chip" id="routeChip" hidden>—</span>
                 <span id="executionTime">就绪</span>
@@ -120,12 +125,21 @@
             </div>
             <div class="terminal-notice" id="terminalNotice" role="status" hidden></div>
             <div class="terminal-scroll" id="terminalScroll">
-              <pre class="terminal-output" id="terminalOutput" aria-live="polite"><span class="terminal-muted">PosixLoom 控制台已就绪。</span></pre>
+              <pre class="terminal-output" id="terminalOutput" aria-live="polite"></pre>
+              <div class="terminal-empty"><span class="terminal-empty-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m8 10 6 6-6 6m10 0h7"/></svg></span><strong>等待命令输出</strong><p>执行结果与实时日志会显示在这里</p><span class="terminal-empty-hint">编写命令 <span aria-hidden="true">→</span> 预览计划 <span aria-hidden="true">→</span> 执行</span></div>
             </div>
             <div class="interactive-terminal" id="interactiveTerminal" aria-label="交互终端" hidden></div>
             <form class="terminal-input-row" id="terminalInputForm" hidden><label class="sr-only" for="terminalInput">终端输入</label><input id="terminalInput" autocomplete="off" spellcheck="false" placeholder="向终端发送一行输入"><button class="button secondary" type="submit">发送</button><button class="text-button" id="terminalEofButton" type="button">发送 EOF</button><button class="text-button" id="terminalInterruptButton" type="button">Ctrl+C</button></form>
           </section>
         </div>
+        <details class="panel session-tools">
+          <summary><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="3"/><circle cx="12" cy="12" r="3"/><path d="M8 3h8"/></svg>会话快照 <span>保存此刻，随时继续</span><svg class="disclosure-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></summary>
+          <div class="session-tool-content">
+            <div class="form-row"><label class="form-field">快照名称<input id="checkpointName" placeholder="例如：构建环境"></label><label class="form-field">保存的环境变量名（可选）<input id="checkpointEnvKeys" placeholder="例如：LANG, NODE_ENV" spellcheck="false"></label></div>
+            <div class="button-row"><button class="button secondary" id="saveCheckpointButton" type="button">保存快照</button><button class="button secondary" id="forkSessionButton" type="button">分叉当前会话</button><span class="subtle">默认仅保存工作目录；环境变量按名称选择。</span></div>
+            <div class="checkpoint-list" id="checkpointList"></div>
+          </div>
+        </details>
         <section class="panel job-details" id="jobDetails" hidden>
           <div class="panel-header"><div><p class="panel-kicker">RUN DETAILS</p><h2 id="jobTitle">执行详情</h2></div><div class="button-row"><span class="job-status" id="jobStatus"></span><button class="text-button" id="resumeJobButton" type="button" hidden>恢复任务</button><button class="text-button" id="jobDiagnosticsButton" type="button">导出排障报告</button></div></div>
           <p class="job-caption" id="jobCaption"></p>
@@ -135,8 +149,10 @@
           <div id="jobReports" class="task-form"></div><div class="artifact-list" id="jobArtifacts"></div>
         </section>
         <section class="panel history-panel">
-          <div class="panel-header"><div><p class="panel-kicker">EXECUTION HISTORY</p><h2>执行历史</h2></div><div class="button-row"><label class="checkbox-field"><input id="allHistory" type="checkbox">全部会话</label><button class="text-button" id="refreshHistoryButton" type="button">刷新</button></div></div>
+          <div class="panel-header"><div class="history-heading"><h2>执行历史</h2><span class="section-caption">每一次运行，都有迹可循</span></div><div class="button-row"><label class="checkbox-field"><input id="allHistory" type="checkbox">全部会话</label><button class="text-button" id="refreshHistoryButton" type="button">刷新</button></div></div>
+          <details class="history-filters" id="historyFilters" hidden><summary>搜索与筛选</summary>
           <form id="historySearchForm" class="filter-row task-form" hidden><input id="historyQuery" aria-label="搜索历史" placeholder="任务名称、步骤或 ID"><input id="historyTask" aria-label="任务 ID" placeholder="任务 ID"><select id="historyStatus" aria-label="执行状态"><option value="">全部状态</option><option value="failed">失败</option><option value="completed">完成</option><option value="interrupted">中断</option><option value="running">运行中</option><option value="cancelled">已取消</option></select><label>从 <input id="historyFrom" type="datetime-local"></label><label>至 <input id="historyTo" type="datetime-local"></label><button class="button secondary" type="submit">筛选</button></form>
+          </details>
           <div class="job-list" id="jobList"><p class="list-empty">此会话还没有任务。</p></div><button id="moreJobsButton" class="text-button" type="button" hidden>加载更多历史</button>
         </section>
       </section>
@@ -180,14 +196,14 @@
           <div><p class="eyebrow">DECLARATIVE EXTENSIONS</p><h1 id="pluginsTitle">插件市场</h1><p>安装经过验证的命令包；安装本身不会执行任何代码。</p></div>
           <label class="search-field">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
-            <input id="pluginSearch" type="search" placeholder="搜索插件、标签或作者" autocomplete="off">
+            <input id="pluginSearch" type="search" aria-label="搜索插件" placeholder="搜索插件、标签或作者" autocomplete="off">
           </label>
         </div>
         <div class="market-toolbar">
           <div class="filter-tabs" role="group" aria-label="插件筛选">
-            <button class="active" type="button" data-filter="all">全部</button>
-            <button type="button" data-filter="installed">已安装</button>
-            <button type="button" data-filter="updates">可更新</button>
+            <button class="active" type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="installed" aria-pressed="false">已安装</button>
+            <button type="button" data-filter="updates" aria-pressed="false">可更新</button>
           </div>
           <span id="pluginCount">正在载入…</span>
         </div>
@@ -197,12 +213,13 @@
     </main>
   </div>
 
-  <dialog class="auth-dialog" id="authDialog">
+  <dialog class="auth-dialog" id="authDialog" aria-labelledby="authTitle">
     <form method="dialog" id="authForm">
       <div class="dialog-mark" aria-hidden="true"><span></span><span></span><span></span></div>
       <p class="eyebrow">REMOTE ACCESS</p>
-      <h2>连接 PosixLoom</h2>
-      <p>远程服务需要 Bearer Token。Token 只保存在此标签页的 sessionStorage 中，不会写入 URL。</p>
+      <button class="icon-button dialog-close" id="closeAuthButton" type="button" aria-label="关闭连接设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+      <h2 id="authTitle">连接 PosixLoom</h2>
+      <p>输入服务的访问令牌即可连接。令牌仅在当前标签页内保存。</p>
       <label><span>访问令牌</span><input id="tokenInput" type="password" autocomplete="current-password" minlength="16" placeholder="输入至少 16 字节的令牌"></label>
       <div class="dialog-error" id="authError" role="alert"></div>
       <div class="button-row"><button class="button primary wide" value="connect" type="submit">连接</button></div>

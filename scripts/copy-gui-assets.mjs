@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 const sourceRoot = resolve("src/gui/public");
 const targetRoot = resolve("dist/src/gui/public");
-const assets = ["index.html", "app.css", "app.js", "console-output.js", "workbench.js", "favicon.svg"];
+const assets = ["index.html", "app.css", "app.js", "appearance.js", "console-output.js", "workbench.js", "favicon.svg"];
 
 await mkdir(targetRoot, { recursive: true });
 await Promise.all(assets.map((asset) => copyFile(resolve(sourceRoot, asset), resolve(targetRoot, asset))));

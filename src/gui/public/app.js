@@ -44,7 +44,6 @@ for (const id of ["sessionSelect", "checkpointName", "checkpointEnvKeys", "check
 
 const terminal = createTerminalView({ output: elements.terminalOutput, scroll: elements.terminalScroll, notice: elements.terminalNotice, latest: elements.latestOutputButton });
 terminal.clear();
-terminal.append("PosixLoom 控制台已就绪。", "terminal-muted");
 
 const state = {
   apiBaseUrl: "",
@@ -108,8 +107,8 @@ function setConnection(status, label) {
   elements.connectionLabel.textContent = label;
 }
 
-function requestToken(message = "请输入远程服务的访问令牌。") {
-  setConnection("offline", "需要授权");
+function requestToken(message = "请输入远程服务的访问令牌。", requireAuth = true) {
+  if (requireAuth) setConnection("offline", "需要授权");
   elements.authError.textContent = message;
   if (!elements.authDialog.open) {
     elements.tokenInput.value = state.token;
@@ -186,10 +185,14 @@ async function streamJobEvents(id, after, isCurrent, consume) {
 
 function navigate(view) {
   globalThis.scrollTo?.(0, 0);
-  document.querySelectorAll(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    const selected = item.dataset.view === view;
+    item.classList.toggle("active", selected);
+    item.setAttribute("aria-current", selected ? "page" : "false");
+  });
   document.querySelectorAll(".view").forEach((item) => item.classList.toggle("active", item.id === `view-${view}`));
-  elements.sidebar.classList.remove("open");
-  elements.mobileNavButton.setAttribute("aria-expanded", "false");
+  byId("currentViewLabel").textContent = ({ console: "控制台", tasks: "项目任务", automation: "触发器与密钥", runtime: "运行时", plugins: "插件市场" })[view];
+  setNavigationOpen(false);
   location.hash = view;
   if (view === "plugins" && state.capabilities.includes("plugins")) void loadPlugins();
   if (view === "automation") void loadAutomation().catch((error) => toast(errorText(error), "error"));
@@ -197,9 +200,19 @@ function navigate(view) {
   if (view === "console") requestAnimationFrame(() => fitTerminal());
 }
 
+function setNavigationOpen(open) {
+  elements.sidebar.classList.toggle("open", open);
+  elements.mobileNavButton.setAttribute("aria-expanded", String(open));
+  elements.mobileNavButton.setAttribute("aria-label", open ? "关闭导航" : "打开导航");
+  byId("navBackdrop").hidden = !open;
+}
+
 function setMode(mode) {
   state.mode = mode;
-  document.querySelectorAll("[data-mode]").forEach((button) => button.classList.toggle("active", button.dataset.mode === mode));
+  document.querySelectorAll("[data-mode]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.mode === mode);
+    button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
+  });
   elements.commandInput.placeholder = mode === "text"
     ? "输入命令，例如 git status --short"
     : '["git", "status", "--short"]';
@@ -473,7 +486,7 @@ function openInteractive(job) {
     toast("终端组件未加载，请刷新页面。日志仍可查看。", "error");
     return;
   }
-  const screen = new globalThis.Terminal({ convertEol: false, cursorBlink: true, fontSize: 13, fontFamily: '"Cascadia Code", Consolas, monospace', scrollback: 2000, theme: { background: "#0c0f14", foreground: "#edf1f6", cursor: "#56e39f" }, allowProposedApi: false });
+  const screen = new globalThis.Terminal({ convertEol: false, cursorBlink: true, fontSize: 13, fontFamily: '"Cascadia Code", Consolas, monospace', scrollback: 2000, theme: { background: "#101916", foreground: "#dfeae4", cursor: "#9bd1b4" }, allowProposedApi: false });
   const fit = new globalThis.FitAddon.FitAddon();
   screen.loadAddon(fit);
   elements.interactiveTerminal.hidden = false;
@@ -926,6 +939,7 @@ async function loadJobs(append = false) {
     const query = new URLSearchParams();
     if (!all && sessionId) query.set("sessionId", sessionId);
     if (state.capabilities.includes("job-search-v1")) {
+      byId("historyFilters").hidden = false;
       byId("historySearchForm").hidden = false;
       for (const [key, id] of [["q", "historyQuery"], ["taskId", "historyTask"], ["status", "historyStatus"], ["from", "historyFrom"], ["to", "historyTo"]]) {
         const value = byId(id).value; if (value) query.set(key, ["from", "to"].includes(key) ? new Date(value).toISOString() : value);
@@ -1507,9 +1521,17 @@ function bindEvents() {
   byId("clearCacheButton")?.addEventListener("click", () => void api("/api/v1/cache", { method: "DELETE" }).then((payload) => toast("已清除 " + payload.cleared + " 个步骤缓存索引。")).catch((error) => toast(errorText(error), "error")));
   document.querySelectorAll(".nav-item").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));
   document.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
+  document.querySelectorAll("[data-command]").forEach((button) => button.addEventListener("click", () => {
+    setMode("text");
+    elements.commandInput.value = button.dataset.command;
+    elements.commandInput.focus();
+  }));
   document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
     state.pluginFilter = button.dataset.filter;
-    document.querySelectorAll("[data-filter]").forEach((candidate) => candidate.classList.toggle("active", candidate === button));
+    document.querySelectorAll("[data-filter]").forEach((candidate) => {
+      candidate.classList.toggle("active", candidate === button);
+      candidate.setAttribute("aria-pressed", String(candidate === button));
+    });
     renderPlugins();
   }));
   elements.runButton.addEventListener("click", () => void runCommand());
@@ -1558,10 +1580,18 @@ function bindEvents() {
   elements.commandInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void runCommand(); }
   });
-  elements.connectionButton.addEventListener("click", () => requestToken("可更新当前标签页使用的访问令牌。"));
+  elements.connectionButton.addEventListener("click", () => requestToken("", false));
+  byId("closeAuthButton").addEventListener("click", () => elements.authDialog.close());
   elements.mobileNavButton.addEventListener("click", () => {
     const open = elements.sidebar.classList.toggle("open");
-    elements.mobileNavButton.setAttribute("aria-expanded", String(open));
+    setNavigationOpen(open);
+  });
+  byId("navBackdrop").addEventListener("click", () => { setNavigationOpen(false); elements.mobileNavButton.focus(); });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !byId("navBackdrop").hidden) {
+      setNavigationOpen(false);
+      elements.mobileNavButton.focus();
+    }
   });
   elements.authForm.addEventListener("submit", (event) => {
     event.preventDefault();

@@ -38,6 +38,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 2 2 3-3M12 7h8M4 13h5M12 13h8M4 19h5M12 19h8"/></svg>
           <span>项目任务</span>
         </button>
+        <button class="nav-item" id="automationNav" type="button" data-view="automation" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg><span>触发器与密钥</span></button>
         <button class="nav-item" type="button" data-view="runtime">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h5M8 17h3"/></svg>
           <span>运行时</span>
@@ -127,11 +128,16 @@
         </div>
         <section class="panel job-details" id="jobDetails" hidden>
           <div class="panel-header"><div><p class="panel-kicker">RUN DETAILS</p><h2 id="jobTitle">执行详情</h2></div><div class="button-row"><span class="job-status" id="jobStatus"></span><button class="text-button" id="resumeJobButton" type="button" hidden>恢复任务</button><button class="text-button" id="jobDiagnosticsButton" type="button">导出排障报告</button></div></div>
-          <p class="job-caption" id="jobCaption"></p><div class="step-list" id="jobSteps"></div><div class="artifact-list" id="jobArtifacts"></div>
+          <p class="job-caption" id="jobCaption"></p>
+          <div id="workflowGraph" class="workflow-graph" aria-label="工作流依赖图"></div>
+          <div class="step-list" id="jobSteps"></div>
+          <div class="task-form" id="logSearchPanel" hidden><div class="filter-row"><input id="logQuery" aria-label="搜索日志内容" placeholder="搜索日志内容"><input id="logStep" aria-label="步骤筛选" placeholder="步骤 ID（可选）"><select id="logStream" aria-label="输出流"><option value="">全部输出</option><option value="stdout">stdout</option><option value="stderr">stderr</option></select><button id="logSearchButton" class="button secondary" type="button">搜索日志</button><button id="nextFailureButton" class="text-button" type="button">下个失败步骤</button></div><div id="logMatches" class="search-results"></div><button id="moreLogMatches" type="button" class="text-button" hidden>继续搜索</button></div>
+          <div id="jobReports" class="task-form"></div><div class="artifact-list" id="jobArtifacts"></div>
         </section>
         <section class="panel history-panel">
           <div class="panel-header"><div><p class="panel-kicker">EXECUTION HISTORY</p><h2>执行历史</h2></div><div class="button-row"><label class="checkbox-field"><input id="allHistory" type="checkbox">全部会话</label><button class="text-button" id="refreshHistoryButton" type="button">刷新</button></div></div>
-          <div class="job-list" id="jobList"><p class="list-empty">此会话还没有任务。</p></div>
+          <form id="historySearchForm" class="filter-row task-form" hidden><input id="historyQuery" aria-label="搜索历史" placeholder="任务名称、步骤或 ID"><input id="historyTask" aria-label="任务 ID" placeholder="任务 ID"><select id="historyStatus" aria-label="执行状态"><option value="">全部状态</option><option value="failed">失败</option><option value="completed">完成</option><option value="interrupted">中断</option><option value="running">运行中</option><option value="cancelled">已取消</option></select><label>从 <input id="historyFrom" type="datetime-local"></label><label>至 <input id="historyTo" type="datetime-local"></label><button class="button secondary" type="submit">筛选</button></form>
+          <div class="job-list" id="jobList"><p class="list-empty">此会话还没有任务。</p></div><button id="moreJobsButton" class="text-button" type="button" hidden>加载更多历史</button>
         </section>
       </section>
 
@@ -139,6 +145,14 @@
         <div class="page-heading"><div><p class="eyebrow">REUSABLE WORKFLOWS</p><h1 id="tasksTitle">项目任务</h1><p>将常用流程保存为参数化任务，逐步执行并归档结果。</p></div><button class="button secondary" id="refreshTasksButton" type="button">刷新任务</button></div>
         <div class="task-layout"><section class="panel task-run-panel"><div class="panel-header"><h2>运行任务</h2></div><form id="taskRunForm" class="task-form"><label class="form-field">项目任务<select id="taskSelect"><option value="">选择任务</option></select></label><p class="subtle" id="taskDescription"></p><div id="taskParameters" class="parameter-fields"></div><div id="taskStepsPreview" class="step-list"></div><button class="button primary" id="runTaskButton" type="submit" disabled>运行任务</button></form></section>
         <section class="panel task-manifest-panel"><div class="panel-header"><div><p class="panel-kicker">PROJECT MANIFEST</p><h2>编辑任务清单</h2></div><button class="text-button" id="taskExampleButton" type="button">载入示例</button></div><div class="task-form"><p class="subtle">保存到项目的任务清单。参数在 argv 中以独立参数传入。</p><label class="sr-only" for="taskManifest">任务清单 JSON</label><textarea id="taskManifest" rows="21" spellcheck="false" aria-describedby="taskManifestError"></textarea><p class="form-error" id="taskManifestError" role="alert"></p><div class="button-row"><button class="button primary" id="saveTasksButton" type="button">保存清单</button><span class="subtle" id="tasksLocation"></span></div></div></section></div>
+      </section>
+
+      <section class="view" id="view-automation" aria-labelledby="automationTitle">
+        <div class="page-heading"><div><p class="eyebrow">AUTOMATION</p><h1 id="automationTitle">触发器与密钥</h1><p>在服务运行时自动执行项目任务，集中管理任务需要的密钥引用。</p></div><button id="refreshAutomationButton" class="button secondary" type="button">刷新</button></div>
+        <div class="task-layout">
+          <section class="panel"><div class="panel-header"><h2>任务触发器</h2></div><form id="triggerForm" class="task-form"><label class="form-field">触发器 ID<input id="triggerId" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" placeholder="daily-check"></label><label class="form-field">项目任务<select id="triggerTask" required></select></label><label class="form-field">触发方式<select id="triggerKind"><option value="interval">固定间隔</option><option value="watch">文件变更</option></select></label><label class="form-field">间隔（秒）<input id="triggerInterval" type="number" min="1" value="300"></label><label class="form-field">监视文件（每行一个虚拟路径）<textarea id="triggerPaths" rows="3" placeholder="/workspace/package.json"></textarea></label><label class="form-field">防抖（毫秒）<input id="triggerDebounce" type="number" min="100" max="60000" value="1000"></label><label class="form-field">已有任务运行时<select id="triggerOverlap"><option value="skip">跳过本次</option><option value="queue-one">合并为一次待运行任务</option></select></label><label class="form-field">参数 JSON<textarea id="triggerParameters" rows="3">{}</textarea></label><label class="checkbox-field"><input id="triggerEnabled" type="checkbox" checked>启用触发器</label><button class="button primary" type="submit">保存触发器</button></form><div id="triggerList" class="task-form"></div></section>
+          <section class="panel"><div class="panel-header"><h2>加密密钥库</h2></div><div class="task-form"><p id="vaultStatus" class="subtle"></p><form id="secretForm"><label class="form-field">引用名称<input id="secretReference" required placeholder="deploy-token" autocomplete="off"></label><label class="form-field">密钥值<input id="secretValue" required type="password" autocomplete="new-password"></label><button id="saveSecretButton" class="button primary" type="submit">加密保存</button></form><div id="secretList"></div><hr><h2>执行缓存</h2><p class="subtle">仅对声明了输入和输出文件的独立步骤启用。</p><button id="clearCacheButton" class="button secondary" type="button">清除缓存索引</button></div></section>
+        </div>
       </section>
 
       <section class="view" id="view-runtime" aria-labelledby="runtimeTitle">

@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "tasks": [
+    {
+      "id": "parallel-check",
+      "title": "Parallel checks with recovery and test reports",
+      "workflow": {
+        "maxParallel": 2,
+        "failFast": false,
+        "checkpointEnvKeys": ["BUILD_MODE"],
+        "recoveryInputs": ["/workspace/package.json"],
+        "reports": [{"path": "/workspace/test-results.xml", "format": "junit"}]
+      },
+      "steps": [
+        {"id": "typecheck", "input": {"kind": "argv", "argv": ["npm", "run", "typecheck"]}, "statePolicy": "isolated"},
+        {"id": "tests", "input": {"kind": "argv", "argv": ["node", "test-runner.js"]}, "statePolicy": "isolated", "retry": {"maxAttempts": 2, "backoffMs": 500}},
+        {"id": "summarize", "input": {"kind": "argv", "argv": ["node", "summarize.js"]}, "dependsOn": ["typecheck", "tests"], "when": "always", "statePolicy": "isolated"}
+      ]
+    },
+    {
+      "id": "incremental-build",
+      "steps": [
+        {
+          "id": "build",
+          "input": {"kind": "argv", "argv": ["node", "build.js"]},
+          "statePolicy": "isolated",
+          "cache": {"inputs": ["/workspace/build.js", "/workspace/source.txt"], "outputs": ["/workspace/dist.txt"]}
+        }
+      ],
+      "artifacts": ["/workspace/dist.txt"]
+    }
+  ]
+}

@@ -62,6 +62,12 @@ export * from "./core/checkpoints.js";
 export * from "./core/diagnostics.js";
 export * from "./core/secrets.js";
 export * from "./core/approvals.js";
+export * from "./core/secret-store.js";
+export * from "./core/redaction.js";
+export * from "./core/workflow.js";
+export * from "./core/test-reports.js";
+export * from "./core/triggers.js";
+export * from "./plugins/release.js";
 // 可独立启动的远程 HTTP/JSON 适配器；不引用 GUI 或插件市场实现。
 export * from "./http/server.js";
 // 独立静态 GUI 服务；只接收 API URL，不引用控制服务或插件实现。

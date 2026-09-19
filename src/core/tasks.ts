@@ -2,6 +2,7 @@ import { join, posix } from "node:path";
 import { PosixLoomError } from "./errors.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
 import { normalizeEnv, validateStatePatch } from "./env.js";
+import { expandCleanupDependencies, parseCache, parseCondition, parseWorkflow, type WorkflowOptions } from "./workflow.js";
 import { normalizeVirtual } from "./path.js";
 import { inFileLane, plainDirectory, readBoundedJson, writeAtomicJson } from "./state-files.js";
 import type { JobStep, RetryPolicy } from "./jobs.js";
@@ -9,9 +10,9 @@ import type { PosixLoomService } from "./service.js";
 
 export const TASK_LIMITS = Object.freeze({ maxTasks: 128, maxSteps: 64, maxParameters: 32, maxArtifacts: 64, maxFileBytes: 1024 * 1024, maxValueBytes: 32768 });
 export interface TaskParameter { type: "string" | "enum"; default?: string; required?: boolean; values?: string[] }
-export interface TaskDefinition { id: string; title?: string; parameters?: Record<string, TaskParameter>; steps: JobStep[]; artifacts?: string[] }
+export interface TaskDefinition { id: string; title?: string; parameters?: Record<string, TaskParameter>; steps: JobStep[]; artifacts?: string[]; workflow?: WorkflowOptions }
 export interface TaskManifest { schemaVersion: 1; tasks: TaskDefinition[] }
-export interface ResolvedProjectTask { label: string; steps: JobStep[]; artifacts: string[] }
+export interface ResolvedProjectTask { taskId: string; label: string; steps: JobStep[]; artifacts: string[]; workflow?: WorkflowOptions }
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const parameterName = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -97,7 +98,7 @@ function checkInterpreterArguments(argv: string[]): void {
 
 export function parseTaskDefinition(value: unknown): TaskDefinition {
   if (!isRecord(value)) return invalid("Task must be an object");
-  keys(value, ["id", "title", "parameters", "steps", "artifacts"]);
+  keys(value, ["id", "title", "parameters", "steps", "artifacts", "workflow"]);
   if (typeof value.id !== "string" || !identifier.test(value.id)) return invalid("Task id must contain 1 to 64 safe identifier characters");
   const title = value.title === undefined ? undefined : textValue(value.title, "title", 256);
   const parameters: Record<string, TaskParameter> = Object.create(null);
@@ -122,7 +123,7 @@ export function parseTaskDefinition(value: unknown): TaskDefinition {
   const ids = new Set<string>();
   const steps = value.steps.map((entry): JobStep => {
     if (!isRecord(entry)) return invalid("Task step must be an object");
-    keys(entry, ["id", "input", "cwd", "envDelta", "secretRefs", "timeoutMs", "statePolicy", "dependsOn", "retry"]);
+    keys(entry, ["id", "input", "cwd", "envDelta", "secretRefs", "timeoutMs", "statePolicy", "dependsOn", "retry", "when", "cache"]);
     if (typeof entry.id !== "string" || !identifier.test(entry.id) || ids.has(entry.id)) return invalid("Step ids must be valid and unique");
     ids.add(entry.id);
     if (!isRecord(entry.input)) return invalid("Task step requires input");
@@ -158,8 +159,15 @@ export function parseTaskDefinition(value: unknown): TaskDefinition {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== "string") return invalid("secretRefs requires valid environment names and references");
       return [key, checkSecretReference(value, parameters)];
     })) : undefined;
-    return { id: entry.id, input: parsed.input, ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }), ...(parsed.envDelta ? { envDelta: parsed.envDelta } : {}), ...(secretRefs ? { secretRefs } : {}), ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }), ...(parsed.statePolicy ? { statePolicy: parsed.statePolicy } : {}), ...(dependsOn ? { dependsOn: [...new Set(dependsOn as string[])] } : {}), ...(retry ? { retry } : {}) };
+    return { id: entry.id, input: parsed.input, ...(entry.when === undefined ? {} : { when: parseCondition(entry.when) }), ...(entry.cache === undefined ? {} : { cache: parseCache(entry.cache) }), ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }), ...(parsed.envDelta ? { envDelta: parsed.envDelta } : {}), ...(secretRefs ? { secretRefs } : {}), ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }), ...(parsed.statePolicy ? { statePolicy: parsed.statePolicy } : {}), ...(dependsOn ? { dependsOn: [...new Set(dependsOn as string[])] } : {}), ...(retry ? { retry } : {}) };
   });
+  const workflow = value.workflow === undefined ? undefined : parseWorkflow(value.workflow);
+  for (const step of steps) {
+    const isolated = step.statePolicy === "isolated" || Object.keys(step.secretRefs ?? {}).length > 0;
+    if ((workflow?.maxParallel ?? 1) > 1 && !isolated) invalid("Parallel workflows require isolated steps");
+    if (step.cache && (!isolated || Object.keys(step.secretRefs ?? {}).length > 0)) invalid("Cached steps require isolated state and cannot use secret references");
+  }
+  expandCleanupDependencies(steps);
   const stepIds = new Set(steps.map((step) => step.id));
   for (const step of steps) for (const dependency of step.dependsOn ?? []) if (!stepIds.has(dependency)) return invalid(`Unknown step dependency: ${dependency}`);
   const visiting = new Set<string>(), visited = new Set<string>();
@@ -176,7 +184,7 @@ export function parseTaskDefinition(value: unknown): TaskDefinition {
     if (!Array.isArray(value.artifacts) || value.artifacts.length > TASK_LIMITS.maxArtifacts) return invalid("Task artifacts require at most 64 paths");
     artifacts = value.artifacts.map((item) => { const path = textValue(item, "artifact"); checkTemplates(path, parameters); virtualPath(path); return path; });
   }
-  return { id: value.id, ...(title === undefined ? {} : { title }), ...(value.parameters === undefined ? {} : { parameters }), steps, ...(artifacts === undefined ? {} : { artifacts }) };
+  return { id: value.id, ...(workflow === undefined ? {} : { workflow }), ...(title === undefined ? {} : { title }), ...(value.parameters === undefined ? {} : { parameters }), steps, ...(artifacts === undefined ? {} : { artifacts }) };
 }
 
 export function parseTaskManifest(value: unknown): TaskManifest {
@@ -266,5 +274,5 @@ export function resolveTaskDefinition(definition: TaskDefinition, supplied: unkn
     return resolved;
   });
   const artifacts = (definition.artifacts ?? []).map((path) => { const resolved = substitute(path); textValue(resolved, "artifact"); virtualPath(resolved); return resolved; });
-  return { label: definition.title || definition.id, steps, artifacts };
+  return { taskId: definition.id, label: definition.title || definition.id, steps, artifacts, ...(definition.workflow ? { workflow: definition.workflow } : {}) };
 }

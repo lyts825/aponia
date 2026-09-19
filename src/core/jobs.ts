@@ -7,7 +7,13 @@ import { TextDecoder } from "node:util";
 import { PosixLoomError, asPosixLoomError } from "./errors.js";
 import { acquireFileLock } from "./file-lock.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
-import { EnvironmentSecretProvider, resolveSecretRefs, type SecretProvider } from "./secrets.js";
+import { resolveSecretRefs, type SecretProvider } from "./secrets.js";
+import { RuntimeSecretProvider } from "./secret-store.js";
+import { SecretRedactor, redactBytes } from "./redaction.js";
+import { canonicalEnvKey, isSensitiveEnvKey, initialSessionEnv, envMutationClass } from "./env.js";
+import { expandCleanupDependencies, parseCache, parseCondition, parseWorkflow, type StepCache, type StepCondition, type WorkflowOptions } from "./workflow.js";
+import { parseTestReport, type TestReport } from "./test-reports.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { isHostPathInside, normalizeVirtual, physicalCheck } from "./path.js";
 import { PolicyGate } from "./policy.js";
 import { InteractiveProcessController, validateTerminalSize } from "./process.js";
@@ -24,6 +30,8 @@ export interface JobStep {
   timeoutMs?: number;
   dependsOn?: string[];
   retry?: RetryPolicy;
+  when?: StepCondition;
+  cache?: StepCache;
 }
 export interface RetryPolicy { maxAttempts: number; backoffMs?: number; maxBackoffMs?: number }
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
@@ -42,6 +50,9 @@ export interface JobStepRecord extends JobStep {
   stdoutBytes?: number;
   stderrBytes?: number;
   attempts?: number;
+  cacheKey?: string;
+  cacheOutputs?: Record<string, string>;
+  cacheHit?: string;
 }
 export interface JobArtifact {
   artifactId: string;
@@ -70,7 +81,15 @@ export interface JobRecord {
   logBytes: number;
   nextSequence: number;
   resumedFrom?: string;
+  taskId?: string;
+  workflow?: WorkflowOptions;
+  checkpoint?: JobCheckpoint;
+  reports?: TestReport[];
+  reportErrors?: Array<{ path: string; error: JobError }>;
 }
+export interface JobCheckpoint { cwd: string; exportedEnv: Record<string, string>; snapshotId: string; workspace: string; inputs: Record<string, string>; capturedAt: string }
+export interface JobQuery { sessionId?: string; taskId?: string; q?: string; status?: string; from?: string; to?: string; cursor?: string; limit?: number }
+export interface ResumeOptions { sessionId?: string; acceptChanges?: boolean }
 export interface SubmitJobOptions {
   sessionId: string;
   label?: string;
@@ -80,6 +99,8 @@ export interface SubmitJobOptions {
   terminal?: TerminalSize;
   clientId?: string;
   resumedFrom?: string;
+  taskId?: string;
+  workflow?: WorkflowOptions;
 }
 export interface JobManagerOptions {
   directory?: string;
@@ -209,7 +230,7 @@ export class JobManager {
     this.storeKey = process.platform === "win32" ? this.directory.toLowerCase() : this.directory;
     const policy = service.runtime.config.runtime.policy;
     this.policy = new PolicyGate(policy.defaultProfile, policy.profiles[policy.defaultProfile], service.runtime.mountTable, service.runtime.snapshot);
-    this.secretProvider = options.secretProvider ?? new EnvironmentSecretProvider();
+    this.secretProvider = options.secretProvider ?? new RuntimeSecretProvider(service.runtime.config.dataRoot);
   }
 
   static async create(service: PosixLoomService, options: JobManagerOptions = {}): Promise<JobManager> {
@@ -426,6 +447,8 @@ export class JobManager {
     this.ensureOpen();
     if (!isRecord(options) || typeof options.sessionId !== "string" || !Array.isArray(options.steps) || !options.steps.length || options.steps.length > 128) fail("JOB_REQUEST_INVALID", "A job requires a session and between 1 and 128 steps");
     if (options.label !== undefined && (typeof options.label !== "string" || options.label.includes("\0") || Buffer.byteLength(options.label) > 1024)) fail("JOB_REQUEST_INVALID", "Job label must be a NUL-free string of at most 1024 bytes");
+    const workflow = parseWorkflow(options.workflow);
+    if (options.taskId !== undefined && (typeof options.taskId !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(options.taskId))) fail("JOB_REQUEST_INVALID", "Invalid task id");
     const ids = new Set<string>();
     const steps = options.steps.map((step): JobStepRecord => {
       if (!isRecord(step) || typeof step.id !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(step.id) || ids.has(step.id)) fail("JOB_REQUEST_INVALID", "Step ids must be unique identifiers of at most 128 characters");
@@ -445,9 +468,17 @@ export class JobManager {
         timeoutMs: parsed.timeoutMs,
         dependsOn: dependsOn ? [...new Set(dependsOn as string[])] : undefined,
         retry: retry ? { maxAttempts: retry.maxAttempts as number, backoffMs: retry.backoffMs as number | undefined, maxBackoffMs: retry.maxBackoffMs as number | undefined } : undefined,
+        when: parseCondition(step.when),
+        cache: parseCache(step.cache),
         status: "pending",
       };
     });
+    for (const step of steps) {
+      if ((workflow.maxParallel ?? 1) > 1 && step.statePolicy !== "isolated") fail("WORKFLOW_INVALID", "Parallel workflows require isolated steps");
+      if (step.cache && (step.statePolicy !== "isolated" || Object.keys(step.secretRefs ?? {}).length)) fail("WORKFLOW_INVALID", "Cached steps require isolated state and cannot use secret references");
+      for (const path of [...(step.cache?.inputs ?? []), ...(step.cache?.outputs ?? [])]) this.validateArtifactPath(path, false);
+    }
+    expandCleanupDependencies(steps);
     const stepIds = new Set(steps.map((step) => step.id));
     for (const step of steps) for (const dependency of step.dependsOn ?? []) if (!stepIds.has(dependency)) fail("JOB_REQUEST_INVALID", `Unknown step dependency: ${dependency}`);
     // Validate that the dependency graph is acyclic before anything is persisted.
@@ -462,7 +493,7 @@ export class JobManager {
     for (const step of steps) visit(step.id);
     if (options.terminal) { validateTerminalSize(options.terminal); if (steps.length !== 1) fail("JOB_REQUEST_INVALID", "Terminal jobs require exactly one step"); }
     if (options.artifacts !== undefined && (!Array.isArray(options.artifacts) || options.artifacts.length > 64)) fail("JOB_REQUEST_INVALID", "A job accepts at most 64 explicit artifact paths");
-    const artifacts = [...new Set(options.artifacts ?? [])];
+    const artifacts = [...new Set([...(options.artifacts ?? []), ...(workflow.reports ?? []).map((report) => report.path)])];
     for (const path of artifacts) this.validateArtifactPath(path, false);
     this.service.sessionSnapshot(options.sessionId);
     this.prune();
@@ -473,9 +504,9 @@ export class JobManager {
       .sort((a, b) => a.record.updatedAt.localeCompare(b.record.updatedAt)).slice(0, evictionCount);
     if (evictions.length < evictionCount) fail("JOB_LIMIT_REACHED", "All retained job slots are active");
     const created = now();
-    const record: JobRecord = { jobId: randomUUID(), sessionId: options.sessionId, label: options.label ?? "Untitled job", status: "queued", createdAt: created, updatedAt: created, steps, artifacts: [], artifactPaths: artifacts, terminal: options.terminal ? { ...options.terminal } : undefined, truncated: false, logBytes: 0, nextSequence: 0, resumedFrom: options.resumedFrom };
+    const record: JobRecord = { jobId: randomUUID(), sessionId: options.sessionId, label: options.label ?? "Untitled job", status: "queued", createdAt: created, updatedAt: created, steps, artifacts: [], artifactPaths: artifacts, terminal: options.terminal ? { ...options.terminal } : undefined, truncated: false, logBytes: 0, nextSequence: 0, resumedFrom: options.resumedFrom, taskId: options.taskId, workflow, checkpoint: this.checkpoint(options.sessionId, workflow) };
     const metadataBytes = Buffer.byteLength(JSON.stringify(record));
-    const reserve = 4096 + steps.length * 2048 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
+    const reserve = 4096 + (workflow.reports?.length ?? 0) * 64 * 1024 + steps.length * 2048 + steps.filter((step) => step.cache).length * 16384 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
     const reclaimedBytes = evictions.reduce((bytes, job) => bytes + job.diskBytes + job.reserve, 0);
     if (metadataBytes + reserve > MAX_METADATA_BYTES || this.totalBytes - reclaimedBytes + metadataBytes + reserve > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Insufficient space to retain this job and its final result");
     const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map() };
@@ -508,6 +539,152 @@ export class JobManager {
     return submitted;
   }
 
+  /** File content fingerprints are bounded and refuse links, even for cache lookups. */
+  fingerprintFiles(paths: string[]): Record<string, string> {
+    const result: Record<string, string> = Object.create(null);
+    let total = 0;
+    for (const path of paths) {
+      const host = this.validateArtifactPath(path, false);
+      if (!existsSync(host)) { result[path] = "missing"; continue; }
+      const fd = secureFile(host);
+      try {
+        const before = fstatSync(fd);
+        if ((total += before.size) > 128 * 1024 * 1024) fail("WORKFLOW_INPUT_LIMIT", "Declared input/output files exceed 128 MiB");
+        const hash = createHash("sha256"), chunk = Buffer.alloc(64 * 1024);
+        let bytes: number;
+        while ((bytes = readSync(fd, chunk, 0, chunk.length, null))) hash.update(chunk.subarray(0, bytes));
+        const after = fstatSync(fd);
+        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) fail("WORKFLOW_INPUT_CHANGED", "A declared file changed while hashing");
+        result[path] = hash.digest("hex");
+      } finally { closeSync(fd); }
+    }
+    return result;
+  }
+  private checkpoint(sessionId: string, workflow: WorkflowOptions): JobCheckpoint {
+    const state = this.service.sessionSnapshot(sessionId);
+    const env: Record<string, string> = Object.create(null);
+    for (const name of workflow.checkpointEnvKeys ?? []) {
+      const key = canonicalEnvKey(name), value = state.exportedEnv[key];
+      if (value !== undefined) env[key] = value;
+    }
+    return { cwd: state.cwd, exportedEnv: env, snapshotId: this.service.runtime.snapshot.snapshotId, workspace: realpathSync(this.service.runtime.config.runtime.runtime.workspace), inputs: this.fingerprintFiles(workflow.recoveryInputs ?? []), capturedAt: now() };
+  }
+  private cacheKey(record: JobRecord, step: JobStepRecord): string | undefined {
+    if (!step.cache) return undefined;
+    const state = this.service.sessionSnapshot(record.sessionId);
+    const inputs = this.fingerprintFiles(step.cache.inputs);
+    if (Object.values(inputs).includes("missing")) return undefined;
+    return createHash("sha256").update(JSON.stringify({ input: step.input, cwd: step.cwd ?? state.cwd, env: Object.entries({ ...state.exportedEnv, ...step.envDelta }).sort(([a], [b]) => a.localeCompare(b)), runtime: this.service.runtime.snapshot.snapshotId, workspace: record.checkpoint?.workspace, cache: step.cache, inputs })).digest("hex");
+  }
+  private async executeStep(job: StoredJob, step: JobStepRecord, clientId?: string): Promise<void> {
+    const record = job.record, signal = job.abort!.signal;
+    step.startedAt = now();
+    const key = this.cacheKey(record, step);
+    if (key) {
+      const outputs = this.fingerprintFiles(step.cache!.outputs);
+      const hit = [...this.jobs.values()].find((other) => other !== job && terminal(other.record.status) && other.record.steps.some((candidate) => candidate.status === "completed" && candidate.cacheKey === key && JSON.stringify(candidate.cacheOutputs) === JSON.stringify(outputs) && !Object.values(outputs).includes("missing")));
+      if (hit) {
+        step.cacheKey = key; step.cacheOutputs = outputs; step.cacheHit = hit.record.jobId;
+        step.status = "completed"; step.completedAt = now(); step.attempts = 0;
+        this.append(job, { type: "step", stepId: step.id, status: "cached" });
+        this.persist(job); return;
+      }
+    }
+    const maxAttempts = step.retry?.maxAttempts ?? 1;
+    for (let attempt = 1; attempt <= maxAttempts && !signal.aborted; attempt++) {
+      step.status = "running"; step.attempts = attempt; step.error = undefined;
+      record.updatedAt = now();
+      this.append(job, { type: "step", stepId: step.id, status: "running", attempt }); this.persist(job);
+      let secrets: string[] = [];
+      const output = (stream: "stdout" | "stderr", data: Buffer): void => {
+        if (record.error) return;
+        try {
+          for (let offset = 0; offset < data.length; offset += 64 * 1024) this.append(job, { type: "output", stepId: step.id, stream, dataBase64: data.subarray(offset, offset + 64 * 1024).toString("base64") });
+        } catch (error) { record.error = jobError(error); record.truncated = true; job.abort!.abort(); }
+      };
+      let redactors: Record<"stdout" | "stderr", SecretRedactor> | undefined;
+      try {
+        const secretEnv = await resolveSecretRefs(step.secretRefs, this.secretProvider);
+        secrets = [...Object.values(secretEnv), ...Object.entries(step.envDelta ?? {}).filter(([key, value]) => isSensitiveEnvKey(key) && value !== null).map(([, value]) => value!)];
+        redactors = { stdout: new SecretRedactor(secrets), stderr: new SecretRedactor(secrets) };
+        const completion = await this.service.execute({ ...step.input, sessionId: record.sessionId, clientId, cwd: step.cwd, envDelta: { ...step.envDelta, ...secretEnv }, statePolicy: Object.keys(secretEnv).length ? "isolated" : step.statePolicy, timeoutMs: step.timeoutMs, terminal: record.terminal, interactive: job.interactive, signal }, {
+          onStarted: (preview) => {
+            step.planId = preview.planId; step.commandId = preview.commandId;
+            step.preview = { snapshotId: preview.snapshotId, mode: preview.mode, backend: preview.backend, commandKind: preview.commandKind, timeoutMs: preview.timeoutMs, statePolicy: preview.statePolicy, policyProfile: preview.policyProfile, checks: { ...preview.checks } };
+            this.persist(job);
+          },
+          onOutput: (event) => output(event.stream, redactors![event.stream].write(event.data)),
+        });
+        step.outcome = completion.command;
+        step.state = JSON.parse(JSON.stringify(completion.state, (_key, value: unknown) => typeof value === "bigint" ? value.toString() : typeof value === "string" ? redactBytes(Buffer.from(value), secrets).toString("utf8") : value));
+        step.planId = completion.planId; step.stdoutBytes = completion.stdoutBytes; step.stderrBytes = completion.stderrBytes;
+        if (record.error) { step.error = record.error; step.status = "failed"; }
+        else if (completion.command.kind === "cancelled") { step.status = "cancelled"; job.abort!.abort(); }
+        else if (completion.command.kind === "exited" && completion.command.exitCode === 0 && completion.state.kind !== "rejected" && completion.state.kind !== "protocol-failed") step.status = "completed";
+        else { step.status = "failed"; step.error = { code: "JOB_STEP_FAILED", message: "Command did not complete successfully" }; }
+      } catch (error) {
+        const parsed = jobError(error);
+        step.error = { code: parsed.code, message: redactBytes(Buffer.from(parsed.message), secrets).toString("utf8") };
+        step.status = "failed";
+      } finally {
+        if (redactors) for (const stream of ["stdout", "stderr"] as const) output(stream, redactors[stream].finish());
+      }
+      step.completedAt = record.updatedAt = now();
+      if (step.status === "completed") {
+        // Only cache an execution when its declared inputs stayed unchanged.
+        if (key && this.cacheKey(record, step) === key) {
+          const outputs = this.fingerprintFiles(step.cache!.outputs);
+          if (!Object.values(outputs).includes("missing")) { step.cacheKey = key; step.cacheOutputs = outputs; }
+        }
+        record.checkpoint = this.checkpoint(record.sessionId, record.workflow ?? {});
+      }
+      this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, outcome: step.outcome, error: step.error }, true); this.persist(job);
+      if (step.status === "completed" || signal.aborted) return;
+      if (attempt < maxAttempts) {
+        this.append(job, { type: "step", stepId: step.id, status: "retrying", attempt }); this.persist(job);
+        await delay(Math.min(step.retry?.maxBackoffMs ?? 30000, (step.retry?.backoffMs ?? 250) * 2 ** (attempt - 1)), undefined, { signal }).catch((error) => { if (error.name !== "AbortError") throw error; });
+      }
+    }
+  }
+  private async schedule(job: StoredJob, clientId?: string): Promise<void> {
+    const record = job.record, active = new Map<string, Promise<void>>();
+    const pending = new Set(record.steps.map((step) => step.id));
+    const maximum = record.workflow?.maxParallel ?? 1;
+    let fatal: unknown;
+    const settled = (step: JobStepRecord) => !["pending", "running"].includes(step.status) && !active.has(step.id);
+    while ((pending.size || active.size) && !job.abort!.signal.aborted) {
+      for (const step of record.steps) {
+        if (!pending.has(step.id) || active.size >= maximum) continue;
+        const dependencies = (step.dependsOn ?? []).map((id) => record.steps.find((candidate) => candidate.id === id)!);
+        if (!dependencies.every(settled)) continue;
+        const failed = dependencies.some((dependency) => dependency.status !== "completed");
+        const anyFailed = record.steps.some((candidate) => candidate.status === "failed" && settled(candidate));
+        const condition = step.when ?? "success";
+        const run = condition === "always" || (condition === "failure" ? (dependencies.length ? failed : anyFailed) : !failed && !(anyFailed && record.workflow?.failFast !== false));
+        pending.delete(step.id);
+        if (!run) {
+          step.status = "skipped"; step.completedAt = now();
+          this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true); this.persist(job); continue;
+        }
+        const execution = this.executeStep(job, step, clientId).catch((error) => { fatal ??= error; job.abort!.abort(); }).finally(() => active.delete(step.id));
+        active.set(step.id, execution);
+      }
+      if (active.size) await Promise.race(active.values());
+      else if (pending.size) fail("WORKFLOW_INVALID", "Workflow cannot make progress");
+    }
+    await Promise.all(active.values());
+    if (fatal) throw fatal;
+  }
+  private async collectReports(job: StoredJob): Promise<void> {
+    for (const declaration of job.record.workflow?.reports ?? []) {
+      try {
+        const artifact = job.record.artifacts.find((item) => item.virtualPath === declaration.path);
+        if (!artifact || artifact.size > 1024 * 1024) fail("TEST_REPORT_INVALID", "Report is absent or exceeds 1 MiB");
+        const chunk = await this.readArtifact(job.record.jobId, artifact.artifactId, 0, 1024 * 1024);
+        (job.record.reports ??= []).push(parseTestReport(chunk.data, declaration.format, declaration.path));
+      } catch (error) { (job.record.reportErrors ??= []).push({ path: declaration.path, error: jobError(error) }); }
+    }
+  }
   private async run(job: StoredJob, clientId?: string): Promise<JobRecord> {
     const record = job.record;
     let executionFailed = false;
@@ -518,104 +695,11 @@ export class JobManager {
         record.updatedAt = now();
         this.append(job, { type: "started", status: "running" });
         this.persist(job);
-        const pending = new Set(record.steps.filter((step) => step.status === "pending").map((step) => step.id));
-        while (pending.size) {
-          if (job.abort!.signal.aborted) { record.status = record.error ? "failed" : "cancelled"; break; }
-          const step = record.steps.find((candidate) => pending.has(candidate.id) && (candidate.dependsOn ?? []).every((dependency) => {
-            const dependencyStep = record.steps.find((candidateStep) => candidateStep.id === dependency);
-            return dependencyStep?.status === "completed" || dependencyStep?.status === "failed" || dependencyStep?.status === "cancelled" || dependencyStep?.status === "skipped";
-          }));
-          if (!step) {
-            for (const skipped of record.steps.filter((candidate) => pending.has(candidate.id))) {
-              skipped.status = "skipped";
-              skipped.error = { code: "JOB_DEPENDENCY_BLOCKED", message: "A dependency did not complete successfully" };
-              pending.delete(skipped.id);
-              this.append(job, { type: "step", stepId: skipped.id, status: "skipped" }, true);
-            }
-            executionFailed = true;
-            break;
-          }
-          const blocked = (step.dependsOn ?? []).some((dependency) => record.steps.find((candidate) => candidate.id === dependency)?.status !== "completed");
-          if (blocked) {
-            step.status = "skipped";
-            step.error = { code: "JOB_DEPENDENCY_BLOCKED", message: "A dependency did not complete successfully" };
-            pending.delete(step.id);
-            executionFailed = true;
-            this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true);
-            this.persist(job);
-            continue;
-          }
-          let completed = false;
-          const maxAttempts = step.retry?.maxAttempts ?? 1;
-          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-            if (job.abort!.signal.aborted) break;
-            step.status = "running";
-            step.attempts = attempt;
-            step.startedAt = record.updatedAt = now();
-            this.append(job, { type: "step", stepId: step.id, status: "running", attempt });
-            this.persist(job);
-            try {
-              const secretEnv = await resolveSecretRefs(step.secretRefs, this.secretProvider);
-              const envDelta = { ...(step.envDelta ?? {}), ...secretEnv };
-              // Secret values must never be committed into a session snapshot.
-              const statePolicy = step.secretRefs && Object.keys(step.secretRefs).length ? "isolated" : step.statePolicy;
-              const completion = await this.service.execute({ ...step.input, sessionId: record.sessionId, clientId, cwd: step.cwd, envDelta, statePolicy, timeoutMs: step.timeoutMs, terminal: record.terminal, interactive: job.interactive, signal: job.abort!.signal }, {
-                onStarted: (preview) => {
-                  step.planId = preview.planId;
-                  step.commandId = preview.commandId;
-                  step.preview = { snapshotId: preview.snapshotId, mode: preview.mode, backend: preview.backend, commandKind: preview.commandKind, timeoutMs: preview.timeoutMs, statePolicy: preview.statePolicy, policyProfile: preview.policyProfile, checks: { ...preview.checks } };
-                  this.persist(job);
-                },
-                onOutput: (event) => {
-                  if (record.error) return;
-                  try {
-                    for (let offset = 0; offset < event.data.length; offset += 64 * 1024) this.append(job, { type: "output", stepId: step.id, stream: event.stream, dataBase64: event.data.subarray(offset, offset + 64 * 1024).toString("base64") });
-                  }
-                  catch (error) { record.error = jobError(error); record.truncated = true; job.abort!.abort(); }
-                },
-              });
-              step.outcome = completion.command;
-              step.state = JSON.parse(JSON.stringify(completion.state, (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value));
-              step.planId = completion.planId;
-              step.stdoutBytes = completion.stdoutBytes;
-              step.stderrBytes = completion.stderrBytes;
-              if (record.error) { step.error = record.error; step.status = "failed"; }
-              else if (completion.command.kind === "cancelled") step.status = "cancelled";
-              else if (completion.command.kind === "exited" && completion.command.exitCode === 0 && completion.state.kind !== "rejected" && completion.state.kind !== "protocol-failed") step.status = "completed";
-              else step.status = "failed";
-              step.completedAt = record.updatedAt = now();
-              if (step.status === "completed") completed = true;
-              else if (step.status !== "cancelled" && !record.error) step.error = { code: "JOB_STEP_FAILED", message: "Command did not complete successfully" };
-              this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, outcome: step.outcome }, true);
-              this.persist(job);
-            } catch (error) {
-              step.error = jobError(error);
-              step.status = "failed";
-              step.completedAt = now();
-              this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, error: step.error }, true);
-              this.persist(job);
-            }
-            if (completed || step.status === "cancelled" || job.abort!.signal.aborted) break;
-            if (attempt < maxAttempts) {
-              const base = step.retry?.backoffMs ?? 250;
-              const maximum = step.retry?.maxBackoffMs ?? 30_000;
-              const delay = Math.min(maximum, base * (2 ** (attempt - 1)));
-              this.append(job, { type: "step", stepId: step.id, status: "retrying", attempt });
-              this.persist(job);
-              await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, delay);
-                job.abort!.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-              });
-            }
-          }
-          pending.delete(step.id);
-          if (!completed) {
-            if (!record.error && step.error?.code !== "JOB_STEP_FAILED") record.error = step.error;
-            if (record.error?.code === "JOB_CANCELLED" || (!record.error && (step.status === "cancelled" || job.abort!.signal.aborted))) record.status = "cancelled";
-            else executionFailed = true;
-            break;
-          }
-        }
+        await this.schedule(job, clientId);
+        executionFailed = record.steps.some((step) => step.status === "failed" || step.status === "interrupted");
+        const infrastructure = record.steps.find((step) => step.error && step.error.code !== "JOB_STEP_FAILED" && step.status === "failed");
+        record.error ??= infrastructure?.error;
+        if (job.abort!.signal.aborted) record.status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled";
         if (record.status === "running") {
           for (const path of record.artifactPaths) {
             if (job.abort!.signal.aborted) { record.status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled"; break; }
@@ -626,6 +710,7 @@ export class JobManager {
               record.artifactErrors.push({ virtualPath: path.slice(0, 1024), error: jobError(error) });
             }
           }
+          await this.collectReports(job);
           if (record.status === "running") record.status = job.abort!.signal.aborted ? (record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled") : executionFailed ? "failed" : "completed";
         }
       }
@@ -724,13 +809,27 @@ export class JobManager {
   }
   async wait(id: string): Promise<JobRecord> { this.ensureOpen(); const job = this.require(id); return clone(job.done ? await job.done : job.record); }
   /** Create a new job that starts at the first incomplete step of a terminal job. */
-  async resume(id: string, clientId?: string): Promise<JobRecord> {
+  recovery(id: string): { checkpoint?: JobCheckpoint; changes: string[]; incomplete: string[] } {
+    const record = this.get(id), checkpoint = record.checkpoint, changes: string[] = [];
+    if (!checkpoint) changes.push("checkpoint-unavailable");
+    else {
+      if (checkpoint.snapshotId !== this.service.runtime.snapshot.snapshotId) changes.push("runtime");
+      if (checkpoint.workspace !== realpathSync(this.service.runtime.config.runtime.runtime.workspace)) changes.push("workspace");
+      const current = this.fingerprintFiles(Object.keys(checkpoint.inputs));
+      for (const [path, hash] of Object.entries(checkpoint.inputs)) if (current[path] !== hash) changes.push(path);
+    }
+    return { checkpoint: checkpoint ? { ...checkpoint, exportedEnv: Object.fromEntries(Object.keys(checkpoint.exportedEnv).map((key) => [key, "[SAVED]"])) } : undefined, changes, incomplete: record.steps.filter((step) => step.status !== "completed").map((step) => step.id) };
+  }
+  async resume(id: string, clientId?: string, options: ResumeOptions = {}): Promise<JobRecord> {
     this.ensureOpen();
     const source = this.require(id);
     if (!terminal(source.record.status)) fail("JOB_NOT_TERMINAL", "Only a finished or interrupted job can be resumed");
     const included = source.record.steps.filter((step) => step.status !== "completed").map((step) => step.id);
     if (!included.length) fail("JOB_ALREADY_COMPLETED", "The job has no incomplete steps to resume");
     const includedSet = new Set(included);
+    if (!isRecord(options) || Object.keys(options).some((key) => !["sessionId", "acceptChanges"].includes(key)) || (options.acceptChanges !== undefined && typeof options.acceptChanges !== "boolean") || (options.sessionId !== undefined && typeof options.sessionId !== "string")) fail("JOB_REQUEST_INVALID", "Invalid resume options");
+    const recovery = this.recovery(id);
+    if (recovery.changes.length && !options.acceptChanges) throw new PosixLoomError("JOB_RECOVERY_CHANGED", "Review recovery changes and resubmit with acceptChanges: true", { changes: recovery.changes });
     const steps: JobStep[] = source.record.steps.filter((step) => includedSet.has(step.id)).map((step) => ({
       id: step.id,
       input: step.input,
@@ -740,9 +839,73 @@ export class JobManager {
       statePolicy: step.statePolicy,
       timeoutMs: step.timeoutMs,
       retry: step.retry,
+      when: step.when,
+      cache: step.cache,
       dependsOn: (step.dependsOn ?? []).filter((dependency) => includedSet.has(dependency)),
     }));
-    return this.submit({ sessionId: source.record.sessionId, label: `${source.record.label} (resumed)`, steps, artifacts: source.record.artifactPaths, terminal: source.record.terminal, clientId, resumedFrom: id });
+    const checkpoint = source.record.checkpoint;
+    const sessionId = options.sessionId ?? this.service.createSession(checkpoint?.cwd, checkpoint ? { ...Object.fromEntries(Object.entries(initialSessionEnv()).filter(([key]) => key === "PATH" || envMutationClass(key) === "user-mutable")), ...checkpoint.exportedEnv } : undefined);
+    try {
+      return await this.submit({ sessionId, label: source.record.label + " (resumed)", steps, artifacts: source.record.artifactPaths, terminal: source.record.terminal, clientId, resumedFrom: id, taskId: source.record.taskId, workflow: source.record.workflow });
+    } catch (error) { if (!options.sessionId) this.service.sessions.close(sessionId); throw error; }
+  }
+  query(query: JobQuery = {}): { jobs: JobRecord[]; nextCursor?: string; total: number } {
+    const limit = query.limit ?? 50;
+    safeInteger(limit, 1, 200, "limit");
+    if (query.q !== undefined && (typeof query.q !== "string" || query.q.length > 256)) fail("JOB_QUERY_INVALID", "Search text exceeds 256 characters");
+    if (query.status && !["queued", "running", "completed", "failed", "cancelled", "interrupted"].includes(query.status)) fail("JOB_QUERY_INVALID", "Invalid job status");
+    for (const value of [query.from, query.to]) if (value !== undefined && !Number.isFinite(Date.parse(value))) fail("JOB_QUERY_INVALID", "Invalid date filter");
+    const q = query.q?.toLowerCase();
+    const matches = this.list(query.sessionId).filter((job) => (!query.taskId || job.taskId === query.taskId) && (!query.status || job.status === query.status) && (!q || [job.jobId, job.label, job.taskId ?? "", ...job.steps.map((step) => step.id)].some((value) => value.toLowerCase().includes(q))) && (!query.from || Date.parse(job.createdAt) >= Date.parse(query.from)) && (!query.to || Date.parse(job.createdAt) <= Date.parse(query.to))).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.jobId.localeCompare(a.jobId));
+    let start = 0;
+    if (query.cursor) {
+      const decoded = Buffer.from(query.cursor, "base64url").toString("utf8"), separator = decoded.indexOf("|");
+      if (separator < 0 || !UUID.test(decoded.slice(separator + 1)) || !Number.isFinite(Date.parse(decoded.slice(0, separator)))) fail("JOB_QUERY_INVALID", "Invalid history cursor");
+      start = matches.findIndex((job) => job.createdAt < decoded.slice(0, separator) || (job.createdAt === decoded.slice(0, separator) && job.jobId < decoded.slice(separator + 1)));
+      if (start < 0) start = matches.length;
+    }
+    const jobs = matches.slice(start, start + limit), last = jobs.at(-1);
+    return { jobs, total: matches.length, ...(last && start + jobs.length < matches.length ? { nextCursor: Buffer.from(last.createdAt + "|" + last.jobId).toString("base64url") } : {}) };
+  }
+  async searchOutput(id: string, q: string, options: { after?: number; limit?: number; stepId?: string; stream?: string } = {}): Promise<{ matches: Array<{ sequence: number; stepId?: string; stream?: string; snippet: string }>; nextSequence: number; hasMore: boolean }> {
+    if (typeof q !== "string" || !q || q.length > 256) fail("JOB_QUERY_INVALID", "Log query requires 1..256 characters");
+    if (options.stream && !["stdout", "stderr"].includes(options.stream)) fail("JOB_QUERY_INVALID", "Invalid output stream");
+    const limit = options.limit ?? 50; safeInteger(limit, 1, 200, "limit");
+    let cursor = options.after ?? -1, scanned = 0, hasMore = true;
+    const matches: Array<{ sequence: number; stepId?: string; stream?: string; snippet: string }> = [], tails = new Map<string, string>(), decoders = new Map<string, TextDecoder>();
+    const target = cursor;
+    cursor = Math.max(-1, cursor - 256);
+    while (hasMore && scanned < 8 * 1024 * 1024 && matches.length < limit) {
+      const page = await this.events(id, cursor, 256);
+      for (const event of page.events) {
+        cursor = event.sequence;
+        if (event.type !== "output" || (options.stepId && options.stepId !== event.stepId) || (options.stream && options.stream !== event.stream)) continue;
+        const key = event.stepId + ":" + event.stream;
+        if (!decoders.has(key)) decoders.set(key, new TextDecoder());
+        const bytes = Buffer.from(event.dataBase64 ?? "", "base64"), data = decoders.get(key)!.decode(bytes, { stream: true });
+        const text = (tails.get(key) ?? "") + data; scanned += data.length;
+        const index = text.indexOf(q);
+        if (index >= 0 && event.sequence > target) matches.push({ sequence: event.sequence, stepId: event.stepId, stream: event.stream, snippet: text.slice(Math.max(0, index - 100), index + q.length + 200) });
+        tails.set(key, q.length > 1 ? text.slice(-(q.length - 1)) : "");
+        if (matches.length >= limit) break;
+      }
+      hasMore = cursor + 1 < this.require(id).record.nextSequence;
+    }
+    return { matches, nextSequence: cursor, hasMore };
+  }
+  reportHistory(taskId?: string): Array<{ jobId: string; taskId?: string; createdAt: string; total: number; passed: number; failed: number; skipped: number; durationMs: number }> {
+    return this.list().filter((job) => (!taskId || job.taskId === taskId) && job.reports?.length).slice(0, 100).map((job) => ({
+      jobId: job.jobId, taskId: job.taskId, createdAt: job.createdAt,
+      total: job.reports!.reduce((sum, report) => sum + report.total, 0), passed: job.reports!.reduce((sum, report) => sum + report.passed, 0), failed: job.reports!.reduce((sum, report) => sum + report.failed, 0), skipped: job.reports!.reduce((sum, report) => sum + report.skipped, 0), durationMs: job.reports!.reduce((sum, report) => sum + report.durationMs, 0),
+    }));
+  }
+  clearCache(): number {
+    let count = 0;
+    for (const job of this.jobs.values()) if (terminal(job.record.status)) {
+      for (const step of job.record.steps) if (step.cacheKey) { delete step.cacheKey; delete step.cacheOutputs; count++; }
+      this.persist(job);
+    }
+    return count;
   }
   /** Stream persisted and newly produced events until the job reaches a terminal state. */
   async streamEvents(id: string, after: number, signal: AbortSignal, onEvent: (event: JobEvent) => Promise<void> | void): Promise<void> {
@@ -759,10 +922,7 @@ export class JobManager {
         await onEvent({ sequence: cursor, time: now(), type: "keepalive" });
         lastKeepalive = Date.now();
       }
-      if (!page.events.length) await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 150);
-        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-      });
+      if (!page.events.length) await delay(150, undefined, { signal }).catch((error) => { if (error.name !== "AbortError") throw error; });
     }
   }
   async cancel(id: string): Promise<JobRecord> {

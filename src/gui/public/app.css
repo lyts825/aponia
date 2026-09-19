@@ -461,3 +461,23 @@ select { cursor: pointer; }
   .step-row { flex-wrap: wrap; gap: 8px; }
   .step-copy { flex-basis: 100%; }
 }
+
+.filter-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.filter-row input, .filter-row select { max-width: 220px; padding: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--text); }
+.filter-row label { font-size: 12px; color: var(--muted); }
+.workflow-graph { overflow: auto; max-height: 500px; margin: 0 20px 16px; }
+.workflow-edge { stroke: #607288; fill: none; stroke-width: 1.5; }
+.workflow-arrow { fill: #8093a9; }
+.workflow-node { fill: #19212d; stroke: #344054; }
+.workflow-node.completed { stroke: #56e39f; }
+.workflow-node.failed, .workflow-node.interrupted { stroke: #f87171; }
+.workflow-node.running { stroke: #79abff; }
+.workflow-label { fill: #edf1f6; font: 12px var(--mono); }
+.workflow-detail { fill: #a5b2c3; font: 10px var(--mono); }
+.trigger-row { padding: 14px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.trigger-row .text-button { margin-right: 14px; }
+.search-results { max-height: 360px; overflow: auto; margin-top: 12px; }
+.log-match, .test-failure { display: block; padding: 12px; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; background: #141b24; color: #d5dce7; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.6 var(--mono); margin-bottom: 8px; }
+.report-trend { width: 100%; font-size: 12px; }
+#moreJobsButton { margin: 0 20px 16px; }
+#secretForm .form-field { margin-bottom: 16px; }

@@ -20,6 +20,8 @@
  * timeout）；cancelled -> 130（128 + SIGINT 惯例）；其余异常形态 -> 1；
  * usage 类错误与 doctor 不健康 -> 2。
  */
+import { readFile } from "node:fs/promises";
+import { packPlugin, verifyPluginBundle, pluginLock, verifyPluginLock, readPluginData, writePluginData, previewPlugin, testPlugin } from "../plugins/release.js";
 import { existsSync } from "node:fs";
 import { parseExec, parseShell, terminalSize } from "./command-options.js";
 import { workbenchCommand } from "./workbench-commands.js";
@@ -52,7 +54,7 @@ const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 /** 打印用法帮助到 stdout；不设置退出码，供 help 与未知命令两个分支共用。 */
 function printUsage(): void {
   console.log("Task workbench:\n  posixloom task list|show|run <id> [--param name=value] [--json]\n  posixloom job list|show|events|stream|resume|cancel|delete [id] [--api-url url]\n  posixloom job preview|diff <jobId> --artifact id [--against job-id] [--api-url url]\n  posixloom job submit --request job.json [--session id] [--api-url url]\n  posixloom checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]\n  posixloom diagnostics [--job id] [--api-url url] [--output file]\n");
-  console.log(`PosixLoom Runtime\n\nUsage:\n  posixloom exec [--dry-run] [--json] -- <program> [args...]\n  posixloom exec [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -- <program> [args...]\n  posixloom shell [--dry-run] [--json] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--cwd /path] [--isolated] [--timeout ms] --stdin\n  posixloom explain [--json] exec [options] -- <program> [args...]\n  posixloom explain [--json] shell [options] -c <script>\n  posixloom repl\n  posixloom serve --stdio\n  posixloom serve --http [--host host] [--port n] [--token token] [--cors-origin origin] [--marketplace url]\n  posixloom gui [--host host] [--port n] [--api-url url] [--api-host host] [--api-port n] [--token token] [--marketplace url] [--no-open]\n  posixloom plugin search [query] [--marketplace url] [--json]\n  posixloom plugin init <id> [--directory path] [--json]\n  posixloom plugin validate <plugin.json> [--json]\n  posixloom plugin list|install <id>|uninstall <id>|run <id> <command> [--json]\n  posixloom config path|show|validate [--json]\n  posixloom runtime doctor|info [--json]\n  posixloom runtime update [--check] [--force] [--json]\n  posixloom runtime rollback [--json]\n  posixloom trace list|summary [--limit n] [--json]\n  posixloom version`);
+  console.log(`PosixLoom Runtime\n\nUsage:\n  posixloom exec [--dry-run] [--json] -- <program> [args...]\n  posixloom exec [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -- <program> [args...]\n  posixloom shell [--dry-run] [--json] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--cwd /path] [--isolated] [--timeout ms] --stdin\n  posixloom explain [--json] exec [options] -- <program> [args...]\n  posixloom explain [--json] shell [options] -c <script>\n  posixloom repl\n  posixloom serve --stdio\n  posixloom serve --http [--host host] [--port n] [--token token] [--cors-origin origin] [--marketplace url]\n  posixloom gui [--host host] [--port n] [--api-url url] [--api-host host] [--api-port n] [--token token] [--marketplace url] [--no-open]\n  posixloom plugin search [query] [--marketplace url] [--json]\n  posixloom plugin init <id> [--directory path] [--json]\n  posixloom plugin validate <plugin.json> [--json]\n  posixloom plugin preview <plugin.json> <command>\n  posixloom plugin test <plugin.json> --fixtures tests.json\n  posixloom plugin pack <plugin.json> [--signing-key key.pem] --output bundle.json\n  posixloom plugin verify <bundle.json> [--public-key key.pem]\n  posixloom plugin lock --output plugins.lock.json\n  posixloom plugin verify-lock <plugins.lock.json>\n  posixloom job list|search|recovery|resume|reports [id] [--q text] [--accept-changes]\n  posixloom secret keygen|list|set|delete [reference] [--request secret-value-file]\n  posixloom trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]\n  posixloom report [--taskId id]\n  posixloom cache clear\n  posixloom plugin list|install <id>|uninstall <id>|run <id> <command> [--json]\n  posixloom config path|show|validate [--json]\n  posixloom runtime doctor|info [--json]\n  posixloom runtime update [--check] [--force] [--json]\n  posixloom runtime rollback [--json]\n  posixloom trace list|summary [--limit n] [--json]\n  posixloom version`);
 }
 
 /** 把 explain 预览打印为紧凑的人类可读摘要。 */
@@ -196,7 +198,7 @@ async function main(): Promise<void> {
     }
   }
   try {
-    if (["task", "job", "checkpoint", "diagnostics"].includes(args[0])) {
+    if (["task", "job", "checkpoint", "diagnostics", "secret", "trigger", "report", "cache"].includes(args[0])) {
       await workbenchCommand(runtime, args);
       return;
     }
@@ -288,9 +290,11 @@ async function main(): Promise<void> {
       let json = false;
       let cwd: string | undefined;
       let directory: string | undefined;
+      const extra: Record<string, string> = {};
       const positional: string[] = [];
       for (let index = 1; index < args.length; index += 1) {
         const argument = args[index];
+        if (["--output", "--signing-key", "--public-key", "--fixtures", "--lock"].includes(argument)) { extra[argument] = requiredOptionValue(args, index, argument); index++; continue; }
         if (argument === "--json") { json = true; continue; }
         if (argument === "--marketplace") { marketplaceUrl = requiredOptionValue(args, index, argument); index += 1; continue; }
         if (argument === "--cwd") { cwd = requiredOptionValue(args, index, argument); index += 1; continue; }
@@ -312,6 +316,32 @@ async function main(): Promise<void> {
         const manifest = await validatePluginFile(resolve(positional[1]));
         if (json) console.log(JSON.stringify({ valid: true, manifest }, null, 2));
         else console.log(`Valid plugin ${manifest.id} ${manifest.version} (${manifest.commands.length} commands).`);
+        return;
+      }
+      if (["pack", "verify", "preview", "test", "lock", "verify-lock"].includes(command)) {
+        let result: unknown;
+        if (command === "lock") result = pluginLock(await marketplace.installed());
+        else {
+          if (!positional[1]) throw new Error("A manifest, bundle or lock file is required");
+          const value = await readPluginData(resolve(positional[1]));
+          if (command === "verify-lock") { verifyPluginLock(value, await marketplace.installed()); result = { valid: true }; }
+          else if (command === "verify") result = verifyPluginBundle(value, extra["--public-key"] ? await readFile(extra["--public-key"], "utf8") : undefined);
+          else if (command === "pack") result = packPlugin(value, extra["--signing-key"] ? await readFile(extra["--signing-key"], "utf8") : undefined);
+          else {
+            const manifest = await validatePluginFile(resolve(positional[1]));
+            const service = new PosixLoomService(runtime);
+            if (command === "preview") {
+              if (!positional[2]) throw new Error("Specify a command id to preview");
+              result = await previewPlugin(service, manifest, positional[2]);
+            } else {
+              if (!extra["--fixtures"]) throw new Error("Specify --fixtures tests.json");
+              const tested = await testPlugin(service, manifest, await readPluginData(extra["--fixtures"]));
+              result = tested; if (tested.failed) process.exitCode = 1;
+            }
+          }
+        }
+        if (extra["--output"]) await writePluginData(extra["--output"], result);
+        else console.log(JSON.stringify(result, null, 2));
         return;
       }
       if (command === "search") {
@@ -345,6 +375,7 @@ async function main(): Promise<void> {
       }
       if (command === "run") {
         if (positional.length !== 3) throw new Error("Use: posixloom plugin run <id> <command> [--cwd /path] [--json]");
+        if (extra["--lock"]) verifyPluginLock(await readPluginData(extra["--lock"]), await marketplace.installed());
         const recipe = await marketplace.command(positional[1], positional[2]);
         const service = new PosixLoomService(runtime);
         const sessionId = service.createSession(cwd ?? recipe.cwd ?? "/workspace");

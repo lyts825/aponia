@@ -11,6 +11,7 @@ import type { AddressInfo, Socket } from "node:net";
 import { PosixLoomError } from "../core/errors.js";
 import { parseExecutionRequest, executionRequestSchema, type ExecutionRequest } from "../core/execution-request.js";
 import { ApprovalManager } from "../core/approvals.js";
+import { SecretRedactor, redactBytes } from "../core/redaction.js";
 import { resolveSecretRefs } from "../core/secrets.js";
 import { IdempotencyStore, requestFingerprint, type Receipt } from "./idempotency.js";
 import { openApiDocument } from "./openapi.js";
@@ -102,10 +103,10 @@ function statusFor(error: PosixLoomError): number {
   if (error.code === "HTTP_FORBIDDEN") return 403;
   if (error.code === "HTTP_NOT_FOUND" || error.code === "SESSION_NOT_FOUND" || error.code.endsWith("_NOT_FOUND") || error.code.endsWith("_NOT_INSTALLED")) return 404;
   if (error.code === "HTTP_METHOD_NOT_ALLOWED") return 405;
-  if (error.code === "APPROVAL_REQUIRED" || error.code === "APPROVAL_INVALID" || error.code === "SECRET_NOT_FOUND" || error.code === "SECRET_INVALID") return 403;
+  if (error.code === "SECRET_VAULT_LOCKED" || error.code === "APPROVAL_REQUIRED" || error.code === "APPROVAL_INVALID" || error.code === "SECRET_NOT_FOUND" || error.code === "SECRET_INVALID") return 403;
   if (error.code === "HTTP_BODY_TOO_LARGE" || error.code === "STATE_FILE_TOO_LARGE" || error.code === "TERMINAL_INPUT_TOO_LARGE") return 413;
   if (error.code === "STATE_CONFLICT" || error.code === "SESSION_BUSY" || error.code === "JOB_STORE_LOCKED" || error.code === "JOB_BUSY" || error.code.startsWith("IDEMPOTENCY_") || error.code === "TERMINAL_CLOSED") return 409;
-  if (["JOB_NOT_RUNNING", "JOB_NOT_TERMINAL", "JOB_ALREADY_COMPLETED", "TERMINAL_MODE_REQUIRED", "TERMINAL_INPUT_CLOSED", "JOB_ARTIFACT_CHANGED", "STATE_STORAGE_UNSAFE"].includes(error.code)) return 409;
+  if (["JOB_RECOVERY_CHANGED", "TRIGGER_TASK_CHANGED", "TRIGGER_PAUSED", "JOB_NOT_RUNNING", "JOB_NOT_TERMINAL", "JOB_ALREADY_COMPLETED", "TERMINAL_MODE_REQUIRED", "TERMINAL_INPUT_CLOSED", "JOB_ARTIFACT_CHANGED", "STATE_STORAGE_UNSAFE"].includes(error.code)) return 409;
   if (error.code.startsWith("POLICY_") || error.code === "ARTIFACT_PATH_DENIED") return 403;
   if (error.code === "SERVER_BUSY" || error.code === "QUEUE_TIMEOUT") return 429;
   if (["SESSION_LIMIT_REACHED", "JOB_LIMIT_REACHED", "CHECKPOINT_LIMIT_REACHED", "JOB_STORAGE_FULL", "TERMINAL_INPUT_BUFFER_FULL"].includes(error.code)) return 429;
@@ -197,7 +198,7 @@ function applyCors(
   response.setHeader("vary", "Origin");
   if (originAllowed(origin, serverOrigins, corsOrigins)) {
     response.setHeader("access-control-allow-origin", origin);
-    response.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+    response.setHeader("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
     response.setHeader("access-control-allow-headers", "authorization, content-type, x-posixloom-token, idempotency-key");
     response.setHeader("access-control-max-age", "600");
     response.setHeader("access-control-expose-headers", "x-request-id, idempotency-replayed, retry-after");
@@ -304,6 +305,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
   const service = new PosixLoomService(runtime);
   const approvals = new ApprovalManager();
   const workbench = new WorkbenchHttp(service, approvals);
+  await workbench.start();
   const inflight = new Set<AbortController>();
   const limits = runtime.config.runtime.protocol;
   const receipts = new IdempotencyStore(limits.idempotencyMaxEntries, limits.idempotencyTtlMs, limits.idempotencyMaxBytes);
@@ -399,7 +401,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           await endResponse();
           return;
         }
-        const body = method === "POST" ? await readJson(request, maximumBody, true) : {};
+        const body = method === "POST" || method === "PUT" ? await readJson(request, maximumBody, true) : {};
         const headerKey = method === "POST" && url.pathname === "/api/v1/jobs" ? request.headers["idempotency-key"] : undefined;
         if (headerKey !== undefined && typeof headerKey !== "string") throw new PosixLoomError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key must be a single header");
         const key = headerKey;
@@ -486,7 +488,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         if (responseClosed.signal.aborted || response.destroyed || request.aborted || closing) controller.abort();
         let preview;
         try {
-          const secretEnv = await resolveSecretRefs(body.secretRefs);
+          const secretEnv = await resolveSecretRefs(body.secretRefs, workbench.secretProvider);
           preview = await service.explain(executeOptions(sessionId, { ...body, stream: false }, secretEnv, controller.signal, clientId));
         }
         finally { inflight.delete(controller); responseClosed.signal.removeEventListener("abort", onClose); }
@@ -518,8 +520,8 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         }
         const statePolicy = body.secretRefs && Object.keys(body.secretRefs).length ? "isolated" as const : body.statePolicy;
         const approvalRequest = { sessionId, input: body.input, cwd: body.cwd, envDelta: body.envDelta, secretRefs: body.secretRefs, timeoutMs: body.timeoutMs, statePolicy };
-        approvals.assert({ sessionId, request: approvalRequest }, body.approvalToken);
-        const secretEnv = await resolveSecretRefs(body.secretRefs);
+        let secretEnv: Record<string, string> = {};
+        let secrets: string[] = [];
         const controller = new AbortController();
         inflight.add(controller);
         const onClose = (): void => { if (!response.writableEnded) controller.abort(); };
@@ -536,14 +538,22 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           return writeStreamEvent(event);
         };
         try {
+          approvals.assert({ sessionId, request: approvalRequest }, body.approvalToken);
+          secretEnv = await resolveSecretRefs(body.secretRefs, workbench.secretProvider);
+          secrets = Object.values(secretEnv);
+          const redactors = { stdout: new SecretRedactor(secrets), stderr: new SecretRedactor(secrets) };
           const completion = await service.execute(executeOptions(sessionId, body, secretEnv, controller.signal, clientId), {
             onAdmitted: () => { admitted = true; },
             ...(body.stream ? {
               onStarted: (preview) => sendEvent({ type: "started", preview, requestId }),
-              onOutput: (event: ProcessOutputEvent) => sendEvent({ type: "output", stream: event.stream, sequence: sequence++, dataBase64: event.data.toString("base64"), requestId }),
+              onOutput: (event: ProcessOutputEvent) => sendEvent({ type: "output", stream: event.stream, sequence: sequence++, dataBase64: redactors[event.stream].write(event.data).toString("base64"), requestId }),
             } : {}),
           });
-          const result = jsonCompletion(completion);
+          if (body.stream) for (const stream of ["stdout", "stderr"] as const) {
+            const data = redactors[stream].finish();
+            if (data.length) await sendEvent({ type: "output", stream, sequence: sequence++, dataBase64: data.toString("base64"), requestId });
+          }
+          const result = jsonCompletion({ ...completion, stdout: redactBytes(completion.stdout, secrets), stderr: redactBytes(completion.stderr, secrets) });
           save({ status: 200, body: { result } });
           if (!body.stream) { await sendJson(response, 200, { result, requestId }); return; }
           if (completion.command.kind === "crashed" && completion.command.errorCode === "OUTPUT_SINK_FAILED") { response.destroy(); return; }
@@ -551,10 +561,11 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           await endResponse();
         } catch (error) {
           const normalized = normalizeHttpError(error, "HTTP_EXECUTION_FAILED");
-          const payload = { error: { code: normalized.code, message: normalized.message, details: normalized.details } };
+          const sanitized = new PosixLoomError(normalized.code, redactBytes(Buffer.from(normalized.message), secrets).toString("utf8"), secrets.length ? {} : normalized.details);
+          const payload = { error: { code: sanitized.code, message: sanitized.message, details: sanitized.details } };
           if (key !== undefined && !admitted && (normalized.code === "SERVER_BUSY" || normalized.code === "QUEUE_TIMEOUT")) receipts.retryAfterRejection(key);
           else save({ status: statusFor(normalized), body: payload });
-          if (!body.stream || !response.headersSent) throw error;
+          if (!body.stream || !response.headersSent) throw sanitized;
           if (!response.destroyed && !response.writableEnded) {
             await sendEvent({ type: "error", ...payload, requestId }).catch(() => undefined);
             await endResponse();
@@ -598,13 +609,15 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
     else socket.destroy();
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => { server.off("listening", onListening); reject(error); };
-    const onListening = (): void => { server.off("error", onError); resolve(); };
-    server.once("error", onError);
-    server.once("listening", onListening);
-    server.listen(requestedPort, host);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => { server.off("listening", onListening); reject(error); };
+      const onListening = (): void => { server.off("error", onError); resolve(); };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(requestedPort, host);
+    });
+  } catch (error) { await workbench.close(); throw error; }
   const address = server.address() as AddressInfo;
   serverOrigin = httpOrigin(address.address, address.port);
   serverOrigins.add(serverOrigin);

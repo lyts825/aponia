@@ -2,17 +2,20 @@ import { PosixLoomError } from "../core/errors.js";
 import { ApprovalManager, approvalReasons } from "../core/approvals.js";
 import { parseJobRequest } from "../core/job-request.js";
 import { JobManager, type JobEvent, type JobStep } from "../core/jobs.js";
-import { ProjectTaskStore } from "../core/tasks.js";
+import { RuntimeSecretProvider } from "../core/secret-store.js";
+import { TriggerManager } from "../core/triggers.js";
+import type { WorkflowOptions } from "../core/workflow.js";
+import { ProjectTaskStore, type ResolvedProjectTask } from "../core/tasks.js";
 import { SessionCheckpointStore } from "../core/checkpoints.js";
 import { diagnosticReport } from "../core/diagnostics.js";
 import type { PosixLoomService } from "../core/service.js";
 import { redactEnvForTransport } from "../core/env.js";
 import type { SessionState } from "../core/types.js";
 
-export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "job-events-stream-v1", "job-resume-v1", "artifacts-v1", "artifact-preview-v1", "artifact-diff-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export", "approvals-v1", "secret-refs-v1"];
+export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "job-events-stream-v1", "job-resume-v1", "artifacts-v1", "artifact-preview-v1", "artifact-diff-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export", "approvals-v1", "secret-refs-v1", "job-recovery-v1", "workflow-parallel-v1", "step-cache-v1", "job-search-v1", "test-reports-v1", "secrets-v1", "task-triggers-v1"];
 
 export function isWorkbenchRoute(path: string): boolean {
-  return /^\/api\/v1\/(?:jobs|tasks|checkpoints|diagnostics|approvals)(?:\/|$)/.test(path)
+  return /^\/api\/v1\/(?:jobs|tasks|checkpoints|diagnostics|approvals|secrets|triggers|reports|cache)(?:\/|$)/.test(path)
     || /^\/api\/v1\/sessions\/[^/]+\/(?:checkpoint|fork)$/.test(path);
 }
 
@@ -43,13 +46,17 @@ export class WorkbenchHttp {
   private stopped = false;
   readonly tasks: ProjectTaskStore;
   readonly checkpoints: SessionCheckpointStore;
+  readonly secretProvider: RuntimeSecretProvider;
+  readonly triggers: TriggerManager;
   constructor(readonly service: PosixLoomService, readonly approvals = new ApprovalManager()) {
     this.tasks = new ProjectTaskStore(service);
     this.checkpoints = new SessionCheckpointStore(service);
+    this.secretProvider = new RuntimeSecretProvider(service.runtime.config.dataRoot);
+    this.triggers = new TriggerManager(service, this.tasks, () => this.jobs());
   }
   private jobs(): Promise<JobManager> {
     if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Job service is shutting down");
-    this.jobsPromise ??= JobManager.create(this.service).catch((error) => { this.jobsPromise = undefined; throw error; });
+    this.jobsPromise ??= JobManager.create(this.service, { secretProvider: this.secretProvider }).catch((error) => { this.jobsPromise = undefined; throw error; });
     return this.jobsPromise;
   }
   private approvalBody(body: Record<string, unknown>): Record<string, unknown> {
@@ -57,7 +64,11 @@ export class WorkbenchHttp {
     delete copy.approvalToken;
     return copy;
   }
-  private async approvalPreview(body: Record<string, unknown>): Promise<{ sessionId: string; request: unknown; preview?: unknown }> {
+  private async approvalPreview(body: Record<string, unknown>): Promise<{ sessionId: string; request: unknown; preview?: unknown; resolved?: ResolvedProjectTask }> {
+    if (body.trigger !== undefined) {
+      const subject = await this.triggers.describe(body.trigger);
+      return { sessionId: "trigger:" + subject.trigger.id, request: subject, preview: subject };
+    }
     const parsed = parseJobRequest(this.approvalBody(body), { code: "HTTP_WORKBENCH_INVALID" });
     if (!parsed.sessionId) throw new PosixLoomError("HTTP_WORKBENCH_INVALID", "sessionId is required");
     this.service.sessionSnapshot(parsed.sessionId);
@@ -68,19 +79,46 @@ export class WorkbenchHttp {
       return { sessionId: parsed.sessionId, request, preview };
     }
     const resolved = await this.tasks.resolve(parsed.taskId, parsed.parameters);
-    const request = { sessionId: parsed.sessionId, taskId: parsed.taskId, parameters: parsed.parameters, artifacts: parsed.artifacts, steps: resolved.steps.map((step) => ({ input: step.input, cwd: step.cwd, envDelta: step.envDelta, secretRefs: step.secretRefs })) };
+    const request = { sessionId: parsed.sessionId, taskId: parsed.taskId, parameters: parsed.parameters, artifacts: parsed.artifacts ?? resolved.artifacts, steps: resolved.steps, workflow: resolved.workflow };
     const first = resolved.steps[0];
     const preview = approvalReasons(request).length ? await this.service.explain({ sessionId: parsed.sessionId, ...(first.input.kind === "argv" ? { kind: "argv", argv: first.input.argv } : { kind: "text", raw: first.input.raw }), cwd: first.cwd, envDelta: first.envDelta, statePolicy: first.statePolicy, timeoutMs: first.timeoutMs }) : undefined;
-    return { sessionId: parsed.sessionId, request, preview };
+    return { sessionId: parsed.sessionId, request, preview, resolved };
   }
+  async start(): Promise<void> { await this.triggers.start(); }
   async close(): Promise<void> {
+    await this.triggers.stop();
     this.stopped = true;
     if (this.jobsPromise) await (await this.jobsPromise).close();
+    await this.triggers.drain();
   }
   async handle(method: string, url: URL, body: Record<string, unknown>, clientId: string): Promise<{ status: number; body: Record<string, unknown> }> {
     if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Job service is shutting down");
     const path = url.pathname;
     const ok = (result: Record<string, unknown>, status = 200) => ({ status, body: result });
+    if (path === "/api/v1/secrets" && method === "GET") return ok({ secrets: await this.secretProvider.vault.list(), unlocked: this.secretProvider.vault.unlocked });
+    const secret = path.match(/^\/api\/v1\/secrets\/([^/]+)$/);
+    if (secret) {
+      const reference = decodeURIComponent(secret[1]);
+      if (method === "PUT") { await this.secretProvider.vault.put(reference, body.value as string); return ok({ saved: true }); }
+      if (method === "DELETE") { await this.secretProvider.vault.delete(reference); return ok({ deleted: true }); }
+    }
+    if (path === "/api/v1/cache" && method === "DELETE") return ok({ cleared: (await this.jobs()).clearCache() });
+    if (path === "/api/v1/reports" && method === "GET") return ok({ history: (await this.jobs()).reportHistory(url.searchParams.get("taskId") ?? undefined) });
+    if (path === "/api/v1/triggers") {
+      if (method === "GET") return ok({ triggers: await this.triggers.list() });
+      if (method === "POST") {
+        const subject = await this.triggers.describe(body.trigger);
+        this.approvals.assert({ sessionId: "trigger:" + subject.trigger.id, request: subject }, body.approvalToken as string | undefined);
+        return ok({ trigger: await this.triggers.save(subject.trigger, subject.fingerprint) }, 201);
+      }
+    }
+    const trigger = path.match(/^\/api\/v1\/triggers\/([^/]+)(?:\/(pause|resume|run))?$/);
+    if (trigger) {
+      const id = segment(trigger[1]);
+      if (!trigger[2] && method === "DELETE") { await this.triggers.delete(id); return ok({ deleted: true }); }
+      if (trigger[2] === "run" && method === "POST") return ok(await this.triggers.fire(id), 202);
+      if (method === "POST" && (trigger[2] === "pause" || trigger[2] === "resume")) { await this.triggers.setEnabled(id, trigger[2] === "resume"); return ok({ updated: true }); }
+    }
     if (path === "/api/v1/diagnostics" && method === "GET") {
       const id = url.searchParams.get("jobId");
       return ok({ report: diagnosticReport(this.service, id ? (await this.jobs()).get(segment(id)) : undefined) });
@@ -118,7 +156,10 @@ export class WorkbenchHttp {
     }
     if (path === "/api/v1/jobs") {
       const jobs = await this.jobs();
-      if (method === "GET") return ok({ jobs: jobs.list(url.searchParams.get("sessionId") ?? undefined) });
+      if (method === "GET") {
+        const query = Object.fromEntries(url.searchParams);
+        return ok(jobs.query({ ...query, limit: integer(url.searchParams.get("limit"), 50, 1, 200) }));
+      }
       if (method === "POST") {
         const parsed = parseJobRequest(body);
         const sessionId = parsed.sessionId!;
@@ -128,20 +169,22 @@ export class WorkbenchHttp {
         let steps: JobStep[];
         let { artifacts, label } = parsed;
         let terminal;
+        let workflow: WorkflowOptions | undefined;
         if (parsed.kind === "task") {
-          const resolved = await this.tasks.resolve(parsed.taskId, parsed.parameters);
+          const resolved = approvalSubject.resolved!;
           steps = resolved.steps;
           artifacts = artifacts ?? resolved.artifacts;
           label ??= resolved.label;
+          workflow = resolved.workflow;
         } else {
           const { input, cwd, envDelta, statePolicy, timeoutMs } = parsed.execution;
           steps = [{ id: "command", input, cwd, envDelta, secretRefs: parsed.execution.secretRefs, statePolicy: parsed.execution.secretRefs && Object.keys(parsed.execution.secretRefs).length ? "isolated" : statePolicy, timeoutMs }];
           terminal = parsed.execution.terminal;
         }
-        return ok({ job: await jobs.submit({ sessionId, label, steps, artifacts, terminal, clientId }) }, 202);
+        return ok({ job: await jobs.submit({ sessionId, label, steps, artifacts, terminal, clientId, workflow, taskId: parsed.kind === "task" ? parsed.taskId : undefined }) }, 202);
       }
     }
-    const job = path.match(/^\/api\/v1\/jobs\/([^/]+)(?:\/(events|stream|resume|cancel|input|resize|eof|artifacts|preview|diff)(?:\/([^/]+))?)?$/);
+    const job = path.match(/^\/api\/v1\/jobs\/([^/]+)(?:\/(events|stream|resume|recovery|search|reports|cancel|input|resize|eof|artifacts|preview|diff)(?:\/([^/]+))?)?$/);
     if (job) {
       const id = segment(job[1]);
       const action = job[2];
@@ -149,7 +192,10 @@ export class WorkbenchHttp {
       if (!action && method === "GET") return ok({ job: jobs.get(id) });
       if (!action && method === "DELETE") { await jobs.delete(id); return ok({ deleted: true }); }
       if (action === "events" && method === "GET") return ok(await jobs.events(id, integer(url.searchParams.get("after"), -1, -1, Number.MAX_SAFE_INTEGER), integer(url.searchParams.get("limit"), 256, 1, 1024)));
-      if (action === "resume" && method === "POST") return ok({ job: await jobs.resume(id, clientId) }, 202);
+      if (action === "resume" && method === "POST") return ok({ job: await jobs.resume(id, clientId, body) }, 202);
+      if (action === "recovery" && method === "GET") return ok({ recovery: jobs.recovery(id) });
+      if (action === "reports" && method === "GET") { const record = jobs.get(id); return ok({ reports: record.reports ?? [], errors: record.reportErrors ?? [] }); }
+      if (action === "search" && method === "GET") return ok(await jobs.searchOutput(id, url.searchParams.get("q") ?? "", { after: integer(url.searchParams.get("after"), -1, -1, Number.MAX_SAFE_INTEGER), limit: integer(url.searchParams.get("limit"), 50, 1, 200), stepId: url.searchParams.get("stepId") ?? undefined, stream: url.searchParams.get("stream") ?? undefined }));
       if (action === "cancel" && method === "POST") { await jobs.cancel(id); return ok({ job: jobs.get(id) }); }
       if (action === "input" && method === "POST") {
         const encoded = body.dataBase64;

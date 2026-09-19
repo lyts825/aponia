@@ -152,7 +152,8 @@ async function api(path, options = {}, connection = state, isCurrent = () => tru
 async function streamJobEvents(id, after, isCurrent, consume) {
   const headers = new Headers({ accept: "application/x-ndjson" });
   if (state.token) headers.set("authorization", `Bearer ${state.token}`);
-  const response = await fetch(`${state.apiBaseUrl}/api/v1/jobs/${encodeURIComponent(id)}/stream?after=${after}`, { headers });
+  const controller = new AbortController(); state.eventStream?.abort(); state.eventStream = controller;
+  const response = await fetch(`${state.apiBaseUrl}/api/v1/jobs/${encodeURIComponent(id)}/stream?after=${after}`, { headers, signal: controller.signal });
   if (!response.ok) {
     let payload = {};
     try { payload = await response.json(); } catch { /* preserve status below */ }
@@ -166,7 +167,9 @@ async function streamJobEvents(id, after, isCurrent, consume) {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (!isCurrent()) { await reader.cancel(); return; }
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > 2 * 1024 * 1024) throw new ApiError("STREAM_TOO_LARGE", "事件流记录超过限制。");
       let newline;
       while ((newline = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
@@ -182,12 +185,14 @@ async function streamJobEvents(id, after, isCurrent, consume) {
 }
 
 function navigate(view) {
+  globalThis.scrollTo?.(0, 0);
   document.querySelectorAll(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
   document.querySelectorAll(".view").forEach((item) => item.classList.toggle("active", item.id === `view-${view}`));
   elements.sidebar.classList.remove("open");
   elements.mobileNavButton.setAttribute("aria-expanded", "false");
   location.hash = view;
   if (view === "plugins" && state.capabilities.includes("plugins")) void loadPlugins();
+  if (view === "automation") void loadAutomation().catch((error) => toast(errorText(error), "error"));
   if (view === "tasks") void loadTasks();
   if (view === "console") requestAnimationFrame(() => fitTerminal());
 }
@@ -334,6 +339,8 @@ function adoptSession(payload, select = true, updateCwd = select) {
 
 function resetSelectedJob() {
   state.followVersion += 1;
+  state.eventStream?.abort();
+  state.eventStream = null;
   clearTimeout(state.pollTimer);
   state.selectedJob = null;
   state.interactive?.terminal.dispose();
@@ -574,17 +581,18 @@ function renderJob(job) {
   elements.resumeJobButton.hidden = !["failed", "cancelled", "interrupted"].includes(job.status);
   elements.resumeJobButton.onclick = () => {
     elements.resumeJobButton.disabled = true;
-    void api(`/api/v1/jobs/${encodeURIComponent(job.jobId)}/resume`, { method: "POST", body: "{}" })
-      .then((payload) => selectJob(payload.job?.jobId || payload.jobId))
-      .then(() => loadJobs())
+    void resumeSelectedJob(job)
       .catch((error) => toast(errorText(error), "error"))
       .finally(() => { elements.resumeJobButton.disabled = false; });
   };
   elements.jobCaption.textContent = `${job.jobId} · 会话 ${job.sessionId} · ${new Date(job.createdAt).toLocaleString()}${job.truncated ? " · 日志达到归档容量上限，后续输出未保存" : ""}${job.error ? ` · ${job.error.message || job.error}` : ""}`;
   elements.executionTime.textContent = jobStatus(job.status);
+  renderWorkflow(job); renderReports(job);
+  if (byId("logSearchPanel")) byId("logSearchPanel").hidden = !state.capabilities.includes("job-search-v1");
   elements.jobSteps.replaceChildren();
   for (const [index, step] of (job.steps || []).entries()) {
     const row = createElement("div", "step-row");
+    row.dataset.stepId = step.id;
     const command = inputLabel(stepRequest(step).input);
     const title = createElement("span", "step-copy", `${index + 1}. ${step.label || step.name || step.id || step.stepId || command || "命令"}`);
     title.title = command;
@@ -633,6 +641,179 @@ function renderJob(job) {
   if (artifactErrors.length > 64) elements.jobArtifacts.append(createElement("p", "subtle", `另有 ${artifactErrors.length - 64} 项归档错误未显示。`));
 }
 
+function renderWorkflow(job) {
+  if (!state.capabilities.includes("workflow-parallel-v1")) return;
+  const root = byId("workflowGraph"); root.replaceChildren();
+  const steps = job.steps || [], positions = new Map(), columns = new Map();
+  function column(step, visiting = new Set()) {
+    if (columns.has(step.id)) return columns.get(step.id);
+    if (visiting.has(step.id)) return 0;
+    visiting.add(step.id);
+    const dependencies = (step.dependsOn || []).map((id) => steps.find((candidate) => candidate.id === id)).filter(Boolean);
+    const value = dependencies.length ? Math.max(...dependencies.map((dependency) => column(dependency, new Set(visiting)))) + 1 : 0;
+    columns.set(step.id, value); return value;
+  }
+  const rows = new Map();
+  for (const step of steps) { const col = column(step), row = rows.get(col) || 0; positions.set(step.id, { x: 20 + col * 230, y: 20 + row * 102 }); rows.set(col, row + 1); }
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const width = Math.max(1, ...columns.values()) * 230 + 240, height = Math.max(1, ...rows.values()) * 102 + 25;
+  svg.setAttribute("width", String(width)); svg.setAttribute("height", String(height));
+  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "步骤依赖图，箭头从前置步骤指向后续步骤");
+  const node = (name, attributes, text) => {
+    const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
+    if (text !== undefined) element.textContent = text;
+    svg.append(element); return element;
+  };
+  for (const step of steps) for (const dependency of step.dependsOn || []) {
+    const a = positions.get(dependency), b = positions.get(step.id);
+    if (!a || !b) continue;
+    node("path", { d: "M " + (a.x + 190) + " " + (a.y + 34) + " C " + (a.x + 218) + " " + (a.y + 34) + ", " + (b.x - 28) + " " + (b.y + 34) + ", " + b.x + " " + (b.y + 34), class: "workflow-edge" });
+    node("text", { x: b.x - 10, y: b.y + 38, class: "workflow-arrow" }, "›");
+  }
+  for (const step of steps) {
+    const { x, y } = positions.get(step.id);
+    node("rect", { x, y, width: 190, height: 72, rx: 10, class: "workflow-node " + (step.status || "pending") });
+    node("text", { x: x + 12, y: y + 24, class: "workflow-label" }, step.id.slice(0, 22));
+    const duration = step.startedAt && step.completedAt ? Math.max(0, Date.parse(step.completedAt) - Date.parse(step.startedAt)) + "ms" : "";
+    node("text", { x: x + 12, y: y + 47, class: "workflow-detail" }, [step.cacheHit ? "缓存命中" : jobStatus(step.status), duration, step.attempts ? "尝试 " + step.attempts : ""].filter(Boolean).join(" · "));
+    node("text", { x: x + 12, y: y + 63, class: "workflow-detail" }, "条件：" + (step.when || "success"));
+  }
+  root.append(svg);
+}
+function renderReports(job) {
+  if (!state.capabilities.includes("test-reports-v1")) return;
+  const root = byId("jobReports"); root.replaceChildren();
+  for (const report of job.reports || []) {
+    root.append(createElement("h3", "", "测试报告 · " + report.path));
+    root.append(createElement("p", "subtle", report.passed + " 通过 / " + report.failed + " 失败 / " + report.skipped + " 跳过 · 通过率 " + (report.passRate * 100).toFixed(1) + "% · " + report.durationMs.toFixed(0) + "ms"));
+    for (const entry of (report.cases || []).filter((test) => test.status === "failed")) root.append(createElement("pre", "test-failure", entry.suite + " / " + entry.name + "\n" + (entry.message || "")));
+    if (report.truncated) root.append(createElement("p", "subtle", "仅显示最多 50 条明细，完整数据在原始报告产物中。"));
+  }
+  for (const error of job.reportErrors || []) root.append(createElement("p", "form-error", error.path + ": " + error.error.message));
+  if (job.taskId && job.reports?.length) {
+    const history = createElement("button", "text-button", "查看此任务的测试趋势");
+    history.type = "button";
+    history.onclick = () => void api("/api/v1/reports?taskId=" + encodeURIComponent(job.taskId)).then((payload) => {
+      if (state.selectedJob?.jobId !== job.jobId) return;
+      const table = createElement("table", "report-trend");
+      const head = createElement("tr");
+      for (const value of ["运行时间", "通过 / 总计", "耗时"]) head.append(createElement("th", "", value));
+      table.append(head);
+      for (const point of payload.history || []) { const row = createElement("tr"); for (const value of [new Date(point.createdAt).toLocaleString(), point.passed + " / " + point.total, point.durationMs.toFixed(0) + "ms"]) row.append(createElement("td", "", value)); table.append(row); }
+      history.replaceWith(table);
+    }).catch((error) => toast(errorText(error), "error"));
+    root.append(history);
+  }
+}
+async function resumeSelectedJob(job) {
+  const version = state.followVersion, token = state.token, origin = state.apiBaseUrl;
+  const isCurrent = () => version === state.followVersion && token === state.token && origin === state.apiBaseUrl;
+  let acceptChanges = false;
+  if (state.capabilities.includes("job-recovery-v1")) {
+    const { recovery } = await api("/api/v1/jobs/" + encodeURIComponent(job.jobId) + "/recovery", {}, state, isCurrent);
+    if (!isCurrent()) return;
+    if (recovery.changes.length) {
+      acceptChanges = confirm("恢复前检测到以下变化：\n" + recovery.changes.join("\n") + "\n将从未完成的步骤开始，新建会话。继续恢复？");
+      if (!acceptChanges) return;
+    }
+  }
+  if (!isCurrent()) return;
+  const payload = await api("/api/v1/jobs/" + encodeURIComponent(job.jobId) + "/resume", { method: "POST", body: JSON.stringify(acceptChanges ? { acceptChanges } : {}) }, state, isCurrent);
+  if (!isCurrent()) return;
+  const resumedSession = await api("/api/v1/sessions/" + encodeURIComponent(payload.job.sessionId), {}, state, isCurrent);
+  if (!isCurrent()) return;
+  adoptSession({ ...resumedSession, sessionId: payload.job.sessionId }, false);
+  elements.allHistory.checked = true;
+  await selectJob(payload.job.jobId); await loadJobs();
+}
+let logSearchAfter = -1, failureIndex = 0, logSearchVersion = 0, logSearchKey = "";
+async function searchLogs(more = false) {
+  const job = state.selectedJob; if (!job) return;
+  const root = byId("logMatches"), q = byId("logQuery").value;
+  if (!q) { toast("请输入要搜索的日志文本。"); return; }
+  const version = ++logSearchVersion;
+  const key = [job.jobId, q, byId("logStep").value, byId("logStream").value].join("\0");
+  if (!more || key !== logSearchKey) { logSearchAfter = -1; root.replaceChildren(); }
+  logSearchKey = key;
+  const query = new URLSearchParams({ q, after: String(logSearchAfter), limit: "30" });
+  if (byId("logStep").value) query.set("stepId", byId("logStep").value);
+  if (byId("logStream").value) query.set("stream", byId("logStream").value);
+  const payload = await api("/api/v1/jobs/" + encodeURIComponent(job.jobId) + "/search?" + query);
+  if (state.selectedJob?.jobId !== job.jobId || version !== logSearchVersion) return;
+  logSearchAfter = payload.nextSequence; byId("moreLogMatches").hidden = !payload.hasMore;
+  for (const match of payload.matches || []) {
+    const button = createElement("button", "log-match", match.stepId + " · " + match.stream + " · #" + match.sequence + "\n" + match.snippet);
+    button.type = "button";
+    button.onclick = () => { clearTerminal(); appendTerminal(match.snippet + "\n"); elements.terminalScroll.scrollIntoView({ block: "center" }); };
+    root.append(button);
+  }
+  if (!root.childNodes.length) root.append(createElement("p", "subtle", payload.hasMore ? "此页无匹配，可继续搜索。" : "没有匹配的日志。"));
+}
+let automationRequestVersion = 0;
+async function loadAutomation() {
+  const version = ++automationRequestVersion, token = state.token, origin = state.apiBaseUrl;
+  const isCurrent = () => version === automationRequestVersion && token === state.token && origin === state.apiBaseUrl;
+  if (!state.capabilities.includes("task-triggers-v1")) return;
+  const [triggers, vault, tasks] = await Promise.all([api("/api/v1/triggers", {}, state, isCurrent), api("/api/v1/secrets", {}, state, isCurrent), api("/api/v1/tasks", {}, state, isCurrent)]);
+  if (!isCurrent()) return;
+  updateTriggerFields();
+  const list = byId("triggerList"); list.replaceChildren();
+  const select = byId("triggerTask"), selected = select.value; select.replaceChildren();
+  for (const task of tasks.tasks || []) { const option = createElement("option", "", task.title || task.id); option.value = task.id; select.append(option); }
+  if ((tasks.tasks || []).some((task) => task.id === selected)) select.value = selected;
+  for (const trigger of triggers.triggers || []) {
+    const row = createElement("div", "trigger-row");
+    row.append(createElement("strong", "", trigger.id + " → " + trigger.taskId));
+    row.append(createElement("p", "subtle", (trigger.enabled ? "已启用" : "已暂停") + " · " + (trigger.lastStatus || "尚未运行") + (trigger.nextRunAt ? " · 下次 " + new Date(trigger.nextRunAt).toLocaleString() : "") + (trigger.error ? " · " + trigger.error : "")));
+    for (const [action, label] of [[trigger.enabled ? "pause" : "resume", trigger.enabled ? "暂停" : "启用"], ["run", "立即运行"], ["delete", "删除"]]) {
+      const button = createElement("button", "text-button", label); button.type = "button";
+      button.onclick = () => void api("/api/v1/triggers/" + encodeURIComponent(trigger.id) + (action === "delete" ? "" : "/" + action), { method: action === "delete" ? "DELETE" : "POST", ...(action === "delete" ? {} : { body: "{}" }) }).then(() => loadAutomation()).catch((error) => toast(errorText(error), "error"));
+      row.append(button);
+    }
+    const edit = createElement("button", "text-button", "编辑"); edit.type = "button";
+    edit.onclick = () => {
+      byId("triggerEnabled").checked = trigger.enabled; byId("triggerId").value = trigger.id; byId("triggerTask").value = trigger.taskId; byId("triggerKind").value = trigger.kind;
+      byId("triggerInterval").value = String((trigger.everyMs || 300000) / 1000); byId("triggerPaths").value = (trigger.paths || []).join("\n");
+      byId("triggerDebounce").value = String(trigger.debounceMs); byId("triggerOverlap").value = trigger.overlap; byId("triggerParameters").value = JSON.stringify(trigger.parameters, null, 2);
+      updateTriggerFields();
+    };
+    row.append(edit); list.append(row);
+  }
+  if (!triggers.triggers?.length) list.append(createElement("p", "subtle", "尚未配置触发器。"));
+  byId("vaultStatus").textContent = vault.unlocked ? "密钥值加密保存；列表只显示引用名称。任务使用 secretRefs 引用。" : "密钥库已锁定。请在服务环境中配置 POSIXLOOM_VAULT_KEY（32 字节密钥的 Base64），再重启服务。";
+  byId("saveSecretButton").disabled = !vault.unlocked;
+  const secrets = byId("secretList"); secrets.replaceChildren();
+  for (const entry of vault.secrets || []) {
+    const row = createElement("div", "trigger-row"); row.append(createElement("span", "", entry.reference));
+    const remove = createElement("button", "text-button", "删除"); remove.type = "button"; remove.disabled = !vault.unlocked;
+    remove.onclick = () => void api("/api/v1/secrets/" + encodeURIComponent(entry.reference), { method: "DELETE" }).then(() => loadAutomation()).catch((error) => toast(errorText(error), "error"));
+    row.append(remove); secrets.append(row);
+  }
+}
+function updateTriggerFields() {
+  const watching = byId("triggerKind").value === "watch";
+  byId("triggerInterval").disabled = watching;
+  byId("triggerPaths").disabled = !watching;
+  byId("triggerDebounce").disabled = !watching;
+}
+async function saveTrigger(event) {
+  event.preventDefault();
+  try {
+    const kind = byId("triggerKind").value;
+    const trigger = { id: byId("triggerId").value, taskId: byId("triggerTask").value, kind, parameters: JSON.parse(byId("triggerParameters").value || "{}"), enabled: byId("triggerEnabled").checked, debounceMs: Number(byId("triggerDebounce").value), overlap: byId("triggerOverlap").value, ...(kind === "interval" ? { everyMs: Number(byId("triggerInterval").value) * 1000 } : { paths: byId("triggerPaths").value.split("\n").map((path) => path.trim()).filter(Boolean) }) };
+    const { approval } = await api("/api/v1/approvals", { method: "POST", body: JSON.stringify({ trigger }) });
+    if (approval.required && !confirm("该触发器会重复执行以下操作：\n" + approval.reasons.join("\n") + "\n\n" + JSON.stringify(approval.preview?.task?.steps || [], null, 2) + "\n保存并启用？")) return;
+    await api("/api/v1/triggers", { method: "POST", body: JSON.stringify({ trigger, approvalToken: approval.token }) });
+    await loadAutomation(); toast("触发器已保存。");
+  } catch (error) { toast(errorText(error), "error"); }
+}
+async function saveSecret(event) {
+  event.preventDefault();
+  const value = byId("secretValue").value; byId("secretValue").value = "";
+  try { await api("/api/v1/secrets/" + encodeURIComponent(byId("secretReference").value), { method: "PUT", body: JSON.stringify({ value }) }); await loadAutomation(); toast("密钥已加密保存。"); }
+  catch (error) { toast(errorText(error), "error"); }
+}
 async function selectJob(id) {
   resetSelectedJob();
   const version = state.followVersion;
@@ -734,7 +915,7 @@ function loadHistoryCommand(step, job) {
 }
 
 let jobsRequestVersion = 0;
-async function loadJobs() {
+async function loadJobs(append = false) {
   const version = ++jobsRequestVersion;
   const sessionVersion = state.sessionVersion;
   const sessionId = state.sessionId;
@@ -742,13 +923,24 @@ async function loadJobs() {
   const isCurrent = () => version === jobsRequestVersion && sessionVersion === state.sessionVersion && sessionId === state.sessionId && all === elements.allHistory.checked;
   let payload;
   try {
-    payload = await api(`/api/v1/jobs${all || !sessionId ? "" : `?sessionId=${encodeURIComponent(sessionId)}`}`, {}, state, isCurrent);
+    const query = new URLSearchParams();
+    if (!all && sessionId) query.set("sessionId", sessionId);
+    if (state.capabilities.includes("job-search-v1")) {
+      byId("historySearchForm").hidden = false;
+      for (const [key, id] of [["q", "historyQuery"], ["taskId", "historyTask"], ["status", "historyStatus"], ["from", "historyFrom"], ["to", "historyTo"]]) {
+        const value = byId(id).value; if (value) query.set(key, ["from", "to"].includes(key) ? new Date(value).toISOString() : value);
+      }
+      if (append && state.historyCursor) query.set("cursor", state.historyCursor);
+    }
+    payload = await api("/api/v1/jobs" + (query.size ? "?" + query : ""), {}, state, isCurrent);
   } catch (error) {
     if (isCurrent()) throw error;
     return;
   }
   if (!isCurrent()) return;
-  state.jobs = [...(payload.jobs || [])].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  state.historyCursor = payload.nextCursor;
+  if (byId("moreJobsButton")) byId("moreJobsButton").hidden = !payload.nextCursor;
+  state.jobs = [...(append ? state.jobs : []), ...(payload.jobs || []).filter((job) => !append || !state.jobs.some((old) => old.jobId === job.jobId))].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   elements.jobList.replaceChildren();
   if (!state.jobs.length) elements.jobList.append(createElement("p", "list-empty", "此会话还没有任务。"));
   for (const job of state.jobs) {
@@ -992,7 +1184,7 @@ function renderTaskParameters() {
   elements.taskParameters.replaceChildren();
   elements.taskStepsPreview.replaceChildren();
   setExecuting(state.executing);
-  elements.taskDescription.textContent = task?.description || "选择任务后填写参数，步骤将依次执行，失败时停止。";
+  elements.taskDescription.textContent = !task ? "选择任务后填写参数。" : task.description || (task.workflow?.maxParallel > 1 ? "按依赖运行，最多 " + task.workflow.maxParallel + " 个并行步骤。" : "按依赖顺序运行步骤。") + (task.workflow?.failFast === false ? "独立步骤在其他步骤失败后继续。" : "失败后停止启动普通步骤，保留清理步骤。");
   if (!task) return;
   for (const [name, definition] of Object.entries(task.parameters || {})) {
     const label = createElement("label", "form-field", `${name}${definition.required ? " *" : ""}`);
@@ -1281,6 +1473,7 @@ async function connect() {
     if (elements.authDialog.open) elements.authDialog.close();
     elements.authError.textContent = "";
     if (!await synchronizeSessions(version)) return;
+    if (byId("automationNav")) byId("automationNav").hidden = !state.capabilities.includes("task-triggers-v1");
     await Promise.all([loadRuntime(), loadJobs(), loadCheckpoints(), loadTasks()]);
     if (version !== state.sessionVersion) return;
     const latest = state.jobs.find((job) => job.sessionId === state.sessionId);
@@ -1296,6 +1489,22 @@ async function connect() {
 }
 
 function bindEvents() {
+  byId("historySearchForm")?.addEventListener("submit", (event) => { event.preventDefault(); void loadJobs().catch((error) => toast(errorText(error), "error")); });
+  byId("moreJobsButton")?.addEventListener("click", () => void loadJobs(true).catch((error) => toast(errorText(error), "error")));
+  byId("logSearchButton")?.addEventListener("click", () => void searchLogs().catch((error) => toast(errorText(error), "error")));
+  byId("moreLogMatches")?.addEventListener("click", () => void searchLogs(true).catch((error) => toast(errorText(error), "error")));
+  byId("nextFailureButton")?.addEventListener("click", () => {
+    const failed = state.selectedJob?.steps?.filter((step) => ["failed", "interrupted"].includes(step.status)) || [];
+    if (!failed.length) { toast("没有失败步骤。"); return; }
+    const step = failed[failureIndex++ % failed.length]; byId("logStep").value = step.id;
+    const row = [...elements.jobSteps.children].find((item) => item.dataset.stepId === step.id);
+    row?.scrollIntoView({ block: "center" }); toast(step.id + ": " + (step.error?.message || jobStatus(step.status)));
+  });
+  byId("triggerKind")?.addEventListener("change", updateTriggerFields);
+  byId("triggerForm")?.addEventListener("submit", (event) => void saveTrigger(event));
+  byId("secretForm")?.addEventListener("submit", (event) => void saveSecret(event));
+  byId("refreshAutomationButton")?.addEventListener("click", () => void loadAutomation().catch((error) => toast(errorText(error), "error")));
+  byId("clearCacheButton")?.addEventListener("click", () => void api("/api/v1/cache", { method: "DELETE" }).then((payload) => toast("已清除 " + payload.cleared + " 个步骤缓存索引。")).catch((error) => toast(errorText(error), "error")));
   document.querySelectorAll(".nav-item").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));
   document.querySelectorAll("[data-mode]").forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
   document.querySelectorAll("[data-filter]").forEach((button) => button.addEventListener("click", () => {
@@ -1376,7 +1585,7 @@ function bindEvents() {
   });
   window.addEventListener("hashchange", () => {
     const view = location.hash.slice(1);
-    if (["console", "tasks", "runtime", "plugins"].includes(view)) navigate(view);
+    if (["console", "tasks", "automation", "runtime", "plugins"].includes(view)) navigate(view);
   });
 }
 
@@ -1393,7 +1602,7 @@ async function main() {
   elements.apiAddress.textContent = state.apiBaseUrl;
   elements.apiAddress.title = state.apiBaseUrl;
   const initialView = location.hash.slice(1);
-  navigate(["console", "tasks", "runtime", "plugins"].includes(initialView) ? initialView : "console");
+  navigate(["console", "tasks", "automation", "runtime", "plugins"].includes(initialView) ? initialView : "console");
   await connect();
 }
 

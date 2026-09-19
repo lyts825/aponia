@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { PosixLoomError } from "../core/errors.js";
 import { JobManager } from "../core/jobs.js";
@@ -10,7 +10,7 @@ import type { RuntimeManager } from "../core/runtime.js";
 
 function json(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item, 2); }
 function compactJson(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item); }
-const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use task list|show|run <id> [--param name=value] [--json]; job list|show|events|stream|resume|cancel|delete|preview|diff|submit [id] [--request file] [--artifact id] [--against job-id] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
+const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use secret keygen|list|set|delete [reference] [--request secret-value-file]; trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]; report [--taskId id]; cache clear; task list|show|run <id> [--param name=value] [--json]; job list|show|events|stream|recovery|resume|search|reports|cancel|delete|preview|diff|submit [id] [--request file] [--artifact id] [--against job-id] [--q text] [--status status] [--from ISO-date] [--to ISO-date] [--taskId id] [--cursor token] [--limit n] [--accept-changes] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
 
 class RemoteRequestError extends PosixLoomError {
   constructor(code: string, message: string, readonly status: number) { super(code, message); }
@@ -37,13 +37,17 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
   let maximum: number | undefined;
   let after = -1;
   let asJson = false;
+  let acceptChanges = false;
+  const filters = new URLSearchParams();
   for (let index = 1; index < args.length; index += 1) {
     const arg = args[index];
+    if (arg === "--accept-changes") { acceptChanges = true; continue; }
     if (arg === "--json") { asJson = true; continue; }
     if (!arg.startsWith("--")) { positional.push(arg); continue; }
     const value = args[++index];
     if (!value || value.startsWith("--")) throw usage();
-    if (arg === "--api-url") apiUrl = value;
+    if (["--q", "--status", "--from", "--to", "--taskId", "--cursor", "--limit", "--stepId", "--stream"].includes(arg)) filters.set(arg.slice(2), value);
+    else if (arg === "--api-url") apiUrl = value;
     else if (arg === "--token") token = value;
     else if (arg === "--request") requestFile = value;
     else if (arg === "--output") output = value;
@@ -73,6 +77,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     if (output) await writeFile(output, text, { encoding: "utf8", flag: "wx" });
     else process.stdout.write(text);
   };
+  if (group === "secret" && action === "keygen") { await emit({ key: randomBytes(32).toString("base64") }); return; }
   if (group === "task") {
     if (positional.length > (action === "list" ? 1 : 2)) throw usage();
     const tasks = new ProjectTaskStore(service);
@@ -175,8 +180,31 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     } finally { reader.releaseLock(); }
   };
   if (group === "diagnostics") { await emit((await api(`/diagnostics${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ""}`)).report); return; }
+  if (group === "secret") {
+    if (action === "list") await emit(await api("/secrets"));
+    else if (action === "delete" && id) await emit(await api("/secrets/" + encodeURIComponent(id), "DELETE"));
+    else if (action === "set" && id && requestFile) {
+      const value = await readFile(requestFile, "utf8");
+      if (Buffer.byteLength(value) > 32768) throw usage();
+      await emit(await api("/secrets/" + encodeURIComponent(id), "PUT", { value }));
+    } else throw usage();
+    return;
+  }
+  if (group === "trigger") {
+    if (action === "list") await emit(await api("/triggers"));
+    else if ((action === "save" || action === "preview") && requestFile) {
+      const bytes = await readFile(requestFile); if (bytes.length > 1024 * 1024) throw usage();
+      const body = JSON.parse(bytes.toString("utf8"));
+      await emit(await api(action === "preview" ? "/approvals" : "/triggers", "POST", body.trigger ? body : { trigger: body }));
+    } else if (id && ["pause", "resume", "run", "delete"].includes(action)) await emit(await api("/triggers/" + encodeURIComponent(id) + (action === "delete" ? "" : "/" + action), action === "delete" ? "DELETE" : "POST", action === "delete" ? undefined : {}));
+    else throw usage();
+    return;
+  }
+  if (group === "report") { await emit(await api("/reports?" + filters)); return; }
+  if (group === "cache" && action === "clear") { await emit(await api("/cache", "DELETE")); return; }
   if (group === "job") {
-    if (action === "list") { await emit(await api(`/jobs${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ""}`)); return; }
+    if (sessionId) filters.set("sessionId", sessionId);
+    if (action === "list") { await emit(await api("/jobs?" + filters)); return; }
     if (action === "submit") {
       if (!requestFile) throw usage();
       const bytes = await readFile(requestFile);
@@ -208,7 +236,9 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     if (action === "show") await emit(await api(path));
     else if (action === "events") await emit(await api(`${path}/events?after=${after}`));
     else if (action === "stream") await streamApi(`${path}/stream?after=${after}`);
-    else if (action === "resume") await emit(await api(`${path}/resume`, "POST", {}));
+    else if (action === "resume") await emit(await api(`${path}/resume`, "POST", { ...(sessionId ? { sessionId } : {}), ...(acceptChanges ? { acceptChanges: true } : {}) }));
+    else if (action === "recovery" || action === "reports") await emit(await api(path + "/" + action));
+    else if (action === "search") { filters.set("after", String(after)); await emit(await api(path + "/search?" + filters)); }
     else if (action === "preview") {
       if (!artifactId) throw usage();
       const query = maximum === undefined ? "" : `?maximum=${maximum}`;

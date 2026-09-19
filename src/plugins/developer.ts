@@ -1,5 +1,6 @@
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { readBoundedJson } from "../core/state-files.js";
 import { PosixLoomError } from "../core/errors.js";
 import { validatePluginManifest, type PluginManifest } from "./marketplace.js";
 
@@ -27,7 +28,7 @@ export function pluginTemplate(id: string, name = id): PluginManifest {
 
 export async function validatePluginFile(path: string): Promise<PluginManifest> {
   let value: unknown;
-  try { value = JSON.parse(await readFile(path, "utf8")); }
+  try { value = await readBoundedJson(path, 1024 * 1024); }
   catch { throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin manifest file is not valid UTF-8 JSON", { path }); }
   return validatePluginManifest(value);
 }

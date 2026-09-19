@@ -126,6 +126,10 @@ npm run verify
 
 `npm run verify` 会检查源码格式、Rust 格式和 Clippy（警告视为错误），构建 release Native Host，并运行 Node 与 Rust 测试。Windows CI 覆盖 Node 22/24，另外执行性能预算检查；基线与采样方法见[性能指南](performance.md)。
 
+Windows 的全量与集成测试最多同时运行 4 个测试文件，避免高核数机器把大量共享
+MSYS 安装的夹具一起启动。测试中的并发执行、取消和跨进程互斥场景仍按原来的
+并发方式验证；运行时并发配置不受测试调度限制影响。覆盖率测试采用相同的文件并发上限。
+
 ## 控制面调试
 
 ```powershell

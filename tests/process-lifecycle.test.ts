@@ -45,7 +45,10 @@ for (const reader of ["cat", "read"] as const) for (const input of ["", "partial
   const interactive = new InteractiveProcessController();
   let sent = false;
   let startupOutput = "";
-  const result = await service.execute({ sessionId, terminal: { columns: 80, rows: 24 }, interactive, timeoutMs: 5000,
+  // The shared MSYS namespace can be queued behind other integration files.
+  // This verifies EOF behavior; use the normal execution deadline so queueing
+  // cannot consume a special five-second limit before READY is emitted.
+  const result = await service.execute({ sessionId, terminal: { columns: 80, rows: 24 }, interactive,
     raw: `printf 'READY'; ${reader === "cat" ? "cat" : "read -r VALUE; printf 'READ:%s:%s' \"$?\" \"$VALUE\""}; printf 'DONE'; export POSIXLOOM_EOF_DONE=yes`,
   }, { async onOutput(event) {
     if (!sent) startupOutput += event.data.toString();
@@ -55,8 +58,8 @@ for (const reader of ["cat", "read"] as const) for (const input of ["", "partial
       await interactive.end();
     }
   } });
-  assert.equal(sent, true);
   assert.deepEqual(result.command, { kind: "exited", exitCode: 0 }, result.stderr.toString());
+  assert.equal(sent, true);
   assert.match(result.stdout.toString(), /DONE/);
   if (reader === "read") assert.ok(result.stdout.includes(Buffer.from(`READ:1:${input}DONE`)));
   else if (input) assert.match(result.stdout.toString(), /partial/);

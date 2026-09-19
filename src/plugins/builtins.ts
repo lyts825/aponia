@@ -1,13 +1,14 @@
 /** First-party capabilities implemented through the same contracts as custom plugins. */
 import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { classify } from "../core/classifier.js";
 import { buildNativeEnv, buildPosixEnv } from "../core/env.js";
 import { PosixLoomError } from "../core/errors.js";
 import { runProcess } from "../core/process.js";
 import { DEFAULT_NATIVE_ADAPTERS, DEFAULT_REGISTRY } from "../core/registry.js";
-import { buildShellScript, canonicalShellHostPath, toMixedPath } from "../core/shell.js";
+import { buildShellScript, canonicalShellHostPath, quotePosix, toMixedPath } from "../core/shell.js";
 import { shellNamespaceIdentity } from "../core/shell-namespace.js";
 import type { ExecutionPlan, MountBootstrap, NativeExecutionPlan, ShellExecutionPlan } from "../core/types.js";
 import {
@@ -177,12 +178,24 @@ const shellBackend: ExecutionBackend = {
     if (plan.mode !== "shell") throw new PosixLoomError("BACKEND_PLAN_MISMATCH", "MSYS2 backend received a non-shell plan");
     if (process.platform === "win32" && !hostPath) throw new PosixLoomError("NATIVE_HOST_MISSING", "Windows Shell execution requires the Native Host for shared MSYS mounts and process-tree isolation; run npm run build:host or use a complete Runtime");
     const shellNamespace = process.platform === "win32" ? shellNamespaceIdentity(plan.bashExecutable) : undefined;
+    const bootstrapPath = `${plan.stateReportPath}.bootstrap`;
+    let bootstrapCreated = false;
     try {
       const temporaryDirectory = canonicalShellHostPath(runtime.mountTable.toHost("/tmp"));
+      const script = buildShellScript(plan);
+      if (plan.terminal) {
+        // The command plus inherited exports can exceed Windows/MSYS argv
+        // limits. Keep terminal stdin available to the user's read/cat while
+        // sourcing the bootstrap through a short, exactly quoted -c argument.
+        const bootstrap = await open(bootstrapPath, "wx", 0o600);
+        bootstrapCreated = true;
+        try { await bootstrap.writeFile(script); }
+        finally { await bootstrap.close(); }
+      }
       return await runProcess({
         program: plan.bashExecutable,
         shellNamespace,
-        args: plan.terminal ? ["--noprofile", "--norc", "-c", buildShellScript(plan)] : ["--noprofile", "--norc", "-s"],
+        args: plan.terminal ? ["--noprofile", "--norc", "-c", `builtin source ${quotePosix(toMixedPath(bootstrapPath))}`] : ["--noprofile", "--norc", "-s"],
         cwd: runtime.mountTable.toHost(plan.cwdVirtual),
         // MSYS initializes its fixed /tmp mount BEFORE the wrapper runs. A POSIX
         // '/tmp' here would resolve against the current drive (e.g. C:\\tmp).
@@ -191,7 +204,7 @@ const shellBackend: ExecutionBackend = {
         env: { ...plan.envPosix, TMP: temporaryDirectory, TEMP: temporaryDirectory, TMPDIR: temporaryDirectory },
         timeoutMs: plan.timeoutMs,
         cancelGraceMs: runtime.config.runtime.process.cancelGraceMs,
-        input: plan.terminal ? undefined : buildShellScript(plan),
+        input: plan.terminal ? undefined : script,
         reportPath: plan.stateReportPath,
         hostPath,
         signal,
@@ -204,6 +217,7 @@ const shellBackend: ExecutionBackend = {
         interactive,
       });
     } finally {
+      if (bootstrapCreated) rmSync(bootstrapPath, { force: true });
       rmSync(plan.stateReportPath, { force: true });
       rmSync(`${plan.stateReportPath}.command`, { force: true });
     }

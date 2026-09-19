@@ -43,6 +43,25 @@ schemaVersion 1 基线因测量方法不同不能直接用于自动比较。更�
 
 ## 快路径评估
 
+命令转译可单独测量（先执行 `npm run build`）：
+
+~~~powershell
+node scripts/benchmark.mjs --case translate.classify --samples 30 --warmup 5 --check --output artifacts/translate-classify.json
+node scripts/benchmark.mjs --case translate.rg-trusted --samples 30 --warmup 5 --check --output artifacts/translate-trusted.json
+node scripts/benchmark.mjs --case translate.rg-workspace-guard --samples 30 --warmup 5 --check --output artifacts/translate-guard.json
+~~~
+
+这些场景也包含在 `--extended` 中。分类场景每个样本运行 5000 条命令（5 种输入，
+含 32 路径的长命令）；路径场景每条命令含 32 个实际存在的文件，trusted 每个样本
+运行 100 条，workspace-guard 运行 10 条。p50/p95 是**整批毫秒数**，
+`observations.commandsPerSecond` 为相应吞吐量。测量包含结果检查，不包含启动进程；
+不能把转译阶段的降幅当作命令端到端延迟降幅。
+
+分类器在同一次扫描中处理引号、转义和 Shell 语法；普通空白仅以空格、Tab 分词，
+保留 Unicode 空白和转义的尾随空格，字面回车保守回退到 Shell。适配器复用策略门
+本次调用的物理校验结果，避免同一路径重复校验。没有新增跨命令文件系统缓存；
+链接改指向、悬空链接和运行时只读检查仍逐次生效。
+
 默认仍只有经过适配的 git、rg、node 原生快路径。开发模式的 PATH 发现直接访问
 文件系统，不再启动 where.exe/which；正向缓存 2 秒、负向缓存 250 毫秒、最多
 256 项，PATH/PATHEXT/cwd 变化会改变缓存键。发布模式仍使用 Runtime 内固定入口，

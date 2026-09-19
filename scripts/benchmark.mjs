@@ -126,6 +126,48 @@ try {
     if (!collector.finish().truncated || collector.totalBytes !== 64 * 1024 * 1024) throw new Error("Output collector benchmark failed");
   }]);
 
+  // Batch pure translation work so timer/await overhead does not dominate. These
+  // cases exclude process startup and keep policy checks enabled in guarded mode.
+  if (options.extended || options.case?.startsWith("translate.")) {
+    const [{ classify }, { DEFAULT_NATIVE_ADAPTERS }, { PolicyGate }] = await Promise.all(
+      ["core/classifier.js", "core/registry.js", "core/policy.js"].map((path) => import(pathToFileURL(join(moduleRoot, path)).href)),
+    );
+    const corpus = [
+      "rg -n 'TODO fix' /workspace/src", 'git -C /workspace status --short',
+      'node -p "40 + 2"', "rg 'literal $HOME' /workspace",
+      "rg needle " + Array.from({ length: 32 }, (_, index) => `/workspace/src/file-${index}.ts`).join(" "),
+    ];
+    cases.push(["translate.classify", () => {
+      for (let index = 0; index < 1000; index += 1) {
+        for (const raw of corpus) {
+          const result = classify(raw);
+          if (result.kind !== "simple" || !result.argv?.length) throw new Error("Classification benchmark changed command semantics");
+        }
+      }
+      return { commands: 1000 * corpus.length };
+    }]);
+    const adapter = DEFAULT_NATIVE_ADAPTERS.find((entry) => entry.id === "rg-v1");
+    if (!adapter) throw new Error("Candidate has no ripgrep adapter");
+    const paths = Array.from({ length: 32 }, (_, index) => `/workspace/input-${index}.txt`);
+    await Promise.all(paths.map((path) => writeFile(runtime.mountTable.toHost(path), "benchmark\n")));
+    for (const profile of ["trusted", "workspace-guard"]) {
+      const gate = new PolicyGate(profile, runtime.config.runtime.policy.profiles[profile], runtime.mountTable, runtime.snapshot);
+      const argv = ["rg", "needle", ...paths];
+      const expected = paths.map((path) => runtime.mountTable.toHost(path));
+      const iterations = profile === "trusted" ? 100 : 10;
+      cases.push([`translate.rg-${profile}`, () => {
+        for (let index = 0; index < iterations; index += 1) {
+          const result = adapter.adapt(argv, runtime.mountTable, gate);
+          if (result.decisions.length !== paths.length || expected.some((path, offset) => result.argv[offset + 2] !== path)
+            || result.decisions.some((decision) => decision.physicalCheck !== (profile === "trusted" ? "not-applicable" : "passed"))) {
+            throw new Error("Path translation benchmark changed argv or skipped policy validation");
+          }
+        }
+        return { commands: iterations };
+      }]);
+    }
+  }
+
   // Extended cases measure actual process/Host/transport work, not only buffers.
   if (options.extended || options.case?.startsWith("load.")) {
     const outputScript = (bytes) => `const b=Buffer.alloc(65536,97);let n=${bytes / 65536};function pump(){while(n-->0){if(!process.stdout.write(b)){process.stdout.once('drain',pump);return;}}}pump();`;
@@ -224,6 +266,7 @@ try {
     for (const [name, limit] of Object.entries(profile)) {
       if (options.case && name !== options.case) continue;
       if (name.startsWith("load.") && !options.extended && !options.case?.startsWith("load.")) continue;
+      if (name.startsWith("translate.") && !options.extended && !options.case?.startsWith("translate.")) continue;
       const result = results[name];
       checks.push({ name, rule: "absolute-p95", actual: result?.p95 ?? null, limit, passed: Boolean(result && result.p95 <= limit) });
     }
@@ -242,7 +285,7 @@ try {
       checks.push({ name, rule: "baseline-p50", actual: result.p50, limit, passed: result.p50 <= limit });
     }
   }
-  const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
+  const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", translation: "batched classification (5000 commands) or ripgrep argv adaptation (100 trusted / 10 guarded commands, 32 paths each); includes result checks, excludes process startup", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
   const report = { schemaVersion: 2, timestamp: new Date().toISOString(), environment, methodology, initializationTimings: runtime.info().initializationTimings, options, results, skipped, checks, passed: checks.every((check) => check.passed) };
   const json = JSON.stringify(report, null, 2) + "\n";
   if (options.output) { await mkdir(dirname(options.output), { recursive: true }); await writeFile(options.output, json); console.error("Benchmark report: " + options.output); }

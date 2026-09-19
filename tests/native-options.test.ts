@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { PosixLoomService } from "../src/core/service.js";
@@ -17,6 +17,69 @@ test("native ripgrep searches path-like patterns after separate option values", 
     assert.equal(completion.backend, "native");
     assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
     assert.equal(completion.stdout.toString().trim(), "literal /workspace marker");
+  }
+});
+
+test("native ripgrep accepts late patterns, clustered flags and a dash pattern", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  if ((await service.explain({ kind: "argv", sessionId, argv: ["rg", "--version"] })).backend !== "native") {
+    context.skip("Native ripgrep is unavailable"); return;
+  }
+  await writeFile(join(root, "input.txt"), "literal /marker - value\n");
+  await writeFile(join(root, "patterns.txt"), "/marker\n");
+  for (const args of [
+    ["/workspace/input.txt", "-e", "/marker"],
+    ["/workspace/input.txt", "--regexp=/marker"],
+    ["-ie/marker", "/workspace/input.txt"],
+    ["-ie", "/marker", "/workspace/input.txt"],
+    ["-if/workspace/patterns.txt", "/workspace/input.txt"],
+    ["-if", "/workspace/patterns.txt", "/workspace/input.txt"],
+    ["-", "/workspace/input.txt"],
+  ]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv: ["rg", ...args] });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, `${JSON.stringify(args)}: ${completion.stderr}`);
+    assert.equal(completion.stdout.toString().trim(), "literal /marker - value");
+  }
+  const files = await service.execute({ kind: "argv", sessionId, argv: ["rg", "/workspace/input.txt", "--files"] });
+  assert.deepEqual(files.command, { kind: "exited", exitCode: 0 }, files.stderr.toString());
+  assert.equal(files.stdout.toString().trim(), join(root, "input.txt"));
+});
+
+test("text native commands preserve Unicode whitespace and escaped trailing spaces", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  await writeFile(join(root, "args.cjs"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
+  for (const [suffix, expected] of [
+    ["left\u00a0right\u00a0", ["left\u00a0right\u00a0"]],
+    ["left\u3000right", ["left\u3000right"]],
+    ["trailing\\ ", ["trailing "]],
+    ["\\\n value", ["value"]],
+  ] as const) {
+    const completion = await service.execute({ sessionId, raw: `node /workspace/args.cjs ${suffix}` });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stderr.toString());
+    assert.deepEqual(JSON.parse(completion.stdout.toString()), expected);
+  }
+});
+
+test("native git clones and adds worktrees with explicit option separators", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  for (const argv of [
+    ["git", "init", "/workspace/source"],
+    ["git", "-C", "/workspace/source", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"],
+    ["git", "clone", "--", "/workspace/source", "/workspace/clone-separated"],
+    ["git", "-c", "core.autocrlf=false", "clone", "/workspace/source", "/workspace/clone-configured"],
+    ["git", "-C", "/workspace/source", "worktree", "add", "--", "/workspace/worktree"],
+  ]) {
+    const completion = await service.execute({ kind: "argv", sessionId, argv });
+    assert.equal(completion.backend, "native");
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, `${JSON.stringify(argv)}: ${completion.stderr}`);
+  }
+  for (const directory of ["clone-separated", "clone-configured", "worktree"]) {
+    assert.ok(await stat(join(root, directory, ".git")));
   }
 });
 

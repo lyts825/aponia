@@ -19,7 +19,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { dirname, resolve, win32 } from "node:path";
 import { PosixLoomError } from "./errors.js";
 import { isHostPathInside, MountTable, physicalCheck } from "./path.js";
-import type { HostPath, PathIntent, PolicyProfile, RuntimeSnapshot, VirtualPath } from "./types.js";
+import type { HostPath, PathDecision, PathIntent, PolicyProfile, RuntimeSnapshot, VirtualPath } from "./types.js";
 
 /**
  * 判断虚拟路径 candidate 是否位于 root 之下（含 root 自身）。
@@ -161,14 +161,15 @@ export class PolicyGate {
    *
    * @param hostPath 待访问的宿主路径
    * @param intent 访问意图
+   * @returns 本次物理校验结果，供路径决策复用；trusted 返回 not-applicable。
    * @throws {PosixLoomError} POLICY_RUNTIME_READ_ONLY -- 只读运行时根收到写/创建意图
    */
-  assertPath(hostPath: HostPath, intent: PathIntent): void {
-    if (this.trusted) return;
+  assertPath(hostPath: HostPath, intent: PathIntent): PathDecision["physicalCheck"] {
+    if (this.trusted) return "not-applicable";
     if (this.profile.runtimeReadOnly && (intent === "write" || intent === "create") && isHostPathInside(this.snapshot.runtimeRoot, hostPath)) {
       throw new PosixLoomError("POLICY_RUNTIME_READ_ONLY", "RuntimeRoot is read-only under workspace-guard", { hostPath, intent });
     }
-    physicalCheck(hostPath, this.allowedHostRoots(intent), intent);
+    return physicalCheck(hostPath, this.allowedHostRoots(intent), intent);
   }
 
   /**

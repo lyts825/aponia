@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { RuntimeManager } from "../src/core/runtime.js";
@@ -94,6 +94,42 @@ test("batch Shell scripts exceeding the Windows command-line limit still finish 
   assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_LONG_COMMAND, "yes");
 });
 
+test("terminal Shell materializes long scripts, retains stdin and cleans up bootstrap files", { skip: process.platform !== "win32" }, async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const interactive = new InteractiveProcessController();
+  const pending = service.execute({ sessionId, interactive, terminal: { columns: 100, rows: 24 },
+    envDelta: { POSIXLOOM_LONG_VALUE: "v".repeat(8000) },
+    raw: `#${"x".repeat(40000)}\nread -r VALUE; printf 'long-terminal:%s\\n' "$VALUE"; export POSIXLOOM_LONG_COMMAND=yes`,
+  });
+  const [completion] = await Promise.all([pending, interactive.write("input preserved\r")]);
+  assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, completion.stdout.toString());
+  assert.match(completion.stdout.toString(), /long-terminal:input preserved/);
+  assert.equal(completion.state.kind, "committed", inspect(completion.state));
+  assert.equal(service.sessionSnapshot(sessionId).exportedEnv.POSIXLOOM_LONG_COMMAND, "yes");
+  assert.deepEqual((await readdir(join(runtime.config.dataRoot, "tmp"))).filter((name) => name.startsWith("posixloom-")), []);
+});
+
+test("terminal Shell removes temporary scripts after early exit and cancellation", { skip: process.platform !== "win32" }, async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const exited = await service.execute({ sessionId, raw: "exit 9", terminal: { columns: 80, rows: 24 }, interactive: new InteractiveProcessController() });
+  assert.deepEqual(exited.command, { kind: "exited", exitCode: 9 });
+  assert.deepEqual((await readdir(join(runtime.config.dataRoot, "tmp"))).filter((name) => name.startsWith("posixloom-")), []);
+  const controller = new AbortController();
+  let output = "";
+  const cancelled = await service.execute({ sessionId, raw: "printf 'cleanup-ready'; read -r WAIT", signal: controller.signal,
+    terminal: { columns: 80, rows: 24 }, interactive: new InteractiveProcessController(),
+  }, { onOutput(event) {
+    output += event.data.toString();
+    if (output.includes("cleanup-ready")) controller.abort();
+  } });
+  assert.equal(cancelled.command.kind, "cancelled");
+  assert.deepEqual((await readdir(join(runtime.config.dataRoot, "tmp"))).filter((name) => name.startsWith("posixloom-")), []);
+});
+
 test("Shell reports use runtime tools while preserving the user's command functions", async (context) => {
   const { runtime } = await runtimeFixture(context);
   if (!runtime.findBash()) { context.skip("Bash is unavailable"); return; }
@@ -153,7 +189,7 @@ for (const shellopts of ["xtrace", "verbose", "verbose:xtrace"]) {
       const output = Buffer.concat([completion.stdout, completion.stderr]);
       assert.equal(output.includes(Buffer.from(secret)), false, `${terminal ? "terminal" : "batch"} command secrets must stay out of captured output`);
       assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false, "Command secrets must stay out of streamed output");
-      assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 });
+      assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, output.toString());
       assert.equal(completion.state.kind, "committed", inspect(completion.state));
       assert.match(output.toString(), /public-output/);
       if (shellopts.includes("xtrace")) assert.match(output.toString(), /\+ builtin printf .*command-trace-marker/);
@@ -200,7 +236,7 @@ for (const options of ["-x", "-v", "-aeuxv"]) {
     assert.equal(completion.stdout.includes(Buffer.from(secret)), false, "bootstrap values must stay out of stdout");
     assert.equal(completion.stderr.includes(Buffer.from(secret)), false, "bootstrap values must stay out of stderr");
     assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false, "bootstrap values must stay out of streamed output");
-    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 });
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, Buffer.concat([completion.stdout, completion.stderr]).toString());
     assert.equal(completion.state.kind, "committed", inspect(completion.state));
     assert.equal(completion.stdout.toString(), `user-trace-marker\n${expected.SHELLOPTS}\n${expected.BASHOPTS}\n`);
     if (options.includes("x")) assert.match(completion.stderr.toString(), /\+ builtin printf .*user-trace-marker/);
@@ -235,7 +271,7 @@ test("inherited Shell trace options from envDelta protect batch and terminal boo
     const output = Buffer.concat([completion.stdout, completion.stderr]);
     assert.equal(output.includes(Buffer.from(secret)), false, `${terminal ? "terminal" : "batch"} bootstrap values must stay private`);
     assert.equal(Buffer.concat(streamed).includes(Buffer.from(secret)), false, "bootstrap values must stay out of streamed output");
-    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 });
+    assert.deepEqual(completion.command, { kind: "exited", exitCode: 0 }, output.toString());
     assert.equal(completion.state.kind, "committed", inspect(completion.state));
     assert.match(output.toString(), /# POSIXLOOM_VERBOSE_DELTA_MARKER/);
     assert.match(output.toString(), /\+ builtin printf .*delta-user-trace-marker/);

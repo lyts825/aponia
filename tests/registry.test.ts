@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { PolicyGate } from "../src/core/policy.js";
 import { NativeRegistry } from "../src/core/registry.js";
+import { runtimeFixture } from "./helpers/runtime-fixture.js";
 import { RuntimeManager } from "../src/core/runtime.js";
 
 test("git init translates its explicit virtual destination as a create path", async () => {
@@ -246,4 +248,84 @@ test("git write commands use write/create policy intents", async (context) => {
     () => registry.resolve("git", ["git", "worktree", "add", "/posixloom/runtime/evil"], runtime.snapshot, runtime.mountTable, guarded),
     (error: any) => error?.code === "POLICY_RUNTIME_READ_ONLY" || error?.code === "POLICY_PATH_DENIED",
   );
+});
+
+test("ripgrep recognizes patterns and file-list modes after positional paths", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const gate = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "rg" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  for (const argv of [
+    ["rg", "/workspace", "-e", "/pattern"],
+    ["rg", "/workspace", "--regexp=/pattern"],
+    ["rg", "/workspace", "--files"],
+    ["rg", "-ie/pattern", "/workspace"],
+    ["rg", "-nie", "/pattern", "/workspace"],
+    ["rg", "-if/workspace/patterns", "/workspace"],
+    ["rg", "-nf", "/workspace/patterns", "/workspace"],
+    ["rg", "-g", "--files", "/pattern", "/workspace"],
+    ["rg", "-ig", "/glob", "/pattern", "/workspace"],
+    ["rg", "-", "/workspace"],
+    ["rg", "--", "-needle", "/workspace"],
+  ]) {
+    const result = registry.resolve("rg", argv, runtime.snapshot, runtime.mountTable, gate)!.adapter;
+    const expected = argv.map((argument) => argument === "/workspace" ? runtime.config.workspace
+      : argument === "/workspace/patterns" ? join(runtime.config.workspace, "patterns")
+        : argument === "-if/workspace/patterns" ? `-if${join(runtime.config.workspace, "patterns")}` : argument);
+    assert.deepEqual(result.argv, expected, JSON.stringify(argv));
+    assert.deepEqual(result.decisions.map((decision) => decision.argumentIndex),
+      expected.flatMap((argument, index) => argument !== argv[index] ? [index] : []), JSON.stringify(argv));
+  }
+});
+
+test("git clone and worktree preserve path intents across global options and separators", async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const trusted = new PolicyGate("trusted", runtime.config.runtime.policy.profiles.trusted, runtime.mountTable, runtime.snapshot);
+  const guarded = new PolicyGate("workspace-guard", runtime.config.runtime.policy.profiles["workspace-guard"], runtime.mountTable, runtime.snapshot);
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "git" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  for (const argv of [
+    ["git", "clone", "--", "/workspace/source", "/workspace/destination"],
+    ["git", "-c", "core.autocrlf=false", "clone", "/workspace/source", "/workspace/destination"],
+    ["git", "clone", "--shallow-exclude", "release", "/workspace/source", "/workspace/destination"],
+  ]) {
+    const result = registry.resolve("git", argv, runtime.snapshot, runtime.mountTable, trusted)!.adapter;
+    assert.deepEqual(result.decisions.map(({ intent }) => intent), ["read", "create"], JSON.stringify(argv));
+  }
+  for (const argv of [
+    ["git", "clone", "--", "/workspace/source", "/posixloom/runtime/forbidden"],
+    ["git", "worktree", "add", "--", "/posixloom/runtime/forbidden"],
+    ["git", "worktree", "remove", "--", "/posixloom/runtime/forbidden"],
+  ]) {
+    assert.throws(() => registry.resolve("git", argv, runtime.snapshot, runtime.mountTable, guarded),
+      (error: any) => error?.code === "POLICY_RUNTIME_READ_ONLY" || error?.code === "POLICY_PATH_DENIED", JSON.stringify(argv));
+  }
+});
+
+test("native translation reports physical results and rechecks changed junction targets", async (context) => {
+  const { runtime, root } = await runtimeFixture(context);
+  const allowed = join(root, "allowed"), outside = join(root, "outside"), link = join(allowed, "link");
+  await mkdir(allowed);
+  await mkdir(outside);
+  await writeFile(join(allowed, "input.txt"), "allowed\n");
+  await writeFile(join(outside, "input.txt"), "outside\n");
+  const gate = new PolicyGate("workspace-guard", {
+    mode: "guardrail", knownReadRoots: ["/workspace/allowed"], knownWriteRoots: ["/workspace/allowed"], runtimeReadOnly: true,
+  }, runtime.mountTable, runtime.snapshot);
+  const registry = new NativeRegistry(runtime.registry.list().map((descriptor) => (
+    descriptor.name === "rg" ? { ...descriptor, executable: process.execPath } : descriptor
+  )));
+  const adapt = (path: string) => registry.resolve("rg", ["rg", "needle", path], runtime.snapshot, runtime.mountTable, gate)!.adapter;
+  assert.equal(adapt("/workspace/allowed/input.txt").decisions[0].physicalCheck, "passed");
+  assert.equal(adapt("/workspace/allowed/future/input.txt").decisions[0].physicalCheck, "best-effort");
+  await symlink(allowed, link, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(adapt("/workspace/allowed/link/input.txt").decisions[0].physicalCheck, "passed");
+  await unlink(link);
+  await symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => adapt("/workspace/allowed/link/input.txt"), { code: "POLICY_PATH_DENIED" });
+  await unlink(link);
+  await symlink(join(outside, "missing"), link, process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => adapt("/workspace/allowed/link/input.txt"), { code: "POLICY_PATH_DENIED" });
 });

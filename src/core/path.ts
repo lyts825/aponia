@@ -96,7 +96,10 @@ export class MountTable {
   /** 查找虚拟路径命中的挂载点：须整路径相等，或严格以 "挂载点/" 开头
    *  （避免 /home2 误命中 /home）；entries 已按长度降序，首个命中即最长前缀。 */
   findMount(path: VirtualPath): MountSpec | undefined {
-    const normalized = normalizeVirtual(path);
+    return this.findNormalizedMount(normalizeVirtual(path));
+  }
+
+  private findNormalizedMount(normalized: VirtualPath): MountSpec | undefined {
     return this.entries.find((entry) => normalized === entry.virtualPath
       || (entry.virtualPath === "/" ? normalized.startsWith("/") : normalized.startsWith(`${entry.virtualPath}/`)));
   }
@@ -118,7 +121,7 @@ export class MountTable {
     // //server/share 形式直通 UNC，不走挂载表
     if (input.startsWith("//")) return `\\\\${input.slice(2).replaceAll("/", "\\")}`;
     const normalized = normalizeVirtual(input);
-    const mount = this.findMount(normalized);
+    const mount = this.findNormalizedMount(normalized);
     if (mount) {
       // 去掉挂载点前缀，剩余部分拼接到宿主目录之后
       const suffix = normalized.slice(mount.virtualPath.length).replace(/^\//, "");

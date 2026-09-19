@@ -54,6 +54,7 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     .map(([key, value]) => `export ${key}=${quotePosix(value)}`)
     .join("\n");
   const commandScriptPath = toMixedPath(`${plan.stateReportPath}.command`);
+  const cleanupPaths = [commandScriptPath, ...(plan.terminal ? [toMixedPath(`${plan.stateReportPath}.bootstrap`)] : [])].map(quotePosix).join(" ");
   return [
     // SHELLOPTS can enable tracing before the first script line. Save flags in
     // an array (never exported by allexport) and hide bootstrap environment
@@ -71,7 +72,7 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     // current shell. Register cleanup before writing it: this covers early exits,
     // startup failures, and signal-driven termination in addition to the backend's
     // normal finally cleanup. Remove it as soon as sourcing completes below.
-    `${cleanupFunction}() { builtin local __posixloom_status=$?; command rm -f -- ${quotePosix(commandScriptPath)}; return "$__posixloom_status"; }`,
+    `${cleanupFunction}() { builtin local __posixloom_status=$?; command rm -f -- ${cleanupPaths}; return "$__posixloom_status"; }`,
     `trap ${cleanupFunction} EXIT HUP INT TERM`,
     // Write the body while both trace modes are disabled. Otherwise Bash logs
     // the entire script, including secrets whose commands turn tracing off.

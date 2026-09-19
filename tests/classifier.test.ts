@@ -31,3 +31,30 @@ test("simple tokenizer follows POSIX double-quote backslash rules", () => {
   assert.equal(classify("echo '$HOME'").kind, "simple");
   assert.equal(classify("echo 'unterminated").kind, "shell-required");
 });
+
+test("classifier preserves non-shell whitespace and trailing escaped data", () => {
+  for (const character of ["\u00a0", "\u2003", "\u3000", "\v", "\f", "\r"]) {
+    const raw = `rg left${character}right${character}`;
+    assert.deepEqual(tokenizeSimple(raw), ["rg", `left${character}right${character}`], JSON.stringify(raw));
+    if (character !== "\r") assert.deepEqual(classify(raw).argv, ["rg", `left${character}right${character}`]);
+  }
+  assert.deepEqual(classify("rg needle\\ ").argv, ["rg", "needle "]);
+  assert.deepEqual(classify("\u00a0rg needle").argv, ["\u00a0rg", "needle"]);
+  assert.deepEqual(tokenizeSimple("rg \\\r"), ["rg", "\r"]);
+  assert.deepEqual(tokenizeSimple('rg "a\\\rb"'), ["rg", "a\\\rb"]);
+  for (const raw of ["rg \\\r", 'rg "a\\\rb"', "rg 'a\rb'", 'rg "a\rb"']) {
+    assert.equal(classify(raw).kind, "shell-required", JSON.stringify(raw));
+  }
+});
+
+test("line continuations disappear without creating empty arguments", () => {
+  assert.deepEqual(tokenizeSimple("rg \\\n needle"), ["rg", "needle"]);
+  assert.deepEqual(tokenizeSimple("rg \\\n"), ["rg"]);
+  assert.deepEqual(tokenizeSimple("rg a\\\nb"), ["rg", "ab"]);
+  assert.deepEqual(tokenizeSimple('rg "a\\\nb"'), ["rg", "ab"]);
+  assert.deepEqual(tokenizeSimple("rg '' \"\""), ["rg", "", ""]);
+  assert.deepEqual(classify("\n \trg needle\n\t ").argv, ["rg", "needle"]);
+  assert.equal(classify("rg needle\nrg other").kind, "shell-required");
+  assert.equal(classify("rg needle\n''").kind, "shell-required");
+  assert.equal(classify("rg needle\n\\other").kind, "shell-required");
+});

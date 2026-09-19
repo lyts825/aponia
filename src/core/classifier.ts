@@ -20,70 +20,32 @@ const BUILTINS = new Set(["cd", "export", "unset", "source", ".", "alias", "set"
 const SHELL_KEYWORDS = new Set(["for", "while", "until", "if", "then", "else", "elif", "fi", "case", "esac", "function", "select", "time", "coproc"]);
 
 /**
- * 检测文本中是否存在未被引号包裹的 shell 语法字符。
- * 逐字符扫描并跟踪单/双引号与反斜杠转义状态，只有"引号外"（即真正会被
- * shell 解释）的位置才判定为语法：管道/逻辑/重定向/命令替换（|&;<>`）、
- * 变量与命令展开（$）、通配符（* ?）以及字符组（[）都意味着必须交给
- * 真实 shell 执行——native 路径按字面量处理会改变语义。
- * 注意 [ 采取保守判定：只要出现（无论是否成对）就视为 shell 语法。
- * @param raw 原始命令文本
- * @returns true 表示检测到 shell 语法
- */
-function hasShellSyntax(raw: string): boolean {
-  let quote: "single" | "double" | undefined;
-  for (let i = 0; i < raw.length; i += 1) {
-    const char = raw[i];
-    if (quote === "single") {
-      if (char === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "double") {
-      if (char === '"') {
-        quote = undefined;
-        continue;
-      }
-      if (char === "\\") {
-        const next = raw[i + 1];
-        // Within double quotes, backslash is special only before these characters.
-        if (next !== undefined && "$`\"\\\n".includes(next)) i += 1;
-        continue;
-      }
-      // Parameter and command substitution remain active inside double quotes.
-      if (char === "$" || char === "`") return true;
-      continue;
-    }
-    if (char === "\\") {
-      if (raw[i + 1] === "\n" || raw[i + 1] === "\r") return true;
-      i += 1;
-      continue;
-    }
-    if (char === "'") { quote = "single"; continue; }
-    if (char === '"') { quote = "double"; continue; }
-    // Newlines, grouping, comments, tilde/brace expansion and glob syntax all
-    // require Bash. The deliberately conservative set protects native semantics.
-    if ("\r\n|&;<>(){}$`*?[]~#".includes(char)) return true;
-  }
-  return false;
-}
-
-/**
  * 按近似 POSIX shell 的引号/转义规则把原始文本切分为 argv。
  * 采用保守策略：凡是本函数无法忠实表达的输入一律返回 null——引号外出现
  * 运算符字符（|&;<>）、结尾仍有未闭合的引号或悬空转义符、以及切分结果
  * 为空，都视为"不可安全切分"，交由上层改走 shell 路径。
  * 注意：$、*、?、`、[ 等字符不会在这里被拒绝（它们可能合法地出现在
- * token 中），是否构成 shell 语法由 hasShellSyntax 单独判定。
+ * token 中），扫描器同时记录它们是否构成 shell 语法，供 classify 使用。
  * @param raw 原始命令文本
  * @returns argv 数组；无法安全切分时返回 null
  */
 export function tokenizeSimple(raw: string): string[] | null {
+  const { argv } = scanSimple(raw);
+  return argv?.length ? argv : null;
+}
+
+/** Tokenization and syntax detection share one quote/escape state machine. */
+function scanSimple(raw: string): { argv: string[] | null; shellSyntax: boolean } {
   const tokens: string[] = [];
   let token = "";
   let quote: "single" | "double" | undefined;
   let started = false;
+  let shellSyntax = false;
+  let commandSeparator = false;
   for (let i = 0; i < raw.length; i += 1) {
     const char = raw[i];
     if (quote === "single") {
+      if (char === "\r") shellSyntax = true;
       if (char === "'") quote = undefined;
       else token += char;
       started = true;
@@ -97,47 +59,55 @@ export function tokenizeSimple(raw: string): string[] | null {
       }
       if (char === "\\") {
         const next = raw[i + 1];
-        if (next === undefined) return null;
+        if (next === undefined) return { argv: null, shellSyntax };
         if ("$`\"\\".includes(next)) {
           token += next;
           i += 1;
         } else if (next === "\n") i += 1;
-        else if (next === "\r") {
-          i += raw[i + 2] === "\n" ? 2 : 1;
-        } else token += "\\";
+        else token += "\\";
         started = true;
         continue;
       }
+      if (char === "$" || char === "`" || char === "\r") shellSyntax = true;
       token += char;
       started = true;
       continue;
     }
     if (char === "\\") {
       const next = raw[i + 1];
-      if (next === undefined) return null;
-      if (next === "\n") i += 1;
-      else if (next === "\r") i += raw[i + 2] === "\n" ? 2 : 1;
-      else { token += next; i += 1; }
+      if (next === undefined) return { argv: null, shellSyntax };
+      if (next === "\n") { i += 1; continue; }
+      // MSYS Bash's treatment of literal CR differs from POSIX text parsing.
+      // Keep the tokenizer lossless, but delegate execution of CR to the shell.
+      if (next === "\r") shellSyntax = true;
+      if (commandSeparator) shellSyntax = true;
+      token += next;
+      i += 1;
       started = true;
       continue;
     }
+    if (commandSeparator && char !== " " && char !== "\t" && char !== "\n") shellSyntax = true;
     // 引号开合切换词法状态；引号字符本身不进入 token，但标记 token 已开始
     if (char === "'") { quote = "single"; started = true; continue; }
     if (char === '"') { quote = "double"; started = true; continue; }
-    // 引号外的空白作为 token 分隔符（空 token 不产生）
-    if (/\s/.test(char)) {
+    // Bash blanks are space/tab, not JavaScript's Unicode whitespace class.
+    // Leading/trailing blank lines are harmless; a token after an unquoted
+    // newline starts another command and must go through the shell.
+    if (char === " " || char === "\t" || char === "\n") {
       if (started) { tokens.push(token); token = ""; started = false; }
+      if (char === "\n" && tokens.length) commandSeparator = true;
       continue;
     }
     // 引号外的运算符字符：存在管道/重定向等语法，本函数无法表达，放弃切分
-    if ("|&;<>(){}".includes(char)) return null;
+    if ("|&;<>(){}".includes(char)) return { argv: null, shellSyntax: true };
+    if ("\r$`*?[]~#".includes(char)) shellSyntax = true;
     token += char;
     started = true;
   }
   // 结尾残留未闭合的引号或转义：输入不完整，拒绝切分
-  if (quote) return null;
+  if (quote) return { argv: null, shellSyntax };
   if (started) tokens.push(token);
-  return tokens.length ? tokens : null;
+  return { argv: tokens, shellSyntax };
 }
 
 /**
@@ -159,10 +129,10 @@ export function tokenizeSimple(raw: string): string[] | null {
  * @returns 分类结果；reason 描述判定依据（同时进入 trace，便于审计）
  */
 export function classify(raw: string): ClassifiedCommand {
-  const trimmed = raw.trim();
+  // Trimming would discard literal Unicode whitespace and escaped trailing blanks.
+  const { argv, shellSyntax } = scanSimple(raw);
   // 空命令：直接按简单命令处理（空 argv）
-  if (!trimmed) return { kind: "simple", argv: [], reason: "empty command" };
-  const argv = tokenizeSimple(trimmed);
+  if (argv?.length === 0) return { kind: "simple", argv: [], reason: "empty command" };
   // 显式 shell 调用（bash -c / sh -lc）：命令体整体交给 shell，不再拆解
   if (argv && (argv[0] === "bash" || argv[0] === "sh") && (argv[1] === "-c" || argv[1] === "-lc")) {
     return { kind: "explicit-shell", argv, reason: "explicit shell invocation" };
@@ -172,7 +142,7 @@ export function classify(raw: string): ClassifiedCommand {
     return { kind: "explicit-shell", argv, reason: "script path invocation" };
   }
   // shell 运算符/展开/通配：必须由真实 shell 解释（fail-safe 分支）
-  if (hasShellSyntax(trimmed)) return { kind: "shell-required", argv: null, reason: "shell operator, expansion or glob detected" };
+  if (shellSyntax) return { kind: "shell-required", argv: null, reason: "shell operator, expansion or glob detected" };
   // 无法忠实切分的引号/转义形态也必须 fail-safe 到真实 shell。
   if (!argv) return { kind: "shell-required", argv: null, reason: "command text cannot be tokenized safely" };
   // shell 关键字开头：复合命令，结构只能由 shell 解析

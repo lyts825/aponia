@@ -322,7 +322,7 @@ export class PosixLoomService {
     // 空命令保持既有短路语义：完成完整性预检后不构建计划、不启动进程。
     const exactArgv = options.kind === "argv" ? options.argv : undefined;
     const raw = options.kind === "argv" ? undefined : options.raw;
-    if ((exactArgv && exactArgv.length === 0) || (!exactArgv && !raw?.trim())) {
+    if ((exactArgv && exactArgv.length === 0) || (!exactArgv && /^[ \t\n]*$/.test(raw ?? ""))) {
       await timing.measure("integrityPre", () => this.runtime.assertRuntimeIntegrity("pre-command"));
       return this.emptyCompletion();
     }
@@ -371,7 +371,7 @@ export class PosixLoomService {
     await timing.measure("integrityPre", () => this.runtime.assertRuntimeIntegrity("pre-command"));
     const exactArgv = options.kind === "argv" ? options.argv : undefined;
     const raw = options.kind === "argv" ? undefined : options.raw;
-    if ((exactArgv && exactArgv.length === 0) || (!exactArgv && !raw?.trim())) {
+    if ((exactArgv && exactArgv.length === 0) || (!exactArgv && /^[ \t\n]*$/.test(raw ?? ""))) {
       throw new PosixLoomError("COMMAND_EMPTY", "Cannot explain an empty command");
     }
     const hookContext = { runtime: this.runtime, input: this.pluginInput(options), sessionId: options.sessionId };

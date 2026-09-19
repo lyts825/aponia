@@ -4,6 +4,7 @@
 - [开发指南](guides/development.md)：环境准备、常用命令、测试与故障排查。
 - [配置与诊断](guides/configuration.md)：配置路径、执行计划预览、运行时摘要与 trace。
 - [性能与资源边界](guides/performance.md)：可复现基线、执行配额、分阶段 trace 与快路径候选。
+- [转译审查与优化记录](guides/translation-review.md)：命令与路径修复、交互终端边界、回归测试及同机性能对比。
 - [优化实施与验收记录](guides/optimization-report.md)：本轮优化项、验证证据与外部发布门禁边界。
 - [GUI 与远程 HTTP](guides/gui-http.md)：独立组件、组合启动、鉴权、CORS 与远程部署。
 - [任务工作台](guides/task-workbench.md)：参数任务、后台续接、产物、会话快照、浏览器终端和排障报告。

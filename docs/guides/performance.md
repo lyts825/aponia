@@ -47,8 +47,10 @@ schemaVersion 1 基线因测量方法不同不能直接用于自动比较。更�
 
 ~~~powershell
 node scripts/benchmark.mjs --case translate.classify --samples 30 --warmup 5 --check --output artifacts/translate-classify.json
+node scripts/benchmark.mjs --case translate.classify-shell --samples 30 --warmup 5 --check --output artifacts/translate-classify-shell.json
 node scripts/benchmark.mjs --case translate.rg-trusted --samples 30 --warmup 5 --check --output artifacts/translate-trusted.json
 node scripts/benchmark.mjs --case translate.rg-workspace-guard --samples 30 --warmup 5 --check --output artifacts/translate-guard.json
+node scripts/benchmark.mjs --case translate.rg-workspace-guard-missing --samples 30 --warmup 5 --check --output artifacts/translate-guard-missing.json
 ~~~
 
 这些场景也包含在 `--extended` 中。分类场景每个样本运行 5000 条命令（5 种输入，
@@ -57,10 +59,20 @@ node scripts/benchmark.mjs --case translate.rg-workspace-guard --samples 30 --wa
 `observations.commandsPerSecond` 为相应吞吐量。测量包含结果检查，不包含启动进程；
 不能把转译阶段的降幅当作命令端到端延迟降幅。
 
-分类器在同一次扫描中处理引号、转义和 Shell 语法；普通空白仅以空格、Tab 分词，
-保留 Unicode 空白和转义的尾随空格，字面回车保守回退到 Shell。适配器复用策略门
-本次调用的物理校验结果，避免同一路径重复校验。没有新增跨命令文件系统缓存；
-链接改指向、悬空链接和运行时只读检查仍逐次生效。
+`translate.classify-shell` 每批同样运行 5000 条命令，混合引号、变量展开、管道、
+显式 Shell 和末尾带引号的长命令，检查扫描器回退路径的开销。
+`translate.rg-workspace-guard-missing` 每批运行 10 条 × 32 路径，目标文件及其
+父目录尚不存在，验证祖先检查返回 `best-effort`，防止只优化已有文件的场景。
+
+分类器对不含特殊字符的命令直接按空格、Tab 分词，其余输入在同一次扫描中处理
+引号、转义和 Shell 语法，按片段切取普通文本，减少逐字拼接。Unicode 空白、
+空引号和转义的尾随空格保持原义，字面回车保守回退到 Shell。规范虚拟路径无需
+重新拆段拼接；反斜杠、重复分隔符与点段继续经过完整规范化和越界检查。
+
+适配器复用策略门本次调用的物理校验结果；`realpath` 成功时也复用其存在性结论，
+省去前后的 `lstat` / `exists` 查询。解析失败才执行祖先查找；悬空链接仍会拒绝。
+每个目标和全部允许根仍逐次解析，没有新增文件系统缓存；链接改指向、悬空根和
+运行时只读检查继续生效。
 
 默认仍只有经过适配的 git、rg、node 原生快路径。开发模式的 PATH 发现直接访问
 文件系统，不再启动 where.exe/which；正向缓存 2 秒、负向缓存 250 毫秒、最多

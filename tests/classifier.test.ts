@@ -58,3 +58,19 @@ test("line continuations disappear without creating empty arguments", () => {
   assert.equal(classify("rg needle\n''").kind, "shell-required");
   assert.equal(classify("rg needle\n\\other").kind, "shell-required");
 });
+
+test("long plain argv preserves literal text and still detects trailing shell syntax", () => {
+  const argv = ["rg", "needle", ...Array.from({ length: 128 }, (_, index) => `/workspace/文件-${index}\u00a0.ts`)];
+  const plain = ` \t${argv.join(" \t ")}\t `;
+  assert.deepEqual(classify(plain), { kind: "simple", argv, reason: "simple argv command" });
+  assert.deepEqual(tokenizeSimple(plain), argv);
+  assert.deepEqual(classify(`${plain}''`).argv, [...argv, ""]);
+  assert.deepEqual(classify(`${plain}tail\\ `).argv, [...argv, "tail "]);
+  for (const tail of ["| cat", "; pwd", "$HOME", "`pwd`", "*", "?", "[ab]", "~", "# comment", "\nrg other", "\r"]) {
+    assert.equal(classify(plain + tail).kind, "shell-required", JSON.stringify(tail));
+  }
+  for (const blank of ["", " ", "\t\t "]) {
+    assert.deepEqual(classify(blank).argv, []);
+    assert.equal(tokenizeSimple(blank), null);
+  }
+});

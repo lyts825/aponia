@@ -19,7 +19,7 @@
  * realpathSync.native 把"最深现存祖先"解析成规范物理路径，再确认它落在某个
  * realpath 过的允许根之内，构成第二道防线。
  */
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, win32 } from "node:path";
 import { PosixLoomError } from "./errors.js";
 import type { HostPath, MountSpec, PathDecision, PathIntent, VirtualPath } from "./types.js";
@@ -37,6 +37,9 @@ import type { HostPath, MountSpec, PathDecision, PathIntent, VirtualPath } from 
  */
 export function normalizeVirtual(input: string): VirtualPath {
   if (!input.startsWith("/")) return input;
+  // Most argv paths are already canonical. Avoid allocating a segment stack
+  // unless a separator, dot segment or trailing slash actually needs rewriting.
+  if (!/\\|\/\/|\/\.{1,2}(?:\/|$)|\/$/.test(input)) return input;
   const parts: string[] = []; // 段栈：普通段压入，".." 弹出上一段
   // 反斜杠先统一为正斜杠，防止 Windows 风格输入绕过分段逻辑
   for (const part of input.replaceAll("\\", "/").split("/")) {
@@ -193,31 +196,39 @@ export function toMixedHostPath(hostPath: HostPath): string {
  * @throws POLICY_PATH_DENIED 真实物理路径不在任何允许根内
  */
 export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], intent: PathIntent): PathDecision["physicalCheck"] {
-  // 先上溯到最深现存祖先：对尚未创建的路径（如输出文件）只能校验其祖先
-  const existing = findExistingAncestor(hostPath);
-  // findExistingAncestor 使用 lstat，因此即使祖先是悬空符号链接也会停在该链接上。
-  // realpath 无法解析悬空链接；此时不能退回词法路径放行，否则链接随后被创建/写入时
-  // 就能把访问导向允许根之外。把解析失败统一转换为策略拒绝。
+  // A successful realpath establishes existence and resolves links in one call.
+  // Only missing/unresolvable paths need the lstat-based ancestor walk. No result
+  // is cached: every target and every allowed root is resolved again on each call.
+  const normalizedHost = win32.normalize(hostPath);
   let physical: string;
+  let check: PathDecision["physicalCheck"] = "passed";
   try {
-    physical = realpathSync.native(existing);
-  } catch (error) {
-    throw new PosixLoomError("POLICY_PATH_DENIED", `Physical path cannot be resolved: ${hostPath}`, {
-      hostPath,
-      physical: existing,
-      intent,
-      cause: String(error),
-    });
+    physical = realpathSync.native(normalizedHost);
+  } catch {
+    const existing = findExistingAncestor(hostPath);
+    // lstat stops at dangling links instead of silently skipping to a permitted
+    // parent. Such a link must still resolve, or the access is denied.
+    try {
+      physical = realpathSync.native(existing);
+    } catch (error) {
+      throw new PosixLoomError("POLICY_PATH_DENIED", `Physical path cannot be resolved: ${hostPath}`, {
+        hostPath,
+        physical: existing,
+        intent,
+        cause: String(error),
+      });
+    }
+    check = existing === normalizedHost ? "passed" : "best-effort";
   }
   // 允许根也做同样处理，保证比较双方处于同一形态；悬空根不能作为安全边界。
   const normalizedRoots = allowedRoots.map((root) => {
     // A genuinely absent root is still a valid boundary for a future create;
     // retain the previous lexical fallback. A present (including dangling)
     // symlink must resolve physically or be rejected.
-    if (!isLstatPresent(root)) return win32.normalize(root);
     try {
       return realpathSync.native(root);
     } catch (error) {
+      if (!isLstatPresent(root)) return win32.normalize(root);
       throw new PosixLoomError("POLICY_PATH_DENIED", `Allowed root cannot be resolved: ${root}`, {
         hostPath,
         root,
@@ -234,7 +245,7 @@ export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], inte
     });
   }
   // 目标本身不存在：祖先合法即放行，但如实标记为 best-effort 以便审计
-  return existsSync(hostPath) ? "passed" : "best-effort";
+  return check;
 }
 
 /**

@@ -146,6 +146,21 @@ try {
       }
       return { commands: 1000 * corpus.length };
     }]);
+    const shellCorpus = [
+      [String.raw`rg "a\q" /workspace`, "simple"],
+      ['rg "$HOME" /workspace', "shell-required"],
+      ["cat /workspace/input.txt | rg needle", "shell-required"],
+      ["bash -c 'printf benchmark'", "explicit-shell"],
+      [corpus[4] + ' "trailing quoted path"', "simple"],
+    ];
+    cases.push(["translate.classify-shell", () => {
+      for (let index = 0; index < 1000; index += 1) {
+        for (const [raw, kind] of shellCorpus) {
+          if (classify(raw).kind !== kind) throw new Error("Shell classification benchmark changed command semantics");
+        }
+      }
+      return { commands: 1000 * shellCorpus.length };
+    }]);
     const adapter = DEFAULT_NATIVE_ADAPTERS.find((entry) => entry.id === "rg-v1");
     if (!adapter) throw new Error("Candidate has no ripgrep adapter");
     const paths = Array.from({ length: 32 }, (_, index) => `/workspace/input-${index}.txt`);
@@ -165,6 +180,21 @@ try {
         }
         return { commands: iterations };
       }]);
+      if (profile === "workspace-guard") {
+        const missing = paths.map((path) => path.replace("/input-", "/not-created/input-"));
+        const missingArgv = ["rg", "needle", ...missing];
+        const missingExpected = missing.map((path) => runtime.mountTable.toHost(path));
+        cases.push(["translate.rg-workspace-guard-missing", () => {
+          for (let index = 0; index < iterations; index += 1) {
+            const result = adapter.adapt(missingArgv, runtime.mountTable, gate);
+            if (result.decisions.length !== missing.length || missingExpected.some((path, offset) => result.argv[offset + 2] !== path)
+              || result.decisions.some((decision) => decision.physicalCheck !== "best-effort")) {
+              throw new Error("Missing-path benchmark changed argv or skipped ancestor validation");
+            }
+          }
+          return { commands: iterations };
+        }]);
+      }
     }
   }
 
@@ -285,7 +315,7 @@ try {
       checks.push({ name, rule: "baseline-p50", actual: result.p50, limit, passed: result.p50 <= limit });
     }
   }
-  const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", translation: "batched classification (5000 commands) or ripgrep argv adaptation (100 trusted / 10 guarded commands, 32 paths each); includes result checks, excludes process startup", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
+  const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", translation: "batched classification (5000 commands; classify-shell includes quotes and shell syntax) or ripgrep argv adaptation (100 trusted / 10 guarded commands, 32 paths each; guard-missing uses absent files and parents); includes result checks, excludes process startup", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
   const report = { schemaVersion: 2, timestamp: new Date().toISOString(), environment, methodology, initializationTimings: runtime.info().initializationTimings, options, results, skipped, checks, passed: checks.every((check) => check.passed) };
   const json = JSON.stringify(report, null, 2) + "\n";
   if (options.output) { await mkdir(dirname(options.output), { recursive: true }); await writeFile(options.output, json); console.error("Benchmark report: " + options.output); }

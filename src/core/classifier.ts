@@ -36,8 +36,17 @@ export function tokenizeSimple(raw: string): string[] | null {
 
 /** Tokenization and syntax detection share one quote/escape state machine. */
 function scanSimple(raw: string): { argv: string[] | null; shellSyntax: boolean } {
+  // Plain argv text needs neither quote state nor per-character concatenation.
+  // Reject every character handled specially below before splitting on Bash
+  // blanks; Unicode whitespace remains literal data, and newlines use the scanner.
+  if (!/[\\'"\r\n|&;<>(){}$`*?\[\]~#]/.test(raw)) {
+    return { argv: raw.match(/[^ \t]+/g) ?? [], shellSyntax: false };
+  }
   const tokens: string[] = [];
   let token = "";
+  // Keep ordinary runs as slices. Only quotes, escapes and argument boundaries
+  // require concatenation, even when the command cannot use the plain fast path.
+  let segmentStart = 0;
   let quote: "single" | "double" | undefined;
   let started = false;
   let shellSyntax = false;
@@ -46,13 +55,18 @@ function scanSimple(raw: string): { argv: string[] | null; shellSyntax: boolean 
     const char = raw[i];
     if (quote === "single") {
       if (char === "\r") shellSyntax = true;
-      if (char === "'") quote = undefined;
-      else token += char;
+      if (char === "'") {
+        token += raw.slice(segmentStart, i);
+        segmentStart = i + 1;
+        quote = undefined;
+      }
       started = true;
       continue;
     }
     if (quote === "double") {
       if (char === '"') {
+        token += raw.slice(segmentStart, i);
+        segmentStart = i + 1;
         quote = undefined;
         started = true;
         continue;
@@ -61,21 +75,26 @@ function scanSimple(raw: string): { argv: string[] | null; shellSyntax: boolean 
         const next = raw[i + 1];
         if (next === undefined) return { argv: null, shellSyntax };
         if ("$`\"\\".includes(next)) {
-          token += next;
+          token += raw.slice(segmentStart, i) + next;
           i += 1;
-        } else if (next === "\n") i += 1;
-        else token += "\\";
+          segmentStart = i + 1;
+        } else if (next === "\n") {
+          token += raw.slice(segmentStart, i);
+          i += 1;
+          segmentStart = i + 1;
+        }
         started = true;
         continue;
       }
       if (char === "$" || char === "`" || char === "\r") shellSyntax = true;
-      token += char;
       started = true;
       continue;
     }
     if (char === "\\") {
       const next = raw[i + 1];
       if (next === undefined) return { argv: null, shellSyntax };
+      token += raw.slice(segmentStart, i);
+      segmentStart = i + 2;
       if (next === "\n") { i += 1; continue; }
       // MSYS Bash's treatment of literal CR differs from POSIX text parsing.
       // Keep the tokenizer lossless, but delegate execution of CR to the shell.
@@ -88,25 +107,30 @@ function scanSimple(raw: string): { argv: string[] | null; shellSyntax: boolean 
     }
     if (commandSeparator && char !== " " && char !== "\t" && char !== "\n") shellSyntax = true;
     // 引号开合切换词法状态；引号字符本身不进入 token，但标记 token 已开始
-    if (char === "'") { quote = "single"; started = true; continue; }
-    if (char === '"') { quote = "double"; started = true; continue; }
+    if (char === "'" || char === '"') {
+      token += raw.slice(segmentStart, i);
+      segmentStart = i + 1;
+      quote = char === "'" ? "single" : "double";
+      started = true;
+      continue;
+    }
     // Bash blanks are space/tab, not JavaScript's Unicode whitespace class.
     // Leading/trailing blank lines are harmless; a token after an unquoted
     // newline starts another command and must go through the shell.
     if (char === " " || char === "\t" || char === "\n") {
-      if (started) { tokens.push(token); token = ""; started = false; }
+      if (started) { tokens.push(token + raw.slice(segmentStart, i)); token = ""; started = false; }
+      segmentStart = i + 1;
       if (char === "\n" && tokens.length) commandSeparator = true;
       continue;
     }
     // 引号外的运算符字符：存在管道/重定向等语法，本函数无法表达，放弃切分
     if ("|&;<>(){}".includes(char)) return { argv: null, shellSyntax: true };
     if ("\r$`*?[]~#".includes(char)) shellSyntax = true;
-    token += char;
     started = true;
   }
   // 结尾残留未闭合的引号或转义：输入不完整，拒绝切分
   if (quote) return { argv: null, shellSyntax };
-  if (started) tokens.push(token);
+  if (started) tokens.push(token + raw.slice(segmentStart));
   return { argv: tokens, shellSyntax };
 }
 

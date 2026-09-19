@@ -7,9 +7,13 @@ export interface ExecutionRequest {
   cwd?: string;
   timeoutMs?: number;
   envDelta?: Record<string, string | null>;
+  /** Map environment names to secret references resolved only at execution time. */
+  secretRefs?: Record<string, string>;
   statePolicy?: StatePolicy;
   terminal?: TerminalSize;
   stream: boolean;
+  /** One-time approval token issued by the authenticated approval endpoint. */
+  approvalToken?: string;
 }
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -45,6 +49,20 @@ export function parseExecutionRequest(value: unknown, options: { code?: string; 
     }
     if (Buffer.byteLength(JSON.stringify(envDelta)) > EXECUTION_LIMITS.maxEnvironmentBytes) return invalid("envDelta exceeds 1 MiB");
   }
+  let secretRefs: ExecutionRequest["secretRefs"];
+  if (value.secretRefs !== undefined) {
+    if (!isRecord(value.secretRefs) || Object.keys(value.secretRefs).length > 64) return invalid("secretRefs must be an object with at most 64 entries");
+    secretRefs = Object.create(null) as Record<string, string>;
+    for (const [key, reference] of Object.entries(value.secretRefs)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof reference !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(reference)) return invalid("secretRefs requires valid environment names and bounded references");
+      secretRefs[key] = reference;
+    }
+  }
+  let approvalToken: string | undefined;
+  if (value.approvalToken !== undefined) {
+    if (typeof value.approvalToken !== "string" || !/^[A-Za-z0-9_-]{32,256}$/.test(value.approvalToken)) return invalid("approvalToken must be a bounded opaque token");
+    approvalToken = value.approvalToken;
+  }
   let terminal: TerminalSize | undefined;
   if (value.terminal !== undefined) {
     if (options.allowTerminal === false) return invalid("Interactive terminals are not supported by this transport");
@@ -52,7 +70,7 @@ export function parseExecutionRequest(value: unknown, options: { code?: string; 
     if (!isRecord(size) || !Number.isSafeInteger(size.columns) || !Number.isSafeInteger(size.rows) || (size.columns as number) < 1 || (size.rows as number) < 1 || (size.columns as number) > 32767 || (size.rows as number) > 32767) return invalid("terminal columns and rows must be integers between 1 and 32767");
     terminal = { columns: size.columns as number, rows: size.rows as number };
   }
-  return { input, cwd: value.cwd as string | undefined, timeoutMs: value.timeoutMs as number | undefined, envDelta, statePolicy: value.statePolicy as StatePolicy | undefined, terminal, stream: value.stream === true };
+  return { input, cwd: value.cwd as string | undefined, timeoutMs: value.timeoutMs as number | undefined, envDelta, secretRefs, statePolicy: value.statePolicy as StatePolicy | undefined, terminal, stream: value.stream === true, approvalToken };
 }
 
 /** UTF-8 byte limits supplement JSON Schema's code-point lengths via x-maxUtf8Bytes. */
@@ -67,6 +85,8 @@ export const executionRequestSchema = {
     timeoutMs: { type: "integer", minimum: 1, maximum: 2147483647 },
     statePolicy: { enum: ["isolated", "cwd-env"] }, stream: { type: "boolean", default: false },
     envDelta: { type: "object", propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }, additionalProperties: { type: ["string", "null"], pattern: "^[^\\u0000]*$" }, "x-maxUtf8Bytes": EXECUTION_LIMITS.maxEnvironmentBytes },
+    secretRefs: { type: "object", maxProperties: 64, propertyNames: { pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }, additionalProperties: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" } },
+    approvalToken: { type: "string", pattern: "^[A-Za-z0-9_-]{32,256}$" },
     terminal: { type: "object", required: ["columns", "rows"], properties: { columns: { type: "integer", minimum: 1, maximum: 32767 }, rows: { type: "integer", minimum: 1, maximum: 32767 } } },
   },
 } as const;

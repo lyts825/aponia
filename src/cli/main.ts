@@ -37,6 +37,7 @@ import { readTraceEvents, traceFilePath } from "../core/trace.js";
 import { summarizeTraces } from "../core/trace-summary.js";
 import { InteractiveProcessController } from "../core/process.js";
 import { PluginMarketplace } from "../plugins/marketplace.js";
+import { scaffoldPlugin, validatePluginFile } from "../plugins/developer.js";
 import { startRemoteHttpServer, type RemoteHttpServer } from "../http/server.js";
 import { startGuiServer, type GuiServer } from "../gui/server.js";
 import { createPluginMarketplaceHttpExtension } from "../composition/plugin-http.js";
@@ -50,8 +51,8 @@ const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 /** 打印用法帮助到 stdout；不设置退出码，供 help 与未知命令两个分支共用。 */
 function printUsage(): void {
-  console.log("Task workbench:\n  posixloom task list|show|run <id> [--param name=value] [--json]\n  posixloom job list|show|events|cancel|delete [id] [--api-url url]\n  posixloom job submit --request job.json [--session id] [--api-url url]\n  posixloom checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]\n  posixloom diagnostics [--job id] [--api-url url] [--output file]\n");
-  console.log(`PosixLoom Runtime\n\nUsage:\n  posixloom exec [--dry-run] [--json] -- <program> [args...]\n  posixloom exec [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -- <program> [args...]\n  posixloom shell [--dry-run] [--json] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--cwd /path] [--isolated] [--timeout ms] --stdin\n  posixloom explain [--json] exec [options] -- <program> [args...]\n  posixloom explain [--json] shell [options] -c <script>\n  posixloom repl\n  posixloom serve --stdio\n  posixloom serve --http [--host host] [--port n] [--token token] [--cors-origin origin] [--marketplace url]\n  posixloom gui [--host host] [--port n] [--api-url url] [--api-host host] [--api-port n] [--token token] [--marketplace url] [--no-open]\n  posixloom plugin search [query] [--marketplace url] [--json]\n  posixloom plugin list|install <id>|uninstall <id>|run <id> <command> [--json]\n  posixloom config path|show|validate [--json]\n  posixloom runtime doctor|info [--json]\n  posixloom runtime update [--check] [--force] [--json]\n  posixloom runtime rollback [--json]\n  posixloom trace list|summary [--limit n] [--json]\n  posixloom version`);
+  console.log("Task workbench:\n  posixloom task list|show|run <id> [--param name=value] [--json]\n  posixloom job list|show|events|stream|resume|cancel|delete [id] [--api-url url]\n  posixloom job preview|diff <jobId> --artifact id [--against job-id] [--api-url url]\n  posixloom job submit --request job.json [--session id] [--api-url url]\n  posixloom checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]\n  posixloom diagnostics [--job id] [--api-url url] [--output file]\n");
+  console.log(`PosixLoom Runtime\n\nUsage:\n  posixloom exec [--dry-run] [--json] -- <program> [args...]\n  posixloom exec [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -- <program> [args...]\n  posixloom shell [--dry-run] [--json] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--cwd /path] [--isolated] [--timeout ms] --stdin\n  posixloom explain [--json] exec [options] -- <program> [args...]\n  posixloom explain [--json] shell [options] -c <script>\n  posixloom repl\n  posixloom serve --stdio\n  posixloom serve --http [--host host] [--port n] [--token token] [--cors-origin origin] [--marketplace url]\n  posixloom gui [--host host] [--port n] [--api-url url] [--api-host host] [--api-port n] [--token token] [--marketplace url] [--no-open]\n  posixloom plugin search [query] [--marketplace url] [--json]\n  posixloom plugin init <id> [--directory path] [--json]\n  posixloom plugin validate <plugin.json> [--json]\n  posixloom plugin list|install <id>|uninstall <id>|run <id> <command> [--json]\n  posixloom config path|show|validate [--json]\n  posixloom runtime doctor|info [--json]\n  posixloom runtime update [--check] [--force] [--json]\n  posixloom runtime rollback [--json]\n  posixloom trace list|summary [--limit n] [--json]\n  posixloom version`);
 }
 
 /** 把 explain 预览打印为紧凑的人类可读摘要。 */
@@ -286,17 +287,33 @@ async function main(): Promise<void> {
       let marketplaceUrl = process.env.POSIXLOOM_MARKETPLACE_URL;
       let json = false;
       let cwd: string | undefined;
+      let directory: string | undefined;
       const positional: string[] = [];
       for (let index = 1; index < args.length; index += 1) {
         const argument = args[index];
         if (argument === "--json") { json = true; continue; }
         if (argument === "--marketplace") { marketplaceUrl = requiredOptionValue(args, index, argument); index += 1; continue; }
         if (argument === "--cwd") { cwd = requiredOptionValue(args, index, argument); index += 1; continue; }
+        if (argument === "--directory") { directory = requiredOptionValue(args, index, argument); index += 1; continue; }
         if (argument.startsWith("--")) throw new Error(`Unknown plugin option: ${argument}`);
         positional.push(argument);
       }
       const command = positional[0];
       const marketplace = marketplaceFor(runtime.config.dataRoot, marketplaceUrl);
+      if (command === "init") {
+        if (positional.length !== 2) throw new Error("Use: posixloom plugin init <id> [--directory path] [--json]");
+        const result = await scaffoldPlugin(resolve(directory ?? positional[1]), positional[1]);
+        if (json) console.log(JSON.stringify(result, null, 2));
+        else console.log(`Created ${result.manifestPath}. Validate it before adding it to a marketplace.`);
+        return;
+      }
+      if (command === "validate") {
+        if (positional.length !== 2) throw new Error("Use: posixloom plugin validate <plugin.json> [--json]");
+        const manifest = await validatePluginFile(resolve(positional[1]));
+        if (json) console.log(JSON.stringify({ valid: true, manifest }, null, 2));
+        else console.log(`Valid plugin ${manifest.id} ${manifest.version} (${manifest.commands.length} commands).`);
+        return;
+      }
       if (command === "search") {
         const plugins = await marketplace.catalog(positional.slice(1).join(" "));
         if (json) console.log(JSON.stringify({ plugins }, null, 2));

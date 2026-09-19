@@ -3,9 +3,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { TextDecoder } from "node:util";
 import { PosixLoomError, asPosixLoomError } from "./errors.js";
 import { acquireFileLock } from "./file-lock.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
+import { EnvironmentSecretProvider, resolveSecretRefs, type SecretProvider } from "./secrets.js";
 import { isHostPathInside, normalizeVirtual, physicalCheck } from "./path.js";
 import { PolicyGate } from "./policy.js";
 import { InteractiveProcessController, validateTerminalSize } from "./process.js";
@@ -17,9 +19,13 @@ export interface JobStep {
   input: { kind: "argv"; argv: string[] } | { kind: "text"; raw: string };
   cwd?: string;
   envDelta?: Record<string, string | null>;
+  secretRefs?: Record<string, string>;
   statePolicy?: StatePolicy;
   timeoutMs?: number;
+  dependsOn?: string[];
+  retry?: RetryPolicy;
 }
+export interface RetryPolicy { maxAttempts: number; backoffMs?: number; maxBackoffMs?: number }
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 export interface JobError { code: string; message: string }
 export interface JobStepRecord extends JobStep {
@@ -35,6 +41,7 @@ export interface JobStepRecord extends JobStep {
   preview?: Pick<ExecutionPreview, "snapshotId" | "mode" | "backend" | "commandKind" | "timeoutMs" | "statePolicy" | "policyProfile" | "checks">;
   stdoutBytes?: number;
   stderrBytes?: number;
+  attempts?: number;
 }
 export interface JobArtifact {
   artifactId: string;
@@ -62,6 +69,7 @@ export interface JobRecord {
   truncated: boolean;
   logBytes: number;
   nextSequence: number;
+  resumedFrom?: string;
 }
 export interface SubmitJobOptions {
   sessionId: string;
@@ -71,6 +79,7 @@ export interface SubmitJobOptions {
   artifacts?: string[];
   terminal?: TerminalSize;
   clientId?: string;
+  resumedFrom?: string;
 }
 export interface JobManagerOptions {
   directory?: string;
@@ -80,15 +89,17 @@ export interface JobManagerOptions {
   maxArtifactBytes?: number;
   maxTotalBytes?: number;
   retentionMs?: number;
+  secretProvider?: SecretProvider;
 }
 export type JobEvent = {
   sequence: number;
   time: string;
-  type: "started" | "step" | "output" | "completed";
+  type: "started" | "step" | "output" | "completed" | "keepalive";
   stepId?: string;
   stream?: "stdout" | "stderr";
   dataBase64?: string;
   status?: string;
+  attempt?: number;
   outcome?: CommandOutcome;
   error?: JobError;
 };
@@ -182,6 +193,7 @@ export class JobManager {
   private closing?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
   private readonly policy: PolicyGate;
+  private readonly secretProvider: SecretProvider;
 
   private constructor(private readonly service: PosixLoomService, options: JobManagerOptions) {
     const configured = (service.runtime.config.runtime as typeof service.runtime.config.runtime & { jobs?: JobManagerOptions }).jobs;
@@ -197,6 +209,7 @@ export class JobManager {
     this.storeKey = process.platform === "win32" ? this.directory.toLowerCase() : this.directory;
     const policy = service.runtime.config.runtime.policy;
     this.policy = new PolicyGate(policy.defaultProfile, policy.profiles[policy.defaultProfile], service.runtime.mountTable, service.runtime.snapshot);
+    this.secretProvider = options.secretProvider ?? new EnvironmentSecretProvider();
   }
 
   static async create(service: PosixLoomService, options: JobManagerOptions = {}): Promise<JobManager> {
@@ -418,8 +431,35 @@ export class JobManager {
       if (!isRecord(step) || typeof step.id !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(step.id) || ids.has(step.id)) fail("JOB_REQUEST_INVALID", "Step ids must be unique identifiers of at most 128 characters");
       ids.add(step.id);
       const parsed = parseExecutionRequest(step, { code: "JOB_REQUEST_INVALID" });
-      return { id: step.id, input: parsed.input, cwd: parsed.cwd, envDelta: parsed.envDelta, statePolicy: parsed.statePolicy, timeoutMs: parsed.timeoutMs, status: "pending" };
+      const dependsOn = step.dependsOn;
+      if (dependsOn !== undefined && (!Array.isArray(dependsOn) || dependsOn.length > 128 || dependsOn.some((dependency) => typeof dependency !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(dependency) || dependency === step.id))) fail("JOB_REQUEST_INVALID", "dependsOn must contain unique safe step ids");
+      const retry = step.retry;
+      if (retry !== undefined && (!isRecord(retry) || !Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1 || retry.maxAttempts > 10 || (retry.backoffMs !== undefined && (!Number.isSafeInteger(retry.backoffMs) || retry.backoffMs < 0 || retry.backoffMs > 300_000)) || (retry.maxBackoffMs !== undefined && (!Number.isSafeInteger(retry.maxBackoffMs) || retry.maxBackoffMs < 0 || retry.maxBackoffMs > 3_600_000)))) fail("JOB_REQUEST_INVALID", "retry must specify maxAttempts 1..10 and bounded backoff values");
+      return {
+        id: step.id,
+        input: parsed.input,
+        cwd: parsed.cwd,
+        envDelta: parsed.envDelta,
+        secretRefs: parsed.secretRefs,
+        statePolicy: parsed.secretRefs && Object.keys(parsed.secretRefs).length ? "isolated" : parsed.statePolicy,
+        timeoutMs: parsed.timeoutMs,
+        dependsOn: dependsOn ? [...new Set(dependsOn as string[])] : undefined,
+        retry: retry ? { maxAttempts: retry.maxAttempts as number, backoffMs: retry.backoffMs as number | undefined, maxBackoffMs: retry.maxBackoffMs as number | undefined } : undefined,
+        status: "pending",
+      };
     });
+    const stepIds = new Set(steps.map((step) => step.id));
+    for (const step of steps) for (const dependency of step.dependsOn ?? []) if (!stepIds.has(dependency)) fail("JOB_REQUEST_INVALID", `Unknown step dependency: ${dependency}`);
+    // Validate that the dependency graph is acyclic before anything is persisted.
+    const visiting = new Set<string>(), visited = new Set<string>();
+    const visit = (id: string): void => {
+      if (visiting.has(id)) fail("JOB_REQUEST_INVALID", "Step dependency graph contains a cycle");
+      if (visited.has(id)) return;
+      visiting.add(id);
+      for (const dependency of steps.find((step) => step.id === id)!.dependsOn ?? []) visit(dependency);
+      visiting.delete(id); visited.add(id);
+    };
+    for (const step of steps) visit(step.id);
     if (options.terminal) { validateTerminalSize(options.terminal); if (steps.length !== 1) fail("JOB_REQUEST_INVALID", "Terminal jobs require exactly one step"); }
     if (options.artifacts !== undefined && (!Array.isArray(options.artifacts) || options.artifacts.length > 64)) fail("JOB_REQUEST_INVALID", "A job accepts at most 64 explicit artifact paths");
     const artifacts = [...new Set(options.artifacts ?? [])];
@@ -433,7 +473,7 @@ export class JobManager {
       .sort((a, b) => a.record.updatedAt.localeCompare(b.record.updatedAt)).slice(0, evictionCount);
     if (evictions.length < evictionCount) fail("JOB_LIMIT_REACHED", "All retained job slots are active");
     const created = now();
-    const record: JobRecord = { jobId: randomUUID(), sessionId: options.sessionId, label: options.label ?? "Untitled job", status: "queued", createdAt: created, updatedAt: created, steps, artifacts: [], artifactPaths: artifacts, terminal: options.terminal ? { ...options.terminal } : undefined, truncated: false, logBytes: 0, nextSequence: 0 };
+    const record: JobRecord = { jobId: randomUUID(), sessionId: options.sessionId, label: options.label ?? "Untitled job", status: "queued", createdAt: created, updatedAt: created, steps, artifacts: [], artifactPaths: artifacts, terminal: options.terminal ? { ...options.terminal } : undefined, truncated: false, logBytes: 0, nextSequence: 0, resumedFrom: options.resumedFrom };
     const metadataBytes = Buffer.byteLength(JSON.stringify(record));
     const reserve = 4096 + steps.length * 2048 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
     const reclaimedBytes = evictions.reduce((bytes, job) => bytes + job.diskBytes + job.reserve, 0);
@@ -478,58 +518,107 @@ export class JobManager {
         record.updatedAt = now();
         this.append(job, { type: "started", status: "running" });
         this.persist(job);
-        for (const step of record.steps) {
+        const pending = new Set(record.steps.filter((step) => step.status === "pending").map((step) => step.id));
+        while (pending.size) {
           if (job.abort!.signal.aborted) { record.status = record.error ? "failed" : "cancelled"; break; }
-          step.status = "running";
-          step.startedAt = record.updatedAt = now();
-          this.append(job, { type: "step", stepId: step.id, status: "running" });
-          this.persist(job);
-          try {
-            const completion = await this.service.execute({ ...step.input, sessionId: record.sessionId, clientId, cwd: step.cwd, envDelta: step.envDelta, statePolicy: step.statePolicy, timeoutMs: step.timeoutMs, terminal: record.terminal, interactive: job.interactive, signal: job.abort!.signal }, {
-              onStarted: (preview) => {
-                step.planId = preview.planId;
-                step.commandId = preview.commandId;
-                step.preview = { snapshotId: preview.snapshotId, mode: preview.mode, backend: preview.backend, commandKind: preview.commandKind, timeoutMs: preview.timeoutMs, statePolicy: preview.statePolicy, policyProfile: preview.policyProfile, checks: { ...preview.checks } };
-                this.persist(job);
-              },
-              onOutput: (event) => {
-                if (record.error) return;
-                try {
-                  for (let offset = 0; offset < event.data.length; offset += 64 * 1024) this.append(job, { type: "output", stepId: step.id, stream: event.stream, dataBase64: event.data.subarray(offset, offset + 64 * 1024).toString("base64") });
-                }
-                catch (error) { record.error = jobError(error); record.truncated = true; job.abort!.abort(); }
-              },
-            });
-            step.outcome = completion.command;
-            step.state = JSON.parse(JSON.stringify(completion.state, (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value));
-            step.planId = completion.planId;
-            step.stdoutBytes = completion.stdoutBytes;
-            step.stderrBytes = completion.stderrBytes;
-            // Process-level bounded in-memory output does not truncate the separate log observer.
-            if (record.error) { step.error = record.error; step.status = "failed"; }
-            else if (completion.command.kind === "cancelled") step.status = "cancelled";
-            else if (completion.command.kind === "exited" && completion.command.exitCode === 0 && completion.state.kind !== "rejected" && completion.state.kind !== "protocol-failed") step.status = "completed";
-            else step.status = "failed";
-            step.completedAt = record.updatedAt = now();
-            this.append(job, { type: "step", stepId: step.id, status: step.status, outcome: step.outcome }, true);
-            this.persist(job);
-            if (step.status !== "completed") {
-              if (step.status === "cancelled") record.status = "cancelled";
-              else executionFailed = true;
-              break;
+          const step = record.steps.find((candidate) => pending.has(candidate.id) && (candidate.dependsOn ?? []).every((dependency) => {
+            const dependencyStep = record.steps.find((candidateStep) => candidateStep.id === dependency);
+            return dependencyStep?.status === "completed" || dependencyStep?.status === "failed" || dependencyStep?.status === "cancelled" || dependencyStep?.status === "skipped";
+          }));
+          if (!step) {
+            for (const skipped of record.steps.filter((candidate) => pending.has(candidate.id))) {
+              skipped.status = "skipped";
+              skipped.error = { code: "JOB_DEPENDENCY_BLOCKED", message: "A dependency did not complete successfully" };
+              pending.delete(skipped.id);
+              this.append(job, { type: "step", stepId: skipped.id, status: "skipped" }, true);
             }
-          } catch (error) {
-            step.error = record.error = jobError(error);
-            step.status = "failed";
-            step.completedAt = now();
             executionFailed = true;
             break;
           }
+          const blocked = (step.dependsOn ?? []).some((dependency) => record.steps.find((candidate) => candidate.id === dependency)?.status !== "completed");
+          if (blocked) {
+            step.status = "skipped";
+            step.error = { code: "JOB_DEPENDENCY_BLOCKED", message: "A dependency did not complete successfully" };
+            pending.delete(step.id);
+            executionFailed = true;
+            this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true);
+            this.persist(job);
+            continue;
+          }
+          let completed = false;
+          const maxAttempts = step.retry?.maxAttempts ?? 1;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            if (job.abort!.signal.aborted) break;
+            step.status = "running";
+            step.attempts = attempt;
+            step.startedAt = record.updatedAt = now();
+            this.append(job, { type: "step", stepId: step.id, status: "running", attempt });
+            this.persist(job);
+            try {
+              const secretEnv = await resolveSecretRefs(step.secretRefs, this.secretProvider);
+              const envDelta = { ...(step.envDelta ?? {}), ...secretEnv };
+              // Secret values must never be committed into a session snapshot.
+              const statePolicy = step.secretRefs && Object.keys(step.secretRefs).length ? "isolated" : step.statePolicy;
+              const completion = await this.service.execute({ ...step.input, sessionId: record.sessionId, clientId, cwd: step.cwd, envDelta, statePolicy, timeoutMs: step.timeoutMs, terminal: record.terminal, interactive: job.interactive, signal: job.abort!.signal }, {
+                onStarted: (preview) => {
+                  step.planId = preview.planId;
+                  step.commandId = preview.commandId;
+                  step.preview = { snapshotId: preview.snapshotId, mode: preview.mode, backend: preview.backend, commandKind: preview.commandKind, timeoutMs: preview.timeoutMs, statePolicy: preview.statePolicy, policyProfile: preview.policyProfile, checks: { ...preview.checks } };
+                  this.persist(job);
+                },
+                onOutput: (event) => {
+                  if (record.error) return;
+                  try {
+                    for (let offset = 0; offset < event.data.length; offset += 64 * 1024) this.append(job, { type: "output", stepId: step.id, stream: event.stream, dataBase64: event.data.subarray(offset, offset + 64 * 1024).toString("base64") });
+                  }
+                  catch (error) { record.error = jobError(error); record.truncated = true; job.abort!.abort(); }
+                },
+              });
+              step.outcome = completion.command;
+              step.state = JSON.parse(JSON.stringify(completion.state, (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value));
+              step.planId = completion.planId;
+              step.stdoutBytes = completion.stdoutBytes;
+              step.stderrBytes = completion.stderrBytes;
+              if (record.error) { step.error = record.error; step.status = "failed"; }
+              else if (completion.command.kind === "cancelled") step.status = "cancelled";
+              else if (completion.command.kind === "exited" && completion.command.exitCode === 0 && completion.state.kind !== "rejected" && completion.state.kind !== "protocol-failed") step.status = "completed";
+              else step.status = "failed";
+              step.completedAt = record.updatedAt = now();
+              if (step.status === "completed") completed = true;
+              else if (step.status !== "cancelled" && !record.error) step.error = { code: "JOB_STEP_FAILED", message: "Command did not complete successfully" };
+              this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, outcome: step.outcome }, true);
+              this.persist(job);
+            } catch (error) {
+              step.error = jobError(error);
+              step.status = "failed";
+              step.completedAt = now();
+              this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, error: step.error }, true);
+              this.persist(job);
+            }
+            if (completed || step.status === "cancelled" || job.abort!.signal.aborted) break;
+            if (attempt < maxAttempts) {
+              const base = step.retry?.backoffMs ?? 250;
+              const maximum = step.retry?.maxBackoffMs ?? 30_000;
+              const delay = Math.min(maximum, base * (2 ** (attempt - 1)));
+              this.append(job, { type: "step", stepId: step.id, status: "retrying", attempt });
+              this.persist(job);
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, delay);
+                job.abort!.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+              });
+            }
+          }
+          pending.delete(step.id);
+          if (!completed) {
+            if (!record.error && step.error?.code !== "JOB_STEP_FAILED") record.error = step.error;
+            if (record.error?.code === "JOB_CANCELLED" || (!record.error && (step.status === "cancelled" || job.abort!.signal.aborted))) record.status = "cancelled";
+            else executionFailed = true;
+            break;
+          }
         }
-        if (record.status === "running" && job.abort!.signal.aborted) record.status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled";
         if (record.status === "running") {
           for (const path of record.artifactPaths) {
-            if (job.abort!.signal.aborted) { record.status = "cancelled"; break; }
+            if (job.abort!.signal.aborted) { record.status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled"; break; }
             try { await this.captureArtifact(job, path); }
             catch (error) {
               if (!executionFailed || job.abort!.signal.aborted) throw error;
@@ -537,7 +626,7 @@ export class JobManager {
               record.artifactErrors.push({ virtualPath: path.slice(0, 1024), error: jobError(error) });
             }
           }
-          if (record.status === "running") record.status = job.abort!.signal.aborted ? "cancelled" : executionFailed ? "failed" : "completed";
+          if (record.status === "running") record.status = job.abort!.signal.aborted ? (record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled") : executionFailed ? "failed" : "completed";
         }
       }
     } catch (error) { record.error = jobError(error); record.status = record.error.code === "JOB_CANCELLED" ? "cancelled" : "failed"; }
@@ -634,6 +723,48 @@ export class JobManager {
     return { events, nextSequence, hasMore: nextSequence + 1 < available };
   }
   async wait(id: string): Promise<JobRecord> { this.ensureOpen(); const job = this.require(id); return clone(job.done ? await job.done : job.record); }
+  /** Create a new job that starts at the first incomplete step of a terminal job. */
+  async resume(id: string, clientId?: string): Promise<JobRecord> {
+    this.ensureOpen();
+    const source = this.require(id);
+    if (!terminal(source.record.status)) fail("JOB_NOT_TERMINAL", "Only a finished or interrupted job can be resumed");
+    const included = source.record.steps.filter((step) => step.status !== "completed").map((step) => step.id);
+    if (!included.length) fail("JOB_ALREADY_COMPLETED", "The job has no incomplete steps to resume");
+    const includedSet = new Set(included);
+    const steps: JobStep[] = source.record.steps.filter((step) => includedSet.has(step.id)).map((step) => ({
+      id: step.id,
+      input: step.input,
+      cwd: step.cwd,
+      envDelta: step.envDelta,
+      secretRefs: step.secretRefs,
+      statePolicy: step.statePolicy,
+      timeoutMs: step.timeoutMs,
+      retry: step.retry,
+      dependsOn: (step.dependsOn ?? []).filter((dependency) => includedSet.has(dependency)),
+    }));
+    return this.submit({ sessionId: source.record.sessionId, label: `${source.record.label} (resumed)`, steps, artifacts: source.record.artifactPaths, terminal: source.record.terminal, clientId, resumedFrom: id });
+  }
+  /** Stream persisted and newly produced events until the job reaches a terminal state. */
+  async streamEvents(id: string, after: number, signal: AbortSignal, onEvent: (event: JobEvent) => Promise<void> | void): Promise<void> {
+    this.ensureOpen();
+    safeInteger(after, -1, Number.MAX_SAFE_INTEGER, "after");
+    let cursor = after;
+    let lastKeepalive = Date.now();
+    while (!signal.aborted) {
+      const page = await this.events(id, cursor, 256);
+      for (const event of page.events) { if (signal.aborted) return; cursor = event.sequence; await onEvent(event); }
+      const current = this.require(id).record;
+      if (!page.hasMore && terminal(current.status)) return;
+      if (!page.events.length && Date.now() - lastKeepalive >= 15_000) {
+        await onEvent({ sequence: cursor, time: now(), type: "keepalive" });
+        lastKeepalive = Date.now();
+      }
+      if (!page.events.length) await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 150);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+    }
+  }
   async cancel(id: string): Promise<JobRecord> {
     this.ensureOpen();
     const job = this.require(id);
@@ -667,6 +798,62 @@ export class JobManager {
       while (count < data.length) { const bytes = readSync(fd, data, count, data.length - count, offset + count); if (!bytes) break; count += bytes; }
       return { ...clone(artifact), data: data.subarray(0, count), offset, nextOffset: offset + count, eof: offset + count >= artifact.size };
     } finally { closeSync(fd); }
+  }
+
+  async previewArtifact(id: string, artifactId: string, maximum = 256 * 1024): Promise<Record<string, unknown>> {
+    if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 1024 * 1024) fail("JOB_ARTIFACT_PREVIEW_INVALID", "Preview size is outside the allowed range");
+    const artifact = this.require(id).record.artifacts.find((item) => item.artifactId === artifactId);
+    if (!artifact) fail("JOB_ARTIFACT_NOT_FOUND", "Unknown job artifact");
+    const chunks: Buffer[] = [];
+    let offset = 0;
+    while (offset < Math.min(artifact.size, maximum)) {
+      const chunk = await this.readArtifact(id, artifactId, offset, Math.min(MAX_PAGE_BYTES, maximum - offset));
+      chunks.push(chunk.data); offset = chunk.nextOffset;
+      if (chunk.eof || !chunk.data.length) break;
+    }
+    const data = Buffer.concat(chunks);
+    const truncated = data.length < artifact.size;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+      const mediaType = artifact.mediaType === "application/octet-stream" ? this.mediaType(artifact.name) : artifact.mediaType;
+      let content = text;
+      if (/\.(?:json|ndjson)$/i.test(artifact.name) && !truncated) {
+        try { content = JSON.stringify(JSON.parse(text), null, 2); } catch { /* keep original text */ }
+      }
+      return { artifact: clone(artifact), kind: "text", mediaType, content, truncated };
+    } catch {
+      return { artifact: clone(artifact), kind: "binary", mediaType: artifact.mediaType, dataBase64: data.toString("base64"), truncated };
+    }
+  }
+
+  async diffArtifact(id: string, artifactId: string, againstId: string): Promise<Record<string, unknown>> {
+    const current = this.require(id).record.artifacts.find((item) => item.artifactId === artifactId);
+    if (!current) fail("JOB_ARTIFACT_NOT_FOUND", "Unknown job artifact");
+    const otherJob = this.require(againstId);
+    const previous = otherJob.record.artifacts.find((item) => item.artifactId === artifactId || (item.virtualPath && item.virtualPath === current.virtualPath) || item.name === current.name);
+    if (!previous) return { changed: true, kind: "missing", current: clone(current), againstJobId: againstId };
+    if (current.sha256 === previous.sha256) return { changed: false, kind: "text", current: clone(current), previous: clone(previous), againstJobId: againstId, diff: "" };
+    const left = await this.previewArtifact(againstId, previous.artifactId, 256 * 1024);
+    const right = await this.previewArtifact(id, current.artifactId, 256 * 1024);
+    if (left.kind !== "text" || right.kind !== "text") return { changed: true, kind: "binary", current: clone(current), previous: clone(previous), againstJobId: againstId };
+    const diff = this.unifiedDiff(String(left.content), String(right.content));
+    return { changed: true, kind: "text", current: clone(current), previous: clone(previous), againstJobId: againstId, diff, truncated: Boolean(left.truncated || right.truncated) };
+  }
+  private mediaType(name: string): string {
+    if (/\.json$/i.test(name)) return "application/json";
+    if (/\.(?:txt|log|md|csv|tsv)$/i.test(name)) return "text/plain; charset=utf-8";
+    if (/\.html?$/i.test(name)) return "text/html; charset=utf-8";
+    return "application/octet-stream";
+  }
+  private unifiedDiff(left: string, right: string): string {
+    const a = left.split(/\r?\n/).slice(0, 4000), b = right.split(/\r?\n/).slice(0, 4000);
+    const lines: string[] = ["--- previous", "+++ current"];
+    const length = Math.max(a.length, b.length);
+    for (let index = 0; index < length; index += 1) {
+      if (a[index] === b[index]) lines.push(` ${a[index] ?? ""}`);
+      else { if (a[index] !== undefined) lines.push(`-${a[index]}`); if (b[index] !== undefined) lines.push(`+${b[index]}`); }
+    }
+    return lines.join("\n");
   }
 
   private removeDirectory(directory: string): void {

@@ -410,6 +410,7 @@ select { cursor: pointer; }
 .step-row code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .artifact-list { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px 18px; }
 .artifact-list:empty { padding-bottom: 0; }
+.artifact-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .artifact-button { max-width: 100%; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-soft); padding: 8px 11px; font: 11px var(--mono); cursor: pointer; overflow-wrap: anywhere; }
 .artifact-button:hover { border-color: var(--green); }
 .artifact-error { display: flex; flex: 1 0 100%; min-width: 0; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid rgba(243, 189, 98, .22); border-radius: 8px; color: var(--amber); background: rgba(243, 189, 98, .05); font: 11px/1.6 var(--mono); overflow-wrap: anywhere; }

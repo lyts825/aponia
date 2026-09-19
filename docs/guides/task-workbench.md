@@ -39,6 +39,23 @@ PosixLoom 在原有单命令执行之外提供项目任务、后台任务、输�
 前一步失败、超时或取消后，后续步骤不再启动。取消作用于当前进程树和未启动步骤。
 每条实际命令仍经过原有分类、策略、运行时完整性与准入管道。
 
+步骤也可以声明 `dependsOn` 和 `retry`，因此任务可以表达有向无环依赖和有限重试：
+
+```json
+{
+  "id": "publish",
+  "dependsOn": ["build"],
+  "retry": { "maxAttempts": 3, "backoffMs": 250, "maxBackoffMs": 5000 },
+  "input": { "kind": "argv", "argv": ["node", "-e", "console.log('published')"] }
+}
+```
+
+`maxAttempts` 上限为 10，退避时间有界；依赖循环和未知步骤会在提交前拒绝。
+步骤可以用 `secretRefs` 把环境变量名映射到密钥引用，例如
+`{"DEPLOY_TOKEN":"ci-deploy"}`。默认环境提供者读取
+`POSIXLOOM_SECRET_CI_DEPLOY`，嵌入式宿主可传入自己的 `SecretProvider`。密钥值只在
+执行期间合并到环境，任务记录只保存引用，并强制使用 `isolated` 状态策略。
+
 ```powershell
 posixloom task list
 posixloom task show echo --param message=hello
@@ -69,7 +86,11 @@ Idempotency-Key: build-request-001
 | `GET /jobs?sessionId=<id>` | 列表与已归档历史 |
 | `GET /jobs/{id}` | 状态、逐步骤结果、产物元数据 |
 | `GET /jobs/{id}/events?after=-1&limit=256` | 按序号读取日志事件 |
+| `GET /jobs/{id}/stream?after=-1` | 以 NDJSON 持续推送事件，直到任务结束 |
+| `POST /jobs/{id}/resume` | 从终态任务的未完成步骤创建新任务 |
 | `POST /jobs/{id}/cancel` | 取消任务 |
+| `GET /jobs/{id}/preview/{artifactId}` | 读取文本制品预览或受限 Base64 二进制预览 |
+| `GET /jobs/{id}/diff/{artifactId}?against=<jobId>` | 比较两个任务中同一制品 |
 | `DELETE /jobs/{id}` | 删除已结束任务和归档文件 |
 
 表内路径均相对于 `/api/v1`。输出事件包含 `type: "output"`、`sequence`、
@@ -77,6 +98,11 @@ Idempotency-Key: build-request-001
 响应 `nextSequence` 为最后返回的事件序号；下一次将其作为 `after`。
 `hasMore` 为真时继续取下一页，否则稍后轮询。初始 `after` 为 -1，
 每页最多 1024 条。完成时再读到末页可取得最后一批输出。
+
+事件流端点复用相同的事件序号，重连时把最后收到的 `sequence` 作为 `after`；长时间
+无输出时会发送不占用序号的 `keepalive` 事件。恢复只重建未完成步骤，并在新记录中
+写入 `resumedFrom`，已经成功的步骤不会重复执行。制品预览限制为 1 MiB，文本按
+UTF-8 解码，JSON 会格式化；差异输出限制为 4000 行。
 
 客户端断开不会取消后台任务。服务关闭会取消任务并刷盘；意外退出后，
 遗留活动记录恢复为 `interrupted`，由用户决定下一步，不会自动重跑。
@@ -90,12 +116,21 @@ posixloom job submit --request job.json --api-url http://127.0.0.1:7331
 posixloom job list
 posixloom job show <jobId>
 posixloom job events <jobId> --after -1
+posixloom job stream <jobId> --after -1
+posixloom job resume <jobId>
+posixloom job preview <jobId> --artifact <artifactId>
+posixloom job diff <jobId> --artifact <artifactId> --against <previousJobId>
 posixloom job cancel <jobId>
 ```
 
 `job.json` 包含与 POST 请求相同的字段；缺少 sessionId 时 CLI 创建新会话。
 远程命令默认连接 `http://127.0.0.1:7331`，鉴权读取 `POSIXLOOM_HTTP_TOKEN`
 或 `--token`。GUI 根据 API 来源保存当前会话选择，历史取自服务端。
+
+危险文件删除、破坏性 Git 操作、依赖变更和系统操作需要一次性审批令牌。先向
+`POST /api/v1/approvals` 提交同一份作业请求，确认返回的 `fingerprint`、`reasons` 和
+`preview`，再把 `approvalToken` 放回作业提交；令牌绑定会话与请求内容，默认 5 分钟
+过期且只能使用一次。GUI 会在提交前显示确认框。
 
 ## 日志与产物
 

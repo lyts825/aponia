@@ -22,6 +22,19 @@ npm run posixloom -- plugin uninstall git-review
 
 GUI 中的“载入”也只把命令放进编辑器，仍需用户再次点击“执行”。
 
+## 开发命令包
+
+可以用 CLI 生成一个最小的声明式插件目录，再校验清单：
+
+```powershell
+posixloom plugin init example-tools --directory .\example-tools
+posixloom plugin validate .\example-tools\plugin.json
+```
+
+`init` 只创建 `plugin.json` 和 `README.md`，发现已有清单时拒绝覆盖。`validate` 使用
+与市场安装相同的字段、命令和安全边界校验；插件始终是数据型命令包，不会因为生成或
+校验而执行命令。
+
 ## 远程目录
 
 用 `--marketplace https://example.com/posixloom-catalog.json` 或 `POSIXLOOM_MARKETPLACE_URL` 指定目录。远程目录必须使用 HTTPS；仅 `localhost`、`127.0.0.1` 与 `::1` 允许明文 HTTP，便于本地开发。

@@ -46,6 +46,7 @@ export * from "./core/runtime.js";
 export * from "./core/updater.js";
 // 声明式插件市场：清单校验、远程目录发现与 DataRoot 原子安装。
 export * from "./plugins/marketplace.js";
+export * from "./plugins/developer.js";
 // 插件微内核、统一扩展点与第一方插件；内置能力和可信自定义能力使用同一协议。
 export * from "./plugins/kernel.js";
 export * from "./plugins/contracts.js";
@@ -59,6 +60,8 @@ export * from "./core/jobs.js";
 export * from "./core/tasks.js";
 export * from "./core/checkpoints.js";
 export * from "./core/diagnostics.js";
+export * from "./core/secrets.js";
+export * from "./core/approvals.js";
 // 可独立启动的远程 HTTP/JSON 适配器；不引用 GUI 或插件市场实现。
 export * from "./http/server.js";
 // 独立静态 GUI 服务；只接收 API URL，不引用控制服务或插件实现。

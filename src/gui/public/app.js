@@ -40,7 +40,7 @@ const elements = {
   toast: byId("toast"),
   tokenInput: byId("tokenInput"),
 };
-for (const id of ["sessionSelect", "checkpointName", "checkpointEnvKeys", "checkpointList", "saveCheckpointButton", "forkSessionButton", "interactiveMode", "artifactPaths", "timeoutInput", "interactiveTerminal", "terminalInputForm", "terminalInput", "terminalEofButton", "terminalInterruptButton", "outputModeButton", "jobDetails", "jobTitle", "jobStatus", "jobCaption", "jobSteps", "jobArtifacts", "jobList", "allHistory", "refreshHistoryButton", "taskSelect", "taskDescription", "taskParameters", "taskStepsPreview", "taskRunForm", "runTaskButton", "refreshTasksButton", "taskManifest", "taskManifestError", "taskExampleButton", "saveTasksButton", "tasksLocation", "diagnosticsButton", "jobDiagnosticsButton"]) elements[id] = byId(id);
+for (const id of ["sessionSelect", "checkpointName", "checkpointEnvKeys", "checkpointList", "saveCheckpointButton", "forkSessionButton", "interactiveMode", "artifactPaths", "timeoutInput", "interactiveTerminal", "terminalInputForm", "terminalInput", "terminalEofButton", "terminalInterruptButton", "outputModeButton", "jobDetails", "jobTitle", "jobStatus", "jobCaption", "jobSteps", "jobArtifacts", "jobList", "allHistory", "refreshHistoryButton", "taskSelect", "taskDescription", "taskParameters", "taskStepsPreview", "taskRunForm", "runTaskButton", "refreshTasksButton", "taskManifest", "taskManifestError", "taskExampleButton", "saveTasksButton", "tasksLocation", "diagnosticsButton", "jobDiagnosticsButton", "resumeJobButton"]) elements[id] = byId(id);
 
 const terminal = createTerminalView({ output: elements.terminalOutput, scroll: elements.terminalScroll, notice: elements.terminalNotice, latest: elements.latestOutputButton });
 terminal.clear();
@@ -149,6 +149,38 @@ async function api(path, options = {}, connection = state, isCurrent = () => tru
   return payload;
 }
 
+async function streamJobEvents(id, after, isCurrent, consume) {
+  const headers = new Headers({ accept: "application/x-ndjson" });
+  if (state.token) headers.set("authorization", `Bearer ${state.token}`);
+  const response = await fetch(`${state.apiBaseUrl}/api/v1/jobs/${encodeURIComponent(id)}/stream?after=${after}`, { headers });
+  if (!response.ok) {
+    let payload = {};
+    try { payload = await response.json(); } catch { /* preserve status below */ }
+    throw new ApiError(payload.error?.code || `HTTP_${response.status}`, payload.error?.message || response.statusText, response.status, payload.error?.details || {});
+  }
+  if (!response.body) throw new ApiError("STREAM_UNAVAILABLE", "任务事件流不可用。");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+        if (!line.trim() || !isCurrent()) continue;
+        const event = JSON.parse(line);
+        if (event.type === "keepalive" || event.status === "keepalive") continue;
+        await consume(event);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim() && isCurrent()) await consume(JSON.parse(buffer));
+  } finally { reader.releaseLock(); }
+}
+
 function navigate(view) {
   document.querySelectorAll(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
   document.querySelectorAll(".view").forEach((item) => item.classList.toggle("active", item.id === `view-${view}`));
@@ -186,6 +218,15 @@ function commandRequest(stream = false) {
     input = { kind: "argv", argv };
   }
   return { input, cwd: elements.cwdInput.value || undefined, stream };
+}
+
+async function approvalFor(sessionId, body) {
+  if (!state.capabilities.includes("approvals-v1")) return body;
+  const approval = await api("/api/v1/approvals", { method: "POST", body: JSON.stringify({ sessionId, ...body }) });
+  if (!approval.approval?.required) return body;
+  const reasons = (approval.approval.reasons || []).join("、");
+  if (!window.confirm(`此操作需要确认（${reasons}）。\n\n继续执行吗？`)) throw new ApiError("APPROVAL_CANCELLED", "已取消需要审批的操作。");
+  return { ...body, approvalToken: approval.approval.token };
 }
 
 function clearTerminal(preservePreview = false) {
@@ -497,7 +538,9 @@ async function runCommand() {
     requireCurrentSession(sessionId);
     const version = state.sessionVersion;
     elements.runButton.disabled = true;
-    const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ ...body, sessionId, ...(timeout ? { timeoutMs: Number(timeout) } : {}), ...(artifacts.length ? { artifacts } : {}), ...(elements.interactiveMode.checked ? { terminal: { columns: 100, rows: 24 } } : {}) }) });
+    const request = { ...body, sessionId, ...(timeout ? { timeoutMs: Number(timeout) } : {}), ...(artifacts.length ? { artifacts } : {}), ...(elements.interactiveMode.checked ? { terminal: { columns: 100, rows: 24 } } : {}) };
+    const approved = await approvalFor(sessionId, request);
+    const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify(approved) });
     if (version === state.sessionVersion) {
       // An accepted command consumes this draft. Later edits remain independent,
       // while the completed command may update an untouched cwd (for example cd).
@@ -528,6 +571,15 @@ function renderJob(job) {
   elements.jobTitle.title = elements.jobTitle.textContent;
   elements.jobStatus.textContent = jobStatus(job.status);
   elements.jobStatus.dataset.status = job.status;
+  elements.resumeJobButton.hidden = !["failed", "cancelled", "interrupted"].includes(job.status);
+  elements.resumeJobButton.onclick = () => {
+    elements.resumeJobButton.disabled = true;
+    void api(`/api/v1/jobs/${encodeURIComponent(job.jobId)}/resume`, { method: "POST", body: "{}" })
+      .then((payload) => selectJob(payload.job?.jobId || payload.jobId))
+      .then(() => loadJobs())
+      .catch((error) => toast(errorText(error), "error"))
+      .finally(() => { elements.resumeJobButton.disabled = false; });
+  };
   elements.jobCaption.textContent = `${job.jobId} · 会话 ${job.sessionId} · ${new Date(job.createdAt).toLocaleString()}${job.truncated ? " · 日志达到归档容量上限，后续输出未保存" : ""}${job.error ? ` · ${job.error.message || job.error}` : ""}`;
   elements.executionTime.textContent = jobStatus(job.status);
   elements.jobSteps.replaceChildren();
@@ -548,6 +600,7 @@ function renderJob(job) {
   }
   elements.jobArtifacts.replaceChildren();
   for (const artifact of job.artifacts || []) {
+    const row = createElement("div", "artifact-row");
     const download = createElement("button", "artifact-button", `${artifact.name} · ${formatBytes(artifact.size)}`);
     download.type = "button";
     download.title = `下载 ${artifact.name}${artifact.sha256 ? `\nSHA256: ${artifact.sha256}` : ""}`;
@@ -555,7 +608,18 @@ function renderJob(job) {
       download.disabled = true;
       void downloadArtifact(job.jobId, artifact).catch((error) => toast(errorText(error), "error")).finally(() => { download.disabled = false; });
     });
-    elements.jobArtifacts.append(download);
+    const preview = createElement("button", "text-button", "预览");
+    preview.type = "button";
+    preview.addEventListener("click", () => void previewArtifact(job.jobId, artifact).catch((error) => toast(errorText(error), "error")));
+    row.append(download, preview);
+    const previous = state.jobs.find((candidate) => candidate.jobId !== job.jobId && candidate.artifacts?.some((item) => item.name === artifact.name || (item.virtualPath && item.virtualPath === artifact.virtualPath)));
+    if (previous) {
+      const diff = createElement("button", "text-button", "差异");
+      diff.type = "button";
+      diff.addEventListener("click", () => void diffArtifact(job.jobId, artifact, previous.jobId).catch((error) => toast(errorText(error), "error")));
+      row.append(diff);
+    }
+    elements.jobArtifacts.append(row);
   }
   const artifactErrors = Array.isArray(job.artifactErrors) ? job.artifactErrors : [];
   for (const failure of artifactErrors.slice(0, 64)) {
@@ -634,7 +698,24 @@ async function selectJob(id) {
       else setExecuting(false);
     }
   }
-  void poll();
+  async function stream() {
+    if (!isCurrent()) return;
+    try {
+      await streamJobEvents(id, cursor.sequence, isCurrent, async (event) => { await consumePage([event]); });
+      if (!isCurrent()) return;
+      const current = (await api(`/api/v1/jobs/${encodeURIComponent(id)}`, {}, state, isCurrent)).job;
+      renderJob(current);
+      terminal.flush();
+      if (activeJob(current)) state.pollTimer = setTimeout(() => void stream(), 0);
+      else { cursor.finish(appendTerminal); await loadJobs(); if (current.sessionId === state.sessionId) await refreshSession(); }
+    } catch (error) {
+      if (!isCurrent()) return;
+      elements.executionTime.textContent = error.status === 401 ? "等待授权" : "连接中断 · 正在续接";
+      if (error.status === 404) setExecuting(false);
+      else state.pollTimer = setTimeout(() => void stream(), 750);
+    }
+  }
+  void (state.capabilities.includes("job-events-stream-v1") ? stream() : poll());
 }
 
 function loadHistoryCommand(step, job) {
@@ -714,6 +795,21 @@ async function downloadArtifact(jobId, artifact) {
   }
   downloadBlob(new Blob(chunks, { type: "application/octet-stream" }), artifact.name);
   toast(`已下载 ${artifact.name}`);
+}
+
+async function previewArtifact(jobId, artifact) {
+  const payload = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}/preview/${encodeURIComponent(artifact.artifactId)}`);
+  clearTerminal();
+  appendTerminal(`[产物预览] ${artifact.name}\n`, "system");
+  if (payload.preview.kind === "text") appendTerminal(`${payload.preview.content}${payload.preview.truncated ? "\n…（预览已截断）" : ""}\n`);
+  else appendTerminal(`二进制产物，Base64 预览：${String(payload.preview.dataBase64 || "").slice(0, 2048)}${payload.preview.truncated ? "…" : ""}\n`, "terminal-muted");
+}
+
+async function diffArtifact(jobId, artifact, againstJobId) {
+  const payload = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}/diff/${encodeURIComponent(artifact.artifactId)}?against=${encodeURIComponent(againstJobId)}`);
+  clearTerminal();
+  appendTerminal(`[产物差异] ${artifact.name}\n`, "system");
+  appendTerminal(`${payload.diff.diff || (payload.diff.changed ? "二进制或缺失产物已发生变化。" : "无变化。")}\n`);
 }
 
 async function explainCommand() {
@@ -953,7 +1049,9 @@ async function runTask(event) {
     const sessionId = await ensureSession();
     requireCurrentSession(sessionId);
     const version = state.sessionVersion;
-    const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify({ sessionId, taskId: task.id, parameters }) });
+    const request = { sessionId, taskId: task.id, parameters };
+    const approved = await approvalFor(sessionId, request);
+    const payload = await api("/api/v1/jobs", { method: "POST", headers: { "idempotency-key": crypto.randomUUID() }, body: JSON.stringify(approved) });
     if (version === state.sessionVersion) { navigate("console"); await selectJob(payload.job?.jobId || payload.jobId); }
     else toast("任务已在原会话启动，可在全部会话历史中查看。");
     await loadJobs();

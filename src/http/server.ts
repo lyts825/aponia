@@ -10,6 +10,8 @@ import { TextDecoder } from "node:util";
 import type { AddressInfo, Socket } from "node:net";
 import { PosixLoomError } from "../core/errors.js";
 import { parseExecutionRequest, executionRequestSchema, type ExecutionRequest } from "../core/execution-request.js";
+import { ApprovalManager } from "../core/approvals.js";
+import { resolveSecretRefs } from "../core/secrets.js";
 import { IdempotencyStore, requestFingerprint, type Receipt } from "./idempotency.js";
 import { openApiDocument } from "./openapi.js";
 import { WorkbenchHttp, isWorkbenchRoute, WORKBENCH_CAPABILITIES } from "./workbench.js";
@@ -100,15 +102,16 @@ function statusFor(error: PosixLoomError): number {
   if (error.code === "HTTP_FORBIDDEN") return 403;
   if (error.code === "HTTP_NOT_FOUND" || error.code === "SESSION_NOT_FOUND" || error.code.endsWith("_NOT_FOUND") || error.code.endsWith("_NOT_INSTALLED")) return 404;
   if (error.code === "HTTP_METHOD_NOT_ALLOWED") return 405;
+  if (error.code === "APPROVAL_REQUIRED" || error.code === "APPROVAL_INVALID" || error.code === "SECRET_NOT_FOUND" || error.code === "SECRET_INVALID") return 403;
   if (error.code === "HTTP_BODY_TOO_LARGE" || error.code === "STATE_FILE_TOO_LARGE" || error.code === "TERMINAL_INPUT_TOO_LARGE") return 413;
   if (error.code === "STATE_CONFLICT" || error.code === "SESSION_BUSY" || error.code === "JOB_STORE_LOCKED" || error.code === "JOB_BUSY" || error.code.startsWith("IDEMPOTENCY_") || error.code === "TERMINAL_CLOSED") return 409;
-  if (["JOB_NOT_RUNNING", "TERMINAL_MODE_REQUIRED", "TERMINAL_INPUT_CLOSED", "JOB_ARTIFACT_CHANGED", "STATE_STORAGE_UNSAFE"].includes(error.code)) return 409;
+  if (["JOB_NOT_RUNNING", "JOB_NOT_TERMINAL", "JOB_ALREADY_COMPLETED", "TERMINAL_MODE_REQUIRED", "TERMINAL_INPUT_CLOSED", "JOB_ARTIFACT_CHANGED", "STATE_STORAGE_UNSAFE"].includes(error.code)) return 409;
   if (error.code.startsWith("POLICY_") || error.code === "ARTIFACT_PATH_DENIED") return 403;
   if (error.code === "SERVER_BUSY" || error.code === "QUEUE_TIMEOUT") return 429;
   if (["SESSION_LIMIT_REACHED", "JOB_LIMIT_REACHED", "CHECKPOINT_LIMIT_REACHED", "JOB_STORAGE_FULL", "TERMINAL_INPUT_BUFFER_FULL"].includes(error.code)) return 429;
   if (error.code === "JOB_PATH_DENIED") return 403;
   if (error.code === "STATE_PATCH_REJECTED") return 400;
-  if (error.code.startsWith("HTTP_") || error.code.endsWith("_INVALID") || error.code === "TIMEOUT_INVALID") return 400;
+  if (error.code.startsWith("HTTP_") || error.code.endsWith("_INVALID") || error.code === "TIMEOUT_INVALID" || error.code === "JOB_ARTIFACT_PREVIEW_INVALID") return 400;
   return 500;
 }
 
@@ -232,8 +235,9 @@ function parseExecuteBody(body: Record<string, unknown>, accept: string | undefi
   return { ...parsed, stream: parsed.stream || accept?.split(",").some((value) => value.trim().startsWith("application/x-ndjson")) === true };
 }
 
-function executeOptions(sessionId: string, body: ExecuteBody, signal?: AbortSignal, clientId?: string): ExecuteOptions {
-  const common = { sessionId, cwd: body.cwd, envDelta: body.envDelta, statePolicy: body.statePolicy, timeoutMs: body.timeoutMs, signal, clientId };
+function executeOptions(sessionId: string, body: ExecuteBody, secretEnv: Record<string, string> = {}, signal?: AbortSignal, clientId?: string): ExecuteOptions {
+  const envDelta = Object.keys(secretEnv).length ? { ...(body.envDelta ?? {}), ...secretEnv } : body.envDelta;
+  const common = { sessionId, cwd: body.cwd, envDelta, statePolicy: body.secretRefs && Object.keys(body.secretRefs).length ? "isolated" as const : body.statePolicy, timeoutMs: body.timeoutMs, signal, clientId };
   return body.input.kind === "argv" ? { ...common, kind: "argv", argv: body.input.argv } : { ...common, kind: "text", raw: body.input.raw };
 }
 
@@ -298,7 +302,8 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
     corsOrigins.add(normalized);
   }
   const service = new PosixLoomService(runtime);
-  const workbench = new WorkbenchHttp(service);
+  const approvals = new ApprovalManager();
+  const workbench = new WorkbenchHttp(service, approvals);
   const inflight = new Set<AbortController>();
   const limits = runtime.config.runtime.protocol;
   const receipts = new IdempotencyStore(limits.idempotencyMaxEntries, limits.idempotencyTtlMs, limits.idempotencyMaxBytes);
@@ -382,6 +387,18 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         return;
       }
       if (isWorkbenchRoute(url.pathname)) {
+        const streamMatch = url.pathname.match(/^\/api\/v1\/jobs\/([^/]+)\/stream$/);
+        if (streamMatch && method === "GET") {
+          const id = validSegment(streamMatch[1], "jobId");
+          const after = Number(url.searchParams.get("after") ?? "-1");
+          if (!Number.isSafeInteger(after) || after < -1) throw new PosixLoomError("HTTP_QUERY_INVALID", "after must be a safe integer >= -1");
+          await workbench.getJob(id);
+          setCommonHeaders(response);
+          response.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-cache", "x-accel-buffering": "no" });
+          await workbench.streamJobEvents(id, after, responseClosed.signal, writeStreamEvent);
+          await endResponse();
+          return;
+        }
         const body = method === "POST" ? await readJson(request, maximumBody, true) : {};
         const headerKey = method === "POST" && url.pathname === "/api/v1/jobs" ? request.headers["idempotency-key"] : undefined;
         if (headerKey !== undefined && typeof headerKey !== "string") throw new PosixLoomError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key must be a single header");
@@ -468,7 +485,10 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         responseClosed.signal.addEventListener("abort", onClose, { once: true });
         if (responseClosed.signal.aborted || response.destroyed || request.aborted || closing) controller.abort();
         let preview;
-        try { preview = await service.explain(executeOptions(sessionId, { ...body, stream: false }, controller.signal, clientId)); }
+        try {
+          const secretEnv = await resolveSecretRefs(body.secretRefs);
+          preview = await service.explain(executeOptions(sessionId, { ...body, stream: false }, secretEnv, controller.signal, clientId));
+        }
         finally { inflight.delete(controller); responseClosed.signal.removeEventListener("abort", onClose); }
         await sendJson(response, 200, { preview, requestId });
         return;
@@ -496,6 +516,10 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
             return;
           }
         }
+        const statePolicy = body.secretRefs && Object.keys(body.secretRefs).length ? "isolated" as const : body.statePolicy;
+        const approvalRequest = { sessionId, input: body.input, cwd: body.cwd, envDelta: body.envDelta, secretRefs: body.secretRefs, timeoutMs: body.timeoutMs, statePolicy };
+        approvals.assert({ sessionId, request: approvalRequest }, body.approvalToken);
+        const secretEnv = await resolveSecretRefs(body.secretRefs);
         const controller = new AbortController();
         inflight.add(controller);
         const onClose = (): void => { if (!response.writableEnded) controller.abort(); };
@@ -512,7 +536,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           return writeStreamEvent(event);
         };
         try {
-          const completion = await service.execute(executeOptions(sessionId, body, controller.signal, clientId), {
+          const completion = await service.execute(executeOptions(sessionId, body, secretEnv, controller.signal, clientId), {
             onAdmitted: () => { admitted = true; },
             ...(body.stream ? {
               onStarted: (preview) => sendEvent({ type: "started", preview, requestId }),

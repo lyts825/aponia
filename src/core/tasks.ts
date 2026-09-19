@@ -4,7 +4,7 @@ import { isRecord, parseExecutionRequest } from "./execution-request.js";
 import { normalizeEnv, validateStatePatch } from "./env.js";
 import { normalizeVirtual } from "./path.js";
 import { inFileLane, plainDirectory, readBoundedJson, writeAtomicJson } from "./state-files.js";
-import type { JobStep } from "./jobs.js";
+import type { JobStep, RetryPolicy } from "./jobs.js";
 import type { PosixLoomService } from "./service.js";
 
 export const TASK_LIMITS = Object.freeze({ maxTasks: 128, maxSteps: 64, maxParameters: 32, maxArtifacts: 64, maxFileBytes: 1024 * 1024, maxValueBytes: 32768 });
@@ -28,6 +28,21 @@ function checkTemplates(value: string, parameters: Record<string, TaskParameter>
   const matches = [...value.matchAll(placeholder)];
   if (matches.some((match) => !Object.hasOwn(parameters, match[1]))) invalid("Template references an undeclared parameter");
   if (wholeArgument && matches.length && (matches.length !== 1 || matches[0][0] !== value)) invalid("An argv parameter must occupy a complete argument");
+}
+function checkSecretReference(value: string, parameters: Record<string, TaskParameter>): string {
+  textValue(value, "secret reference", 128);
+  checkTemplates(value, parameters);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:${}-]{0,127}$/.test(value)) invalid("Secret references must use safe identifier characters");
+  return value;
+}
+function retryPolicy(value: unknown): RetryPolicy | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || !Number.isSafeInteger(value.maxAttempts) || (value.maxAttempts as number) < 1 || (value.maxAttempts as number) > 10) return invalid("retry.maxAttempts must be an integer between 1 and 10");
+  const backoffMs = value.backoffMs;
+  const maxBackoffMs = value.maxBackoffMs;
+  if (backoffMs !== undefined && (!Number.isSafeInteger(backoffMs) || (backoffMs as number) < 0 || (backoffMs as number) > 300_000)) return invalid("retry.backoffMs must be an integer between 0 and 300000");
+  if (maxBackoffMs !== undefined && (!Number.isSafeInteger(maxBackoffMs) || (maxBackoffMs as number) < 0 || (maxBackoffMs as number) > 3_600_000)) return invalid("retry.maxBackoffMs must be an integer between 0 and 3600000");
+  return { maxAttempts: value.maxAttempts as number, ...(backoffMs === undefined ? {} : { backoffMs: backoffMs as number }), ...(maxBackoffMs === undefined ? {} : { maxBackoffMs: maxBackoffMs as number }) };
 }
 function virtualPath(value: string): void {
   if (!value.startsWith("/") || value !== normalizeVirtual(value)) invalid("Task paths must be normalized absolute virtual paths");
@@ -107,12 +122,15 @@ export function parseTaskDefinition(value: unknown): TaskDefinition {
   const ids = new Set<string>();
   const steps = value.steps.map((entry): JobStep => {
     if (!isRecord(entry)) return invalid("Task step must be an object");
-    keys(entry, ["id", "input", "cwd", "envDelta", "timeoutMs", "statePolicy"]);
+    keys(entry, ["id", "input", "cwd", "envDelta", "secretRefs", "timeoutMs", "statePolicy", "dependsOn", "retry"]);
     if (typeof entry.id !== "string" || !identifier.test(entry.id) || ids.has(entry.id)) return invalid("Step ids must be valid and unique");
     ids.add(entry.id);
     if (!isRecord(entry.input)) return invalid("Task step requires input");
     keys(entry.input, entry.input.kind === "argv" ? ["kind", "argv"] : ["kind", "raw"]);
-    const parsed = parseExecutionRequest(entry, { code: "TASK_INVALID", allowTerminal: false });
+    // Secret references may contain declared parameter placeholders in a task;
+    // validate the execution shape first, then validate/resolve those references
+    // with the task-specific rules below.
+    const parsed = parseExecutionRequest({ ...entry, secretRefs: undefined }, { code: "TASK_INVALID", allowTerminal: false });
     if (parsed.input.kind === "argv") {
       for (const argument of parsed.input.argv) checkTemplates(argument, parameters, true);
       checkInterpreterArguments(parsed.input.argv);
@@ -130,8 +148,29 @@ export function parseTaskDefinition(value: unknown): TaskDefinition {
       normalizeEnv(validationEnv);
       validateStatePatch({ baseStateVersion: 0n, setEnv: validationEnv, removeEnv: Object.entries(parsed.envDelta).filter(([, item]) => item === null).map(([key]) => key) }, { version: 0n, cwd: "/workspace", exportedEnv: {} }, "cwd-env");
     }
-    return { id: entry.id, input: parsed.input, ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }), ...(parsed.envDelta ? { envDelta: parsed.envDelta } : {}), ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }), ...(parsed.statePolicy ? { statePolicy: parsed.statePolicy } : {}) };
+    const rawSecretRefs = entry.secretRefs;
+    if (rawSecretRefs !== undefined && (!isRecord(rawSecretRefs) || Object.keys(rawSecretRefs).length > 64)) return invalid("secretRefs must be an object with at most 64 entries");
+    if (rawSecretRefs && parsed.statePolicy === "cwd-env") return invalid("secretRefs require isolated statePolicy so secret values cannot enter a session snapshot");
+    const dependsOn = entry.dependsOn;
+    if (dependsOn !== undefined && (!Array.isArray(dependsOn) || dependsOn.length > 64 || dependsOn.some((dependency) => typeof dependency !== "string" || !identifier.test(dependency) || dependency === entry.id))) return invalid("dependsOn must contain safe step ids");
+    const retry = retryPolicy(entry.retry);
+    const secretRefs = rawSecretRefs ? Object.fromEntries(Object.entries(rawSecretRefs).map(([key, value]) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== "string") return invalid("secretRefs requires valid environment names and references");
+      return [key, checkSecretReference(value, parameters)];
+    })) : undefined;
+    return { id: entry.id, input: parsed.input, ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }), ...(parsed.envDelta ? { envDelta: parsed.envDelta } : {}), ...(secretRefs ? { secretRefs } : {}), ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }), ...(parsed.statePolicy ? { statePolicy: parsed.statePolicy } : {}), ...(dependsOn ? { dependsOn: [...new Set(dependsOn as string[])] } : {}), ...(retry ? { retry } : {}) };
   });
+  const stepIds = new Set(steps.map((step) => step.id));
+  for (const step of steps) for (const dependency of step.dependsOn ?? []) if (!stepIds.has(dependency)) return invalid(`Unknown step dependency: ${dependency}`);
+  const visiting = new Set<string>(), visited = new Set<string>();
+  const visit = (id: string): void => {
+    if (visiting.has(id)) invalid("Task step dependency graph contains a cycle");
+    if (visited.has(id)) return;
+    visiting.add(id);
+    for (const dependency of steps.find((step) => step.id === id)!.dependsOn ?? []) visit(dependency);
+    visiting.delete(id); visited.add(id);
+  };
+  for (const step of steps) visit(step.id);
   let artifacts: string[] | undefined;
   if (value.artifacts !== undefined) {
     if (!Array.isArray(value.artifacts) || value.artifacts.length > TASK_LIMITS.maxArtifacts) return invalid("Task artifacts require at most 64 paths");
@@ -216,7 +255,12 @@ export function resolveTaskDefinition(definition: TaskDefinition, supplied: unkn
     const cwd = step.cwd === undefined ? undefined : substitute(step.cwd);
     if (cwd !== undefined) virtualPath(cwd);
     const envDelta = step.envDelta ? Object.fromEntries(Object.entries(step.envDelta).map(([key, value]) => [key, value === null ? null : substitute(value)])) : undefined;
-    const resolved = { ...step, input, cwd, envDelta };
+    const secretRefs = step.secretRefs ? Object.fromEntries(Object.entries(step.secretRefs).map(([key, value]) => {
+      const reference = substitute(value);
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(reference)) return invalid("Resolved secret reference is invalid");
+      return [key, reference];
+    })) : undefined;
+    const resolved = { ...step, input, cwd, envDelta, secretRefs };
     parseExecutionRequest(resolved, { code: "TASK_INVALID", allowTerminal: false });
     if (envDelta) validateStatePatch({ baseStateVersion: 0n, setEnv: Object.fromEntries(Object.entries(envDelta).filter((entry): entry is [string, string] => entry[1] !== null)), removeEnv: Object.entries(envDelta).filter(([, value]) => value === null).map(([key]) => key) }, { version: 0n, cwd: cwd ?? "/workspace", exportedEnv: {} }, "cwd-env");
     return resolved;

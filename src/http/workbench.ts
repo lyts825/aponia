@@ -1,6 +1,7 @@
 import { PosixLoomError } from "../core/errors.js";
+import { ApprovalManager, approvalReasons } from "../core/approvals.js";
 import { parseJobRequest } from "../core/job-request.js";
-import { JobManager, type JobStep } from "../core/jobs.js";
+import { JobManager, type JobEvent, type JobStep } from "../core/jobs.js";
 import { ProjectTaskStore } from "../core/tasks.js";
 import { SessionCheckpointStore } from "../core/checkpoints.js";
 import { diagnosticReport } from "../core/diagnostics.js";
@@ -8,10 +9,10 @@ import type { PosixLoomService } from "../core/service.js";
 import { redactEnvForTransport } from "../core/env.js";
 import type { SessionState } from "../core/types.js";
 
-export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "artifacts-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export"];
+export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "job-events-stream-v1", "job-resume-v1", "artifacts-v1", "artifact-preview-v1", "artifact-diff-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export", "approvals-v1", "secret-refs-v1"];
 
 export function isWorkbenchRoute(path: string): boolean {
-  return /^\/api\/v1\/(?:jobs|tasks|checkpoints|diagnostics)(?:\/|$)/.test(path)
+  return /^\/api\/v1\/(?:jobs|tasks|checkpoints|diagnostics|approvals)(?:\/|$)/.test(path)
     || /^\/api\/v1\/sessions\/[^/]+\/(?:checkpoint|fork)$/.test(path);
 }
 
@@ -42,7 +43,7 @@ export class WorkbenchHttp {
   private stopped = false;
   readonly tasks: ProjectTaskStore;
   readonly checkpoints: SessionCheckpointStore;
-  constructor(readonly service: PosixLoomService) {
+  constructor(readonly service: PosixLoomService, readonly approvals = new ApprovalManager()) {
     this.tasks = new ProjectTaskStore(service);
     this.checkpoints = new SessionCheckpointStore(service);
   }
@@ -50,6 +51,27 @@ export class WorkbenchHttp {
     if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Job service is shutting down");
     this.jobsPromise ??= JobManager.create(this.service).catch((error) => { this.jobsPromise = undefined; throw error; });
     return this.jobsPromise;
+  }
+  private approvalBody(body: Record<string, unknown>): Record<string, unknown> {
+    const copy = { ...body };
+    delete copy.approvalToken;
+    return copy;
+  }
+  private async approvalPreview(body: Record<string, unknown>): Promise<{ sessionId: string; request: unknown; preview?: unknown }> {
+    const parsed = parseJobRequest(this.approvalBody(body), { code: "HTTP_WORKBENCH_INVALID" });
+    if (!parsed.sessionId) throw new PosixLoomError("HTTP_WORKBENCH_INVALID", "sessionId is required");
+    this.service.sessionSnapshot(parsed.sessionId);
+    if (parsed.kind === "execution") {
+      const statePolicy = parsed.execution.secretRefs && Object.keys(parsed.execution.secretRefs).length ? "isolated" as const : parsed.execution.statePolicy;
+      const request = { sessionId: parsed.sessionId, input: parsed.execution.input, cwd: parsed.execution.cwd, envDelta: parsed.execution.envDelta, secretRefs: parsed.execution.secretRefs, timeoutMs: parsed.execution.timeoutMs, statePolicy };
+      const preview = approvalReasons(request).length ? await this.service.explain({ sessionId: parsed.sessionId, ...(parsed.execution.input.kind === "argv" ? { kind: "argv", argv: parsed.execution.input.argv } : { kind: "text", raw: parsed.execution.input.raw }), cwd: parsed.execution.cwd, envDelta: parsed.execution.envDelta, statePolicy, timeoutMs: parsed.execution.timeoutMs }) : undefined;
+      return { sessionId: parsed.sessionId, request, preview };
+    }
+    const resolved = await this.tasks.resolve(parsed.taskId, parsed.parameters);
+    const request = { sessionId: parsed.sessionId, taskId: parsed.taskId, parameters: parsed.parameters, artifacts: parsed.artifacts, steps: resolved.steps.map((step) => ({ input: step.input, cwd: step.cwd, envDelta: step.envDelta, secretRefs: step.secretRefs })) };
+    const first = resolved.steps[0];
+    const preview = approvalReasons(request).length ? await this.service.explain({ sessionId: parsed.sessionId, ...(first.input.kind === "argv" ? { kind: "argv", argv: first.input.argv } : { kind: "text", raw: first.input.raw }), cwd: first.cwd, envDelta: first.envDelta, statePolicy: first.statePolicy, timeoutMs: first.timeoutMs }) : undefined;
+    return { sessionId: parsed.sessionId, request, preview };
   }
   async close(): Promise<void> {
     this.stopped = true;
@@ -62,6 +84,11 @@ export class WorkbenchHttp {
     if (path === "/api/v1/diagnostics" && method === "GET") {
       const id = url.searchParams.get("jobId");
       return ok({ report: diagnosticReport(this.service, id ? (await this.jobs()).get(segment(id)) : undefined) });
+    }
+    if (path === "/api/v1/approvals" && method === "POST") {
+      const subject = await this.approvalPreview(body);
+      const issue = this.approvals.issue({ sessionId: subject.sessionId, request: subject.request });
+      return ok({ approval: { ...issue, preview: subject.preview } }, 201);
     }
     if (path === "/api/v1/tasks") {
       if (method === "GET") return ok({ tasks: await this.tasks.list() });
@@ -96,6 +123,8 @@ export class WorkbenchHttp {
         const parsed = parseJobRequest(body);
         const sessionId = parsed.sessionId!;
         this.service.sessionSnapshot(sessionId);
+        const approvalSubject = await this.approvalPreview(body);
+        this.approvals.assert({ sessionId: approvalSubject.sessionId, request: approvalSubject.request }, parsed.approvalToken);
         let steps: JobStep[];
         let { artifacts, label } = parsed;
         let terminal;
@@ -106,13 +135,13 @@ export class WorkbenchHttp {
           label ??= resolved.label;
         } else {
           const { input, cwd, envDelta, statePolicy, timeoutMs } = parsed.execution;
-          steps = [{ id: "command", input, cwd, envDelta, statePolicy, timeoutMs }];
+          steps = [{ id: "command", input, cwd, envDelta, secretRefs: parsed.execution.secretRefs, statePolicy: parsed.execution.secretRefs && Object.keys(parsed.execution.secretRefs).length ? "isolated" : statePolicy, timeoutMs }];
           terminal = parsed.execution.terminal;
         }
         return ok({ job: await jobs.submit({ sessionId, label, steps, artifacts, terminal, clientId }) }, 202);
       }
     }
-    const job = path.match(/^\/api\/v1\/jobs\/([^/]+)(?:\/(events|cancel|input|resize|eof|artifacts)(?:\/([^/]+))?)?$/);
+    const job = path.match(/^\/api\/v1\/jobs\/([^/]+)(?:\/(events|stream|resume|cancel|input|resize|eof|artifacts|preview|diff)(?:\/([^/]+))?)?$/);
     if (job) {
       const id = segment(job[1]);
       const action = job[2];
@@ -120,6 +149,7 @@ export class WorkbenchHttp {
       if (!action && method === "GET") return ok({ job: jobs.get(id) });
       if (!action && method === "DELETE") { await jobs.delete(id); return ok({ deleted: true }); }
       if (action === "events" && method === "GET") return ok(await jobs.events(id, integer(url.searchParams.get("after"), -1, -1, Number.MAX_SAFE_INTEGER), integer(url.searchParams.get("limit"), 256, 1, 1024)));
+      if (action === "resume" && method === "POST") return ok({ job: await jobs.resume(id, clientId) }, 202);
       if (action === "cancel" && method === "POST") { await jobs.cancel(id); return ok({ job: jobs.get(id) }); }
       if (action === "input" && method === "POST") {
         const encoded = body.dataBase64;
@@ -135,7 +165,20 @@ export class WorkbenchHttp {
         const { data, ...metadata } = chunk;
         return ok({ ...metadata, dataBase64: data.toString("base64") });
       }
+      if (action === "preview" && job[3] && method === "GET") return ok({ preview: await jobs.previewArtifact(id, job[3], integer(url.searchParams.get("maximum"), 256 * 1024, 1, 1024 * 1024)) });
+      if (action === "diff" && job[3] && method === "GET") {
+        const against = url.searchParams.get("against");
+        if (!against) throw new PosixLoomError("HTTP_QUERY_INVALID", "against job id is required");
+        return ok({ diff: await jobs.diffArtifact(id, job[3], segment(against)) });
+      }
     }
     throw new PosixLoomError("HTTP_METHOD_NOT_ALLOWED", "Method is not supported for this workbench resource");
+  }
+
+  async streamJobEvents(id: string, after: number, signal: AbortSignal, onEvent: (event: JobEvent) => Promise<void> | void): Promise<void> {
+    return (await this.jobs()).streamEvents(id, after, signal, onEvent);
+  }
+  async getJob(id: string): Promise<ReturnType<JobManager["get"]>> {
+    return (await this.jobs()).get(id);
   }
 }

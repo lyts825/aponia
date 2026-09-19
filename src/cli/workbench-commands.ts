@@ -9,7 +9,8 @@ import { diagnosticReport } from "../core/diagnostics.js";
 import type { RuntimeManager } from "../core/runtime.js";
 
 function json(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item, 2); }
-const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use task list|show|run <id> [--param name=value] [--json]; job list|show|events|cancel|delete|submit [id] [--request file] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
+function compactJson(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item); }
+const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use task list|show|run <id> [--param name=value] [--json]; job list|show|events|stream|resume|cancel|delete|preview|diff|submit [id] [--request file] [--artifact id] [--against job-id] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
 
 class RemoteRequestError extends PosixLoomError {
   constructor(code: string, message: string, readonly status: number) { super(code, message); }
@@ -31,6 +32,9 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
   let name: string | undefined;
   let sessionId: string | undefined;
   let jobId: string | undefined;
+  let artifactId: string | undefined;
+  let againstJobId: string | undefined;
+  let maximum: number | undefined;
   let after = -1;
   let asJson = false;
   for (let index = 1; index < args.length; index += 1) {
@@ -45,6 +49,12 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     else if (arg === "--output") output = value;
     else if (arg === "--session") sessionId = value;
     else if (arg === "--job") jobId = value;
+    else if (arg === "--artifact") artifactId = value;
+    else if (arg === "--against") againstJobId = value;
+    else if (arg === "--maximum") {
+      maximum = Number(value);
+      if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 1024 * 1024) throw usage();
+    }
     else if (arg === "--name") name = value;
     else if (arg === "--env-key") envKeys.push(value);
     else if (arg === "--after") {
@@ -133,6 +143,37 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     if (!response.ok) throw new RemoteRequestError(result.error?.code ?? "HTTP_REQUEST_FAILED", result.error?.message ?? `HTTP ${response.status}`, response.status);
     return result;
   };
+  const streamApi = async (path: string): Promise<void> => {
+    if (output) throw usage();
+    const response = await fetch(new URL(`/api/v1${path}`, origin.origin), {
+      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), accept: "application/x-ndjson" },
+    });
+    if (!response.ok) {
+      let result: any = {};
+      try { result = await response.json(); } catch { /* keep an empty error */ }
+      throw new RemoteRequestError(result.error?.code ?? "HTTP_REQUEST_FAILED", result.error?.message ?? `HTTP ${response.status}`, response.status);
+    }
+    if (!response.body) throw new PosixLoomError("HTTP_STREAM_FAILED", "The server did not return an event stream");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        pending += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !chunk.done });
+        let newline = pending.indexOf("\n");
+        while (newline >= 0) {
+          const line = pending.slice(0, newline).trim();
+          pending = pending.slice(newline + 1);
+          if (line) process.stdout.write(`${compactJson(JSON.parse(line))}\n`);
+          newline = pending.indexOf("\n");
+        }
+        if (chunk.done) break;
+      }
+      const tail = pending.trim();
+      if (tail) process.stdout.write(`${compactJson(JSON.parse(tail))}\n`);
+    } finally { reader.releaseLock(); }
+  };
   if (group === "diagnostics") { await emit((await api(`/diagnostics${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ""}`)).report); return; }
   if (group === "job") {
     if (action === "list") { await emit(await api(`/jobs${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ""}`)); return; }
@@ -166,6 +207,16 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     const path = `/jobs/${encodeURIComponent(id)}`;
     if (action === "show") await emit(await api(path));
     else if (action === "events") await emit(await api(`${path}/events?after=${after}`));
+    else if (action === "stream") await streamApi(`${path}/stream?after=${after}`);
+    else if (action === "resume") await emit(await api(`${path}/resume`, "POST", {}));
+    else if (action === "preview") {
+      if (!artifactId) throw usage();
+      const query = maximum === undefined ? "" : `?maximum=${maximum}`;
+      await emit(await api(`${path}/preview/${encodeURIComponent(artifactId)}${query}`));
+    } else if (action === "diff") {
+      if (!artifactId || !againstJobId) throw usage();
+      await emit(await api(`${path}/diff/${encodeURIComponent(artifactId)}?against=${encodeURIComponent(againstJobId)}`));
+    }
     else if (action === "cancel") await emit(await api(`${path}/cancel`, "POST", {}));
     else if (action === "delete") await emit(await api(path, "DELETE"));
     else throw usage();

@@ -66,3 +66,42 @@ test("output ring equals a reference head/tail model for randomized sizes and ch
     assert.deepEqual(collector.finish(), result);
   }
 });
+
+test("output capture does not allocate the configured ceiling for a small result", () => {
+  const collector = new OutputCollector(Number.MAX_SAFE_INTEGER);
+  collector.push(Buffer.from("small output"));
+  assert.deepEqual(collector.finish(), { data: Buffer.from("small output"), truncated: false });
+});
+
+test("output capture keeps owned bytes across capacity growth, wraparound and intermediate snapshots", () => {
+  const limit = 32769, collector = new OutputCollector(limit);
+  const input = Buffer.from(Array.from({ length: limit * 3 }, (_, index) => index % 251));
+  const sizes = [1, 63, 4096, 7, 8192, 1024];
+  let offset = 0, index = 0;
+  while (offset < input.length) {
+    const chunk = Buffer.from(input.subarray(offset, offset + sizes[index++ % sizes.length]));
+    collector.push(chunk); offset += chunk.length; chunk.fill(0);
+    const previous = collector.finish();
+    const expected = offset <= limit ? input.subarray(0, offset) : Buffer.concat([
+      input.subarray(0, Math.ceil(limit / 2)), Buffer.from("\n[PosixLoom OUTPUT TRUNCATED]\n"),
+      input.subarray(offset - Math.floor(limit / 2), offset),
+    ]);
+    assert.deepEqual(previous.data, expected);
+    previous.data.fill(0);
+    assert.deepEqual(collector.finish().data, expected, "caller mutation must not change retained output");
+  }
+});
+
+test("native output accepts large canonical Base64 without a regex stack overflow", () => {
+  const validator = new NativeEventValidator();
+  validator.accept({ protocolVersion: 1, type: "hello", maxFrameBytes: NATIVE_MAX_FRAME_BYTES });
+  validator.accept({ protocolVersion: 1, type: "started", pid: 1 });
+  for (const data of [Buffer.alloc(0), Buffer.from("f"), Buffer.from("fo"), Buffer.from("foo"), Buffer.alloc(8 * 1024 * 1024, 0xa5)]) {
+    const event = { protocolVersion: 1, type: "stdout", data: data.toString("base64") };
+    assert.ok(encodeNativeFrame(event).length < NATIVE_MAX_FRAME_BYTES);
+    assert.deepEqual(validator.accept(event).decodedData, data);
+  }
+  for (const data of ["Zh==", "Zm9=", "YQ", "Y Q==", "YQ==\n", "AA-_", "A===", "=AAA", "====", "AA==AA==", null]) {
+    assert.throws(() => validator.accept({ protocolVersion: 1, type: "stdout", data }), { code: "NATIVE_PROTOCOL_INVALID" });
+  }
+});

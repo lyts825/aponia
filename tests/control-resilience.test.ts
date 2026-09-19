@@ -30,6 +30,43 @@ async function within<T>(promise: Promise<T>): Promise<T> {
   } finally { if (timer) clearTimeout(timer); }
 }
 
+test("terminal input rejects oversized frames without breaking the active terminal", async (context) => {
+  const entered = deferred(), release = deferred();
+  const received: Buffer[] = [];
+  const plugin: RuntimePlugin = {
+    manifest: { id: "test.terminal-input-limit", version: "1.0.0", description: "Terminal input boundary fixture", provides: [EXECUTION_BACKENDS.id] },
+    activate(ctx) { ctx.provide(EXECUTION_BACKENDS, { id: "terminal-input", mode: "native", async execute({ interactive }) {
+      interactive!.attach(async (event) => { if (event.type === "input") received.push(event.data); });
+      entered.resolve(); await release.promise;
+      return { outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), report: Buffer.alloc(0), stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "node-fallback" };
+    } }, { priority: 10000 }); },
+  };
+  const { runtime } = await runtimeFixture(context, {}, [plugin]);
+  const peer = client(), server = serveControlPlane(runtime, peer.input, peer.output);
+  void server.catch(() => undefined);
+  try {
+    await within(peer.next());
+    peer.send({ type: "session.create", id: "session" });
+    const sessionId = (await within(peer.next())).result.sessionId;
+    peer.send({ type: "execute", id: "terminal", sessionId, input: { kind: "argv", argv: ["node"] }, stream: true, terminal: { columns: 80, rows: 24 } });
+    assert.equal((await within(peer.next())).event, "started");
+    await within(entered.promise);
+    for (const size of [64 * 1024 + 1, 8 * 1024 * 1024]) {
+      peer.send({ type: "terminal.input", id: `oversize-${size}`, targetId: "terminal", dataBase64: Buffer.alloc(size).toString("base64") });
+      const rejected = await within(peer.next());
+      assert.equal(rejected.code, "CONTROL_REQUEST_INVALID");
+      assert.match(rejected.message, /64 KiB/);
+    }
+    assert.equal(received.length, 0);
+    const allowed = Buffer.alloc(64 * 1024, 0xa5);
+    peer.send({ type: "terminal.input", id: "allowed", targetId: "terminal", dataBase64: allowed.toString("base64") });
+    assert.equal((await within(peer.next())).result.acceptedBytes, allowed.length);
+    assert.deepEqual(received, [allowed]);
+    release.resolve();
+    assert.equal((await within(peer.next())).id, "terminal");
+  } finally { release.resolve(); peer.input.end(); await server; }
+});
+
 for (const busy of [false, true]) {
   test(`control rejects malformed request types ${busy ? "at capacity" : "without closing active executions"}`, async (context) => {
     const entered = deferred(), release = deferred();

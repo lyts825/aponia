@@ -81,19 +81,18 @@ interface NativeEvent {
  * 解码「规范 Base64」并对输入做双向验证。
  *
  * Base64 存在多种等价写法（可省略填充、可插入换行、URL-safe 字母表等），
- * 接受非规范形式会引入歧义与绕过空间。因此先用正则限定标准字母表 +
- * 严格填充，再做「解码 -> 重编码」往返比对，两道都通过才认作规范。
+ * 接受非规范形式会引入歧义与绕过空间。「解码 -> 重编码」必须逐字符一致，
+ * 从而同时验证字母表、填充位置和填充位；不使用重复分组正则，避免大帧耗尽栈。
  * @param value 事件里的 data 字段（unknown，按不可信输入对待）。
  * @returns 解码后的二进制输出。
  * @throws {PosixLoomError} NATIVE_PROTOCOL_INVALID - 非字符串 / 长度非 4 的倍数 /
  *                   字符或填充不合规 / 重编码结果与原文不一致。
  */
 function decodeCanonicalBase64(value: unknown): Buffer {
-  // 第一道：结构校验--标准字母表、4 字节分组、正确的 = / == 填充。
-  if (typeof value !== "string" || value.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (typeof value !== "string" || value.length % 4 !== 0) {
     throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host stream data is not canonical Base64");
   }
-  // 第二道：往返校验--解码后重新编码必须逐字符还原原文。
+  // Node's decoder is permissive, so the exact round trip is mandatory.
   const decoded = Buffer.from(value, "base64");
   if (decoded.toString("base64") !== value) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host stream data is not canonical Base64");
   return decoded;

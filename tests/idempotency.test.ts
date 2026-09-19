@@ -56,3 +56,37 @@ test("pre-admission rejections preserve identity while permitting exactly one ne
   now = 20;
   assert.equal(store.snapshot().entries, 0, "unused retryable reservations still expire");
 });
+
+test("completion reclaims expired receipt bytes while a different execution is still running", () => {
+  let now = 0;
+  const receipt = { status: 200, body: { result: "once" } };
+  const bytes = Buffer.byteLength(JSON.stringify(receipt));
+  const store = new IdempotencyStore(2, 10, bytes, () => now);
+  store.begin("expired", "first"); store.complete("expired", receipt);
+  store.begin("running", "second");
+  now = 10;
+  store.complete("running", receipt);
+  assert.deepEqual(store.begin("running", "second"), { replayed: true, receipt });
+  assert.deepEqual(store.snapshot(), { entries: 1, bytes, pending: 0, ttlMs: 10 });
+});
+
+test("receipt expiry follows completion order and does not expire a retried pending execution", () => {
+  let now = 0;
+  const store = new IdempotencyStore(3, 10, 10000, () => now);
+  const receipt = { status: 200, body: {} };
+  store.begin("slow", "s"); store.begin("fast", "f");
+  store.complete("fast", receipt);
+  now = 5; store.complete("slow", receipt);
+  now = 10;
+  assert.equal(store.begin("slow", "s").replayed, true);
+  assert.equal(store.begin("fast", "f").replayed, false);
+  store.retryAfterRejection("fast");
+  now = 14; assert.equal(store.begin("fast", "f").replayed, false);
+  now = 20;
+  assert.equal(store.snapshot().pending, 1);
+  assert.throws(() => store.begin("fast", "f"), { code: "IDEMPOTENCY_IN_PROGRESS" });
+  assert.equal(store.snapshot().entries, 1);
+  store.complete("fast", receipt);
+  now = 29; assert.equal(store.begin("fast", "f").replayed, true);
+  now = 30; assert.equal(store.begin("fast", "f").replayed, false);
+});

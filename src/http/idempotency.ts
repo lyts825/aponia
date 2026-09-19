@@ -16,12 +16,18 @@ export function requestFingerprint(value: unknown): string {
 export class IdempotencyStore {
   private readonly entries = new Map<string, Entry>();
   private bytes = 0;
+  private nextExpiry = Infinity;
   constructor(private readonly maximum: number, private readonly ttlMs: number, private readonly maxBytes: number, private readonly now = Date.now) {
     if ([maximum, ttlMs, maxBytes].some((value) => !Number.isSafeInteger(value) || value < 1)) throw new Error("Invalid idempotency limits");
   }
   private prune(): void {
+    const now = this.now();
+    if (now < this.nextExpiry) return;
+    this.nextExpiry = Infinity;
     for (const [key, entry] of this.entries) {
-      if (!entry.pending && entry.expires <= this.now()) { this.entries.delete(key); this.bytes -= entry.bytes; }
+      if (entry.pending) continue;
+      if (entry.expires <= now) { this.entries.delete(key); this.bytes -= entry.bytes; }
+      else this.nextExpiry = Math.min(this.nextExpiry, entry.expires);
     }
   }
   begin(key: string, fingerprint: string): { replayed: boolean; receipt?: Receipt } {
@@ -51,12 +57,17 @@ export class IdempotencyStore {
     entry.pending = false;
     entry.retryable = true;
     entry.expires = this.now() + this.ttlMs;
+    this.nextExpiry = Math.min(this.nextExpiry, entry.expires);
   }
   complete(key: string, receipt: Receipt): void {
     const entry = this.entries.get(key);
     if (!entry?.pending) return;
+    // A long-running request may finish after other receipts expire. Reclaim
+    // their bytes before deciding whether this result needs a tombstone.
+    this.prune();
     entry.pending = false;
     entry.expires = this.now() + this.ttlMs;
+    this.nextExpiry = Math.min(this.nextExpiry, entry.expires);
     const bytes = Buffer.byteLength(JSON.stringify(receipt));
     if (bytes <= this.maxBytes - this.bytes) {
       entry.receipt = structuredClone(receipt);

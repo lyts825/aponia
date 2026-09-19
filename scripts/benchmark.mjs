@@ -126,6 +126,44 @@ try {
     if (!collector.finish().truncated || collector.totalBytes !== 64 * 1024 * 1024) throw new Error("Output collector benchmark failed");
   }]);
 
+  if (options.extended || options.case?.startsWith("resource.")) {
+    const [{ IdempotencyStore }, { NativeEventValidator, NATIVE_MAX_FRAME_BYTES }] = await Promise.all(
+      ["http/idempotency.js", "core/process/protocol.js"].map((path) => import(pathToFileURL(join(moduleRoot, path)).href)),
+    );
+    const small = Buffer.alloc(1024, 0x61);
+    cases.push(["resource.output-small", () => {
+      const collectors = Array.from({ length: 32 }, () => new OutputCollector(8 * 1024 * 1024));
+      for (const collector of collectors) collector.push(small);
+      for (const collector of collectors) {
+        const result = collector.finish();
+        if (result.truncated || !result.data.equals(small)) throw new Error("Small-output capture changed bytes");
+      }
+      return { operations: collectors.length };
+    }]);
+    const receipts = new IdempotencyStore(1024, 10 * 60 * 1000, 1024 * 1024);
+    for (let index = 0; index < 1024; index += 1) {
+      receipts.begin("benchmark-" + index, String(index));
+      receipts.complete("benchmark-" + index, { status: 200, body: { index } });
+    }
+    cases.push(["resource.idempotency-replay", () => {
+      for (let index = 0; index < 1024; index += 1) {
+        const result = receipts.begin("benchmark-" + index, String(index));
+        if (!result.replayed || result.receipt?.body.index !== index) throw new Error("Receipt replay changed identity or result");
+      }
+      return { operations: 1024 };
+    }]);
+    const event = { protocolVersion: 1, type: "stdout", data: chunk.toString("base64") };
+    cases.push(["resource.native-base64", () => {
+      const validator = new NativeEventValidator();
+      validator.accept({ protocolVersion: 1, type: "hello", maxFrameBytes: NATIVE_MAX_FRAME_BYTES });
+      validator.accept({ protocolVersion: 1, type: "started", pid: 1 });
+      for (let index = 0; index < 128; index += 1) {
+        if (!validator.accept(event).decodedData?.equals(chunk)) throw new Error("Native output validation changed bytes");
+      }
+      return { operations: 128, outputBytes: 128 * chunk.length };
+    }]);
+  }
+
   // Batch pure translation work so timer/await overhead does not dominate. These
   // cases exclude process startup and keep policy checks enabled in guarded mode.
   if (options.extended || options.case?.startsWith("translate.")) {
@@ -279,6 +317,7 @@ try {
         sampleMemory();
         if (observation?.outputBytes) observations.push({ ...observation, mibPerSecond: observation.outputBytes / (1024 * 1024) / (durationMs / 1000) });
         else if (observation?.commands) observations.push({ ...observation, commandsPerSecond: observation.commands / (durationMs / 1000) });
+        else if (observation?.operations) observations.push({ ...observation, operationsPerSecond: observation.operations / (durationMs / 1000) });
       }
     } finally { clearInterval(timer); }
     const ordered = [...samples].sort((a, b) => a - b);
@@ -297,6 +336,7 @@ try {
       if (options.case && name !== options.case) continue;
       if (name.startsWith("load.") && !options.extended && !options.case?.startsWith("load.")) continue;
       if (name.startsWith("translate.") && !options.extended && !options.case?.startsWith("translate.")) continue;
+      if (name.startsWith("resource.") && !options.extended && !options.case?.startsWith("resource.")) continue;
       const result = results[name];
       checks.push({ name, rule: "absolute-p95", actual: result?.p95 ?? null, limit, passed: Boolean(result && result.p95 <= limit) });
     }
@@ -316,6 +356,7 @@ try {
     }
   }
   const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", translation: "batched classification (5000 commands; classify-shell includes quotes and shell syntax) or ripgrep argv adaptation (100 trusted / 10 guarded commands, 32 paths each; guard-missing uses absent files and parents); includes result checks, excludes process startup", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
+  methodology.resourceBatches = "32 simultaneous 1 KiB captures with 8 MiB limits; 1024 receipt replays in a full 1024-entry cache; 128 canonical 64 KiB native output events. Includes result checks, excludes process and transport work.";
   const report = { schemaVersion: 2, timestamp: new Date().toISOString(), environment, methodology, initializationTimings: runtime.info().initializationTimings, options, results, skipped, checks, passed: checks.every((check) => check.passed) };
   const json = JSON.stringify(report, null, 2) + "\n";
   if (options.output) { await mkdir(dirname(options.output), { recursive: true }); await writeFile(options.output, json); console.error("Benchmark report: " + options.output); }

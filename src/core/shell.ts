@@ -33,7 +33,7 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     "    actual=\"$(cygpath -am /tmp 2>/dev/null)\" || return 1",
     "    expected=\"$1\"",
     "    [[ \"${actual,,}\" == \"${expected,,}\" && -d /tmp ]] && return 0",
-    "    printf '[PosixLoom] MSYS /tmp belongs to another runtime; close other shells using this installation or use a dedicated Runtime.\\n' >&2",
+    "    printf '[PosixLoom] MSYS /tmp belongs to another runtime (expected: %s; actual: %s); close other shells using this installation or use a dedicated Runtime.\\n' \"$expected\" \"$actual\" >&2",
     "    return 1",
     "  fi",
     "  printf '[PosixLoom] Failed to mount %s\\n' \"$2\" >&2",

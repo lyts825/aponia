@@ -180,9 +180,12 @@ function validateExecuteRequest(request: ControlRequest): asserts request is Val
 
 /** 控制协议边界上的规范 Base64 解码，拒绝 URL-safe/省略填充等歧义形式。 */
 function decodeTerminalInput(value: unknown): Buffer {
-  if (typeof value !== "string" || value.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (typeof value !== "string" || value.length % 4 !== 0) {
     invalidRequest("dataBase64 must be canonical Base64");
   }
+  // Bound encoded input before decoding. Large valid control frames can exceed
+  // the terminal's 64 KiB limit and must not allocate or run a recursive regex.
+  if (value.length > Math.ceil(64 * 1024 / 3) * 4) invalidRequest("terminal input cannot exceed 64 KiB");
   const data = Buffer.from(value, "base64");
   if (data.toString("base64") !== value) invalidRequest("dataBase64 must be canonical Base64");
   if (data.length > 64 * 1024) invalidRequest("terminal input cannot exceed 64 KiB", { bytes: data.length });

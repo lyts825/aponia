@@ -119,6 +119,27 @@ Shell 启动时间**。先取得代表性真实负载，检查命令是否是 Sh
 
 ## 内存和磁盘
 
+输出收集器的配置值是保留上限。头部缓冲随实际输出按几何级数增长；收到超过
+头部上限的数据时才创建尾部环形缓冲。尾部一旦存在就保持固定容量，避免持续
+大输出反复扩容；组装最终结果时只复制一次头尾片段。小输出不会预留整个上限。
+
+HTTP 幂等回执在最早到期时间之前跳过全表过期扫描。命令完成时先回收过期回执
+的字节，再决定是否保存新结果；活跃请求仍受保护，超大结果仍保留禁止重执行的记录。
+Native Host 的 Base64 输出以解码/重编码严格相等验证规范形式，避免大帧正则栈溢出。
+
+这些资源处理阶段可独立测量（先 `npm run build`，也纳入 `--extended`）：
+
+~~~powershell
+node scripts/benchmark.mjs --case resource.output-small --samples 30 --warmup 5 --check --output artifacts/resource-small.json
+node scripts/benchmark.mjs --case resource.idempotency-replay --samples 30 --warmup 5 --check --output artifacts/resource-replay.json
+node scripts/benchmark.mjs --case resource.native-base64 --samples 30 --warmup 5 --check --output artifacts/resource-base64.json
+~~~
+
+每批分别测量 32 个同时保留的 1 KiB 输出（各配置 8 MiB 上限）、1024 项满表中的
+1024 次回执重放，以及 128 个 64 KiB Native 输出事件。测量包含内容检查，不含
+进程启动或传输；不要据此推算 HTTP 或命令的整体延迟。`buffer.output-64mib`
+继续覆盖持续大输出的头尾截断，资源审查结果见[本轮记录](runtime-efficiency-review.md)。
+
 Windows 下同一 MSYS 安装、同一用户的挂载表由 DLL 共享，one-shot Bash 本身
 并不隔离挂载。Native Host 对这类 Shell 使用跨进程命名互斥量，从启动前保持到
 整个 Job 的后代进程退出；等待期间支持取消，且计入命令超时。原生命令继续按

@@ -2,6 +2,17 @@ import type { Readable } from "node:stream";
 import { PosixLoomError } from "../errors.js";
 import type { ProcessRunOptions, ProcessOutputEvent } from "./contracts.js";
 
+const TRUNCATION_MARKER = Buffer.from("\n[PosixLoom OUTPUT TRUNCATED]\n");
+
+/** Grow only as output arrives; limits are ceilings, not eager reservations. */
+function reserve(buffer: Buffer | undefined, used: number, required: number, limit: number): Buffer {
+  if (buffer && buffer.length >= required) return buffer;
+  const capacity = Math.min(limit, Math.max(required, (buffer?.length ?? 0) * 2, 4096));
+  const grown = Buffer.allocUnsafe(capacity);
+  buffer?.copy(grown, 0, 0, used);
+  return grown;
+}
+
 /** Validate the capture limit before either backend can create a process. */
 export function validateOutputLimit(maxBytes: number): void {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new PosixLoomError("OUTPUT_LIMIT_INVALID", "maxOutputBytes must be positive", { maxBytes });
@@ -38,12 +49,15 @@ export class OutputCollector {
     this.totalBytes += chunk.length;
     const headCount = Math.min(chunk.length, this.headLimit - this.headBytes);
     if (headCount) {
-      this.head ??= Buffer.allocUnsafe(this.headLimit);
+      this.head = reserve(this.head, this.headBytes, this.headBytes + headCount, this.headLimit);
       chunk.copy(this.head, this.headBytes, 0, headCount);
       this.headBytes += headCount;
     }
     const remainder = chunk.subarray(headCount);
     if (!remainder.length || this.tailLimit === 0) return;
+    // The head is already full before the tail is needed. Reserving this ring
+    // now uses at most twice the bytes already received and avoids growing and
+    // copying it repeatedly for sustained output.
     this.tail ??= Buffer.allocUnsafe(this.tailLimit);
     if (remainder.length >= this.tailLimit) {
       remainder.copy(this.tail, 0, remainder.length - this.tailLimit);
@@ -58,11 +72,14 @@ export class OutputCollector {
   }
   finish(): { data: Buffer; truncated: boolean } {
     const truncated = this.totalBytes > this.maxBytes;
-    const head = this.head?.subarray(0, this.headBytes) ?? Buffer.alloc(0);
-    const tail = !this.tail ? Buffer.alloc(0) : this.tailBytes < this.tailLimit
-      ? this.tail.subarray(0, this.tailBytes)
-      : Buffer.concat([this.tail.subarray(this.tailOffset), this.tail.subarray(0, this.tailOffset)]);
-    return { data: Buffer.concat(truncated ? [head, Buffer.from("\n[PosixLoom OUTPUT TRUNCATED]\n"), tail] : [head, tail]), truncated };
+    const chunks: Buffer[] = [];
+    if (this.head) chunks.push(this.head.subarray(0, this.headBytes));
+    if (truncated) chunks.push(TRUNCATION_MARKER);
+    if (this.tail) {
+      if (this.tailBytes < this.tailLimit) chunks.push(this.tail.subarray(0, this.tailBytes));
+      else chunks.push(this.tail.subarray(this.tailOffset), this.tail.subarray(0, this.tailOffset));
+    }
+    return { data: Buffer.concat(chunks, this.headBytes + this.tailBytes + (truncated ? TRUNCATION_MARKER.length : 0)), truncated };
   }
 }
 

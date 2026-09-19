@@ -64,6 +64,45 @@ test("state report parser rejects ambiguous metadata, trailing bytes and environ
   assert.throws(() => parseStateReport(Buffer.from("not-a-state-report")), /header/);
 });
 
+test("StateReport requires canonical decimal metadata and complete NUL-framed environment entries", () => {
+  const report = (exit: string, bytes: string, block = Buffer.alloc(0)) => Buffer.concat([
+    Buffer.from(`__POSIXLOOM_REPORT_V1\nexit-code=${exit}\ncwd-b64=L3dvcmtzcGFjZQ==\nenv-bytes=${bytes}\n`),
+    block, Buffer.from("__POSIXLOOM_REPORT_END\n"),
+  ]);
+  for (const value of ["", "00", "+0", "-0", "0x0", "0e0", "0.0", " 0", "0 "]) {
+    assert.throws(() => parseStateReport(report(value, "0")), { code: "STATE_PROTOCOL_FAILED" }, `exit-code=${value}`);
+    assert.throws(() => parseStateReport(report("0", value)), { code: "STATE_PROTOCOL_FAILED" }, `env-bytes=${value}`);
+  }
+  for (const text of ["FOO=partial", "\0", "\0FOO=value\0", "FOO=value\0\0", "FOO=a\0\0BAR=b\0"]) {
+    const block = Buffer.from(text);
+    assert.throws(() => parseStateReport(report("0", String(block.length), block)), { code: "STATE_PROTOCOL_FAILED" }, JSON.stringify(text));
+  }
+  assert.deepEqual(parseStateReport(report("255", "0")), { exitCode: 255, cwd: "/workspace", exportedEnv: {} });
+  assert.deepEqual(parseStateReport(report("0", "5", Buffer.from("FOO=\0")))?.exportedEnv, { FOO: "" });
+});
+
+test("an incomplete StateReport environment cannot overwrite committed session values", async (context) => {
+  const runtime = await RuntimeManager.create(process.cwd());
+  context.after(() => runtime.close());
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  service.sessions.commit(sessionId, { baseStateVersion: 0n, setEnv: { ORIGINAL: "keep" }, removeEnv: [] }, "cwd-env");
+  const before = service.sessionSnapshot(sessionId);
+  const block = Buffer.from(Object.entries({ ...before.exportedEnv, ORIGINAL: "truncated" }).map(([key, value]) => `${key}=${value}`).join("\0"));
+  const plan = shellPlan(runtime, sessionId);
+  plan.baseStateVersion = before.version;
+  const result: ProcessRunResult = {
+    outcome: { kind: "exited", exitCode: 0 }, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
+    report: Buffer.concat([
+      Buffer.from(`__POSIXLOOM_REPORT_V1\nexit-code=0\ncwd-b64=L3dvcmtzcGFjZQ==\nenv-bytes=${block.length}\n`),
+      block, Buffer.from("__POSIXLOOM_REPORT_END\n"),
+    ]),
+    stdoutBytes: 0, stderrBytes: 0, truncated: false, processMode: "native-host",
+  };
+  const completion = (service as any).shellCompletion(plan, result, "test", Date.now());
+  assert.equal(completion.state.kind, "protocol-failed");
+  assert.deepEqual(service.sessionSnapshot(sessionId), before);
+});
+
 test("non-exit process outcomes never commit a complete StateReport", async () => {
   const runtime = await RuntimeManager.create(process.cwd());
   const service = new PosixLoomService(runtime);

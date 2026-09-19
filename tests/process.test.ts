@@ -33,6 +33,24 @@ test("output collector keeps a bounded head and tail after truncation", () => {
 });
 
 for (const mode of ["node-fallback", "native-host"] as const) {
+  test(`${mode} rejects invalid execution and teardown deadlines before spawning`, async () => {
+    const original = childProcess.spawn;
+    let spawns = 0;
+    childProcess.spawn = (() => { spawns += 1; throw new Error("Unexpected spawn before validation"); }) as typeof original;
+    syncBuiltinESMExports();
+    try {
+      for (const [field, code, minimum] of [["timeoutMs", "TIMEOUT_INVALID", 1], ["cancelGraceMs", "CANCEL_GRACE_INVALID", 0], ["outputDrainTimeoutMs", "OUTPUT_DRAIN_TIMEOUT_INVALID", 1]] as const) {
+        for (const value of [minimum - 1, 0.5, NaN, Infinity, 2147483648]) {
+          await assert.rejects(runProcess({
+            program: process.execPath, args: [], cwd: process.cwd(), env: {}, timeoutMs: 1000, maxOutputBytes: 1024,
+            hostPath: mode === "native-host" ? process.execPath : undefined, [field]: value,
+          }), { code }, `${field}=${value}`);
+        }
+      }
+      assert.equal(spawns, 0);
+    } finally { childProcess.spawn = original; syncBuiltinESMExports(); }
+  });
+
   test(`${mode} rejects invalid output limits before any spawn error can escape`, () => {
     // Contain an unhandled ChildProcess error so a regression cannot kill the test runner.
     const source = `
@@ -251,6 +269,32 @@ test("early stdin closure is consumed and reported instead of becoming an uncaug
   assert.deepEqual(result.outcome, { kind: "crashed", errorCode: "INPUT_WRITE_FAILED" });
 });
 
+test("terminated interactive controllers reject empty input consistently", async () => {
+  const interactive = new InteractiveProcessController();
+  interactive.terminate();
+  for (const data of ["", Buffer.alloc(0), "late input"]) {
+    await assert.rejects(interactive.write(data), { code: "TERMINAL_CLOSED" });
+  }
+});
+
+test("oversized terminal input is rejected before allocating a copy", async (context) => {
+  const interactive = new InteractiveProcessController(), large = Buffer.alloc(8 * 1024 * 1024);
+  context.after(() => interactive.terminate());
+  const original = Buffer.from;
+  context.mock.method(Buffer, "from", ((value: unknown, ...args: unknown[]) => {
+    if (value === large) throw new Error("Oversized input was copied before validation");
+    return Reflect.apply(original, Buffer, [value, ...args]);
+  }) as typeof Buffer.from);
+  await assert.rejects(interactive.write(large), { code: "TERMINAL_INPUT_TOO_LARGE" });
+  await assert.rejects(interactive.write("中".repeat(32 * 1024)), { code: "TERMINAL_INPUT_TOO_LARGE" });
+  const input = Buffer.from("owned"), delivered: Buffer[] = [];
+  const pending = interactive.write(input);
+  input.fill(0);
+  interactive.attach((event) => { if (event.type === "input") delivered.push(event.data); });
+  await pending;
+  assert.equal(delivered[0].toString(), "owned");
+});
+
 test("interactive delivery remains bounded after the native sink is attached", async () => {
   const interactive = new InteractiveProcessController();
   let release!: () => void;
@@ -448,6 +492,20 @@ test("native event state machine rejects ambiguous or malformed events", () => {
 });
 
 const hostPath = join(process.cwd(), "native", "posixloom-host", "target", "debug", process.platform === "win32" ? "posixloom.exe" : "posixloom");
+
+test("native host passes only the explicitly requested environment to its child", { skip: !existsSync(hostPath) }, async (context) => {
+  const key = "POSIXLOOM_PARENT_ONLY", previous = process.env[key];
+  context.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  process.env[key] = "must-not-inherit";
+  const env = { ...process.env, POSIXLOOM_CHILD_ONLY: "present" } as Record<string, string>;
+  delete env[key];
+  const result = await runProcess({
+    program: process.execPath, args: ["-e", "console.log(JSON.stringify([process.env.POSIXLOOM_PARENT_ONLY ?? null, process.env.POSIXLOOM_CHILD_ONLY]))"],
+    cwd: process.cwd(), env, hostPath, timeoutMs: 5000, maxOutputBytes: 1024,
+  });
+  assert.deepEqual(result.outcome, { kind: "exited", exitCode: 0 }, result.stderr.toString());
+  assert.deepEqual(JSON.parse(result.stdout.toString()), [null, "present"]);
+});
 
 test("already-cancelled native execution cannot run a fast command", { skip: process.platform !== "win32" || !existsSync(hostPath) }, async () => {
   const controller = new AbortController();

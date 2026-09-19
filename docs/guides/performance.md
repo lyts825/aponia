@@ -141,8 +141,10 @@ node scripts/benchmark.mjs --case resource.native-base64 --samples 30 --warmup 5
 继续覆盖持续大输出的头尾截断，资源审查结果见[本轮记录](runtime-efficiency-review.md)。
 
 Windows 下同一 MSYS 安装、同一用户的挂载表由 DLL 共享，one-shot Bash 本身
-并不隔离挂载。Native Host 对这类 Shell 使用跨进程命名互斥量，从启动前保持到
-整个 Job 的后代进程退出；等待期间支持取消，且计入命令超时。原生命令继续按
+并不隔离挂载。Native Host 对这类 Shell、同一安装的原生 Git，以及与 MSYS/Cygwin
+DLL 相邻的原生命令使用跨进程命名互斥量，从启动前保持到整个 Job 的后代进程退出。
+原生 Git 的 alias、hook 和本地传输也可能启动 MSYS 子进程，因此同样需要协调。
+等待期间支持取消，且计入命令超时。Node、ripgrep 等不使用该安装的原生命令继续按
 全局/客户端并发配置执行，不同物理 MSYS 安装也互不阻塞。
 
 Host 崩溃后会清理并关闭旧的命名 Job，确认创建了全新对象后才启动下一条命令。
@@ -150,9 +152,9 @@ Host 崩溃后会清理并关闭旧的命名 Job，确认创建了全新对象�
 加入新进程时失败，参见 [AssignProcessToJobObject 的终止状态约束](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject)。
 恢复等待有上限，并再次检查取消和请求期限。
 
-Windows Shell 要求带 `shell-namespace-v1` 能力的 Native Host；旧 Host 不会
-收到待执行命令。Node 回退无法可靠追踪 MSYS fork/exec 改变的父进程链，因此
-不用于 Windows Shell。互斥只协调 PosixLoom 自己的执行；若外部长期运行的
+Windows Shell 和上述原生命令要求带 `shell-namespace-v1` 能力的 Native Host；旧 Host
+不会收到待执行命令。Node 回退无法可靠追踪 MSYS fork/exec 改变的父进程链，因此
+不用于这些命令。互斥只协调 PosixLoom 自己识别并管理的执行；若外部长期运行的
 Git Bash/MSYS 进程使固定 `/tmp` 不符合当前 Runtime，启动会明确失败。应关闭
 使用同一安装的外部 Shell，或使用完整包内独立的 MSYS 安装。
 

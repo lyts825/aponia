@@ -105,12 +105,14 @@ export class InteractiveProcessController {
 
   /** 写入一段原始终端输入（单次上限 64 KiB）。 */
   write(data: Buffer | string): Promise<void> {
+    if (this.terminalError) return Promise.reject(this.terminalError);
     if (this.inputEnded) return Promise.reject(new PosixLoomError("TERMINAL_INPUT_CLOSED", "Interactive input is already closed"));
-    const chunk = Buffer.isBuffer(data) ? Buffer.from(data) : Buffer.from(data);
-    if (!chunk.length) return Promise.resolve();
-    if (chunk.length > MAX_STREAM_CHUNK_BYTES) {
-      return Promise.reject(new PosixLoomError("TERMINAL_INPUT_TOO_LARGE", "A terminal input event cannot exceed 64 KiB", { bytes: chunk.length }));
+    const bytes = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data);
+    if (!bytes) return Promise.resolve();
+    if (bytes > MAX_STREAM_CHUNK_BYTES) {
+      return Promise.reject(new PosixLoomError("TERMINAL_INPUT_TOO_LARGE", "A terminal input event cannot exceed 64 KiB", { bytes }));
     }
+    const chunk = Buffer.from(data);
     return this.enqueue({ type: "input", data: chunk }, chunk.length);
   }
 

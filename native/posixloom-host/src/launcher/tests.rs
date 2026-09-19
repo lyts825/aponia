@@ -231,7 +231,9 @@ fn canonical_runtime_paths_reject_parent_symlink_escape() {
     std::fs::write(outside.join("node"), b"outside").unwrap();
     std::os::unix::fs::symlink(&outside, trusted.join("redirect")).unwrap();
     let escaped = trusted.join("redirect").join("node");
-    assert!(ensure_path_under_root(&trusted, &candidate, "node").is_err());
-    assert!(ensure_path_under_root(&trusted, &escaped, "node").is_err());
+    ensure_path_under_root(&trusted, &candidate, "node").unwrap();
+    assert!(ensure_path_under_root(&trusted, &escaped, "node")
+        .unwrap_err()
+        .contains("escapes its trusted root"));
     std::fs::remove_dir_all(root).unwrap();
 }

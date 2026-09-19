@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PosixLoomService } from "../src/core/service.js";
 import { runtimeFixture } from "./helpers/runtime-fixture.js";
+import { nativeShellNamespaceIdentity, shellNamespaceIdentity } from "../src/core/shell-namespace.js";
+import { quotePosix, toMixedPath } from "../src/core/shell.js";
 
 async function pair(context: TestContext) {
   const one = await runtimeFixture(context), two = await runtimeFixture(context);
@@ -49,6 +51,34 @@ test("Windows Shell runtimes sharing MSYS keep workspace and temporary mounts is
   assert.deepEqual(second.command, { kind: "exited", exitCode: 0 }, second.stderr.toString());
   assert.equal(first.stdout.toString(), "HOLDER_READY\nAAA/workspace/tests\n");
   assert.equal(second.stdout.toString(), "BB/workspace/tests\n");
+});
+
+test("native Git helpers hold the shared MSYS namespace until their entire command finishes", { skip: process.platform !== "win32", timeout: 15000 }, async (context) => {
+  const fixture = await pair(context);
+  if (!fixture) return;
+  const { one, two, a, b, sessionA, sessionB } = fixture;
+  const preview = await b.explain({ sessionId: sessionB, kind: "argv", argv: ["git", "--version"] });
+  if (preview.backend !== "native" || nativeShellNamespaceIdentity(preview.executable) !== shellNamespaceIdentity(one.runtime.findBash()!)) {
+    context.skip("Native Git and Bash do not share an MSYS installation"); return;
+  }
+  const release = join(two.root, "release-git"), marker = join(one.root, "unexpected.txt");
+  let ready!: () => void, failed!: (error: Error) => void;
+  const started = new Promise<void>((resolve, reject) => { ready = resolve; failed = reject; });
+  let output = "";
+  const git = b.execute({ sessionId: sessionB, kind: "argv", statePolicy: "isolated", argv: ["git", "-c",
+    `alias.namespace-probe=!printf 'GIT_READY\\n'; while ! test -f ${quotePosix(toMixedPath(release))}; do /usr/bin/sleep 0.02; done`, "namespace-probe"],
+  }, { onOutput(event) { if (event.stream === "stdout") { output += event.data.toString(); if (output.includes("GIT_READY\n")) ready(); } } });
+  void git.then((result) => { if (!output.includes("GIT_READY\n")) failed(new Error(`Git helper failed to start: ${result.stderr}`)); }, failed);
+  try {
+    await started;
+    const blocked = await a.execute({ sessionId: sessionA, statePolicy: "isolated", timeoutMs: 350, raw: "printf unexpected > /workspace/unexpected.txt" });
+    assert.deepEqual(blocked.command, { kind: "timed-out" }, blocked.stderr.toString());
+    assert.equal(existsSync(marker), false);
+  } finally { await writeFile(release, "go"); await git; }
+  assert.deepEqual((await git).command, { kind: "exited", exitCode: 0 });
+  const next = await a.execute({ sessionId: sessionA, statePolicy: "isolated", raw: "/usr/bin/cat /workspace/marker.txt /tmp/marker.txt" });
+  assert.deepEqual(next.command, { kind: "exited", exitCode: 0 }, next.stderr.toString());
+  assert.equal(next.stdout.toString(), "AA");
 });
 
 for (const mode of ["cancel", "timeout"] as const) {

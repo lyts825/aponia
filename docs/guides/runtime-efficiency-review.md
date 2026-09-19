@@ -62,6 +62,10 @@ node scripts/benchmark.mjs --extended --samples 7 --warmup 2 --check --output ar
 Runtime。其现象与[上一轮记录](translation-review.md)一致，尚未定位根因；
 未降低测试并发度、跳过失败用例或自动重执行命令来规避。
 
+后续审查已稳定复现并修复该冲突：原生 Git 启动的 MSYS 子进程绕过了 Shell
+互斥，保留了上一 Runtime 的挂载。修复和完整验证结果见
+[运行时缺陷修复记录](runtime-bugfix-review.md)。上述数字保留本轮当时的结果。
+
 ## 本地证据
 
 以下生成物位于 Git 忽略的 `artifacts/`：

@@ -44,6 +44,7 @@ pub(crate) fn execute(
     command
         .args(&request.args)
         .current_dir(&request.cwd)
+        .env_clear()
         .envs(&request.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -65,7 +66,7 @@ pub(crate) fn execute(
     send_started(child.id());
     let stop_readers = Arc::new(AtomicBool::new(false));
     let output_state = OutputState::new();
-    let stdin = child
+    let mut stdin = child
         .stdin
         .take()
         .map(|mut stream| spawn_with_done(move || stream.write_all(&input)));
@@ -82,7 +83,7 @@ pub(crate) fn execute(
     let started = Instant::now();
     // 轮询循环：正常退出 / 协作取消 / 超时。try_wait 非阻塞，
     // sleep 25ms 控制轮询频率。
-    let (code, outcome) = loop {
+    let (mut code, mut outcome) = loop {
         if crate::protocol::termination_requested() {
             terminate_process_group(process_group);
             break (143, "cancelled");
@@ -103,6 +104,17 @@ pub(crate) fn execute(
             let _ = child.kill();
             break (124, "timed-out");
         }
+        if stdin
+            .as_ref()
+            .is_some_and(|thread| thread.handle.is_finished())
+        {
+            let thread = stdin.take().unwrap();
+            if !matches!(thread.handle.join(), Ok(Ok(()))) {
+                terminate_process_group(process_group);
+                let _ = child.kill();
+                break (1, "crashed");
+            }
+        }
         std::thread::sleep(Duration::from_millis(25));
     };
     // On cancellation/timeout stop immediately; after a normal exit, drain
@@ -112,13 +124,19 @@ pub(crate) fn execute(
     }
     let _ = child.wait();
     if let Some(thread) = stdin {
-        finish_with_deadline(thread, &stop_readers, outcome == "exited");
+        let input = finish_with_deadline(thread, &stop_readers);
+        // A successful child exit must not hide a failed or incomplete stdin
+        // write. Preserve timeout/cancellation when they caused the broken pipe.
+        if outcome == "exited" && !matches!(input, Some(Ok(()))) {
+            code = 1;
+            outcome = "crashed";
+        }
     }
     if let Some(thread) = stdout {
-        finish_with_deadline(thread, &stop_readers, outcome == "exited");
+        let _ = finish_with_deadline(thread, &stop_readers);
     }
     if let Some(thread) = stderr {
-        finish_with_deadline(thread, &stop_readers, outcome == "exited");
+        let _ = finish_with_deadline(thread, &stop_readers);
     }
     crate::protocol::clear_active_process_group(process_group);
     output_state.finish(code, outcome);
@@ -210,21 +228,21 @@ fn spawn_with_done<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) 
 /// A peer that stops reading stdout must not hold the host forever.  Waiting
 /// for completion is preferred, but after this deadline the thread is detached
 /// and its pipe/read loop is allowed to finish independently.
-fn finish_with_deadline<T>(thread: DoneThread<T>, stop: &Arc<AtomicBool>, wait_for_eof: bool) {
+fn finish_with_deadline<T>(thread: DoneThread<T>, stop: &AtomicBool) -> Option<T> {
     // Even the normal-exit path is bounded.  A descendant which called
     // setsid(2) can retain stdout/stderr after its leader exits, so waiting for
     // EOF indefinitely would hang the host forever.  Give already-buffered
     // bytes a short drain window, then tell the reader to stop and detach it.
-    let done = if wait_for_eof {
-        thread.done.recv_timeout(Duration::from_secs(2)).is_ok()
-    } else {
-        thread.done.recv_timeout(Duration::from_secs(2)).is_ok()
-    };
+    let done = thread.done.recv_timeout(Duration::from_secs(2)).is_ok();
     if done {
-        let _ = thread.handle.join();
+        thread.handle.join().ok()
     } else {
         stop.store(true, Ordering::SeqCst);
-        let _ = thread.done.recv_timeout(Duration::from_millis(250));
+        if thread.done.recv_timeout(Duration::from_millis(250)).is_ok() {
+            thread.handle.join().ok()
+        } else {
+            None
+        }
     }
 }
 

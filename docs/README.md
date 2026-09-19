@@ -6,6 +6,7 @@
 - [性能与资源边界](guides/performance.md)：可复现基线、执行配额、分阶段 trace 与快路径候选。
 - [转译审查与优化记录](guides/translation-review.md)：命令与路径修复、交互终端边界、回归测试及同机性能对比。
 - [运行时资源审查与优化](guides/runtime-efficiency-review.md)：回执过期、输出缓冲、Base64 帧校验及性能验证。
+- [运行时缺陷修复记录](guides/runtime-bugfix-review.md)：Git/MSYS 挂载冲突、状态报告、进程边界及 Unix 后端修复。
 - [优化实施与验收记录](guides/optimization-report.md)：本轮优化项、验证证据与外部发布门禁边界。
 - [GUI 与远程 HTTP](guides/gui-http.md)：独立组件、组合启动、鉴权、CORS 与远程部署。
 - [任务工作台](guides/task-workbench.md)：参数任务、后台续接、产物、会话快照、浏览器终端和排障报告。

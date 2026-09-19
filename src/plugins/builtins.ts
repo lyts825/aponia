@@ -9,7 +9,7 @@ import { PosixLoomError } from "../core/errors.js";
 import { runProcess } from "../core/process.js";
 import { DEFAULT_NATIVE_ADAPTERS, DEFAULT_REGISTRY } from "../core/registry.js";
 import { buildShellScript, canonicalShellHostPath, quotePosix, toMixedPath } from "../core/shell.js";
-import { shellNamespaceIdentity } from "../core/shell-namespace.js";
+import { nativeShellNamespaceIdentity, shellNamespaceIdentity } from "../core/shell-namespace.js";
 import type { ExecutionPlan, MountBootstrap, NativeExecutionPlan, ShellExecutionPlan } from "../core/types.js";
 import {
   COMMAND_CLASSIFIERS,
@@ -152,8 +152,11 @@ const nativeBackend: ExecutionBackend = {
   mode: "native",
   async execute({ plan, runtime, hostPath, signal, interactive, onOutput }) {
     if (plan.mode !== "native") throw new PosixLoomError("BACKEND_PLAN_MISMATCH", "Native backend received a non-native plan");
+    const shellNamespace = process.platform === "win32" ? nativeShellNamespaceIdentity(plan.executable) : undefined;
+    if (shellNamespace && !hostPath) throw new PosixLoomError("NATIVE_HOST_MISSING", "Native commands using MSYS helpers require the Native Host for shared mount and process-tree coordination");
     return runProcess({
       program: plan.executable,
+      shellNamespace,
       args: plan.argv,
       cwd: plan.cwdHost,
       env: plan.envHost,

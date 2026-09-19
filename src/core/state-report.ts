@@ -37,9 +37,14 @@ export function parseStateReport(report: Buffer): ParsedStateReport | undefined 
   if (!exitLine.startsWith("exit-code=") || !cwdLine.startsWith("cwd-b64=") || !bytesLine.startsWith("env-bytes=")) {
     throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport metadata labels are invalid");
   }
-  const exitCode = Number(exitLine.slice("exit-code=".length));
+  const exitText = exitLine.slice("exit-code=".length);
+  const bytesText = bytesLine.slice("env-bytes=".length);
+  if (!/^(0|[1-9][0-9]*)$/.test(exitText) || !/^(0|[1-9][0-9]*)$/.test(bytesText)) {
+    throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport metadata must use canonical decimal integers");
+  }
+  const exitCode = Number(exitText);
   const cwd64 = cwdLine.slice("cwd-b64=".length);
-  const envBytes = Number(bytesLine.slice("env-bytes=".length));
+  const envBytes = Number(bytesText);
   if (!Number.isSafeInteger(exitCode) || exitCode < 0 || exitCode > 255 || !Number.isSafeInteger(envBytes) || envBytes < 0 || offset + envBytes > report.length) {
     throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport metadata is invalid");
   }
@@ -50,7 +55,7 @@ export function parseStateReport(report: Buffer): ParsedStateReport | undefined 
     throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport end marker is missing");
   }
   if (offset + endMarker.length !== report.length) throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport contains trailing data");
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(cwd64)) {
+  if (cwd64.length % 4 !== 0) {
     throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport cwd is not canonical Base64");
   }
   const cwdBytes = Buffer.from(cwd64, "base64");
@@ -69,8 +74,10 @@ export function parseStateReport(report: Buffer): ParsedStateReport | undefined 
   } catch (error) {
     throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport environment is not valid UTF-8", { cause: String(error) });
   }
-  for (const entry of envText.split("\0")) {
-    if (!entry) continue;
+  if (envText.length && !envText.endsWith("\0")) {
+    throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport environment entry is not NUL-terminated");
+  }
+  for (const entry of envText.length ? envText.slice(0, -1).split("\0") : []) {
     const equals = entry.indexOf("=");
     if (equals <= 0) throw new PosixLoomError("STATE_PROTOCOL_FAILED", "StateReport environment entry is missing a key/value separator");
     const sourceKey = entry.slice(0, equals);

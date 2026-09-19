@@ -59,7 +59,7 @@ fn terminate_active_process_group() {
 #[cfg(unix)]
 pub(crate) fn install_termination_handlers() {
     unsafe {
-        let handler = terminate_active_process_group_on_signal as libc::sighandler_t;
+        let handler = terminate_active_process_group_on_signal as *const () as libc::sighandler_t;
         libc::signal(libc::SIGTERM, handler);
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGHUP, handler);
@@ -149,6 +149,8 @@ pub(crate) struct ControlRequest {
 }
 
 /// stdin 监听线程传给执行后端的运行期控制。
+// Unix rejects PTY requests; the shared protocol still validates these variants.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum RuntimeControl {
     Input(Vec<u8>),
     Resize(u16, u16),

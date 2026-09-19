@@ -9,8 +9,9 @@
 - Rust stable（包含 Cargo 和 rustfmt）。
 - 运行 Shell 集成测试时，需要可用的 MSYS2 Bash 或 Git Bash。
 
-Windows Shell 同时要求已构建的 Native Host（`npm run build:host`）。它通过
-Job Object 管理 MSYS fork/exec 后的后代，并协调同一安装的共享挂载；不能使用
+Windows Shell、带 MSYS 助手的原生 Git 和与 MSYS/Cygwin DLL 相邻的原生命令要求
+已构建的 Native Host（`npm run build:host`）。它通过 Job Object 管理 MSYS
+fork/exec 后的后代，并协调同一安装的共享挂载；不能使用
 Node/taskkill 回退来提供这些保证。只执行纯模块单元测试仍不要求安装 Bash。
 
 发布包会自带固定版本的 Node、MSYS2、MinGit 和 ripgrep；本地开发可以使用已安装工具，发布流程不会依赖这些回退。

@@ -18,14 +18,14 @@ DataRoot/tmp/posixloom-<commandId>.report
 
 ```text
 __POSIXLOOM_REPORT_V1\n
-exit-code=<signed decimal>\n
+exit-code=<0..255 canonical decimal>\n
 cwd-b64=<standard base64 without trailing newline>\n
-env-bytes=<decimal byte count>\n
-<env-bytes bytes: NUL-separated NAME=value entries>
+env-bytes=<canonical nonnegative decimal byte count>\n
+<env-bytes bytes: NUL-terminated NAME=value entries>
 __POSIXLOOM_REPORT_END\n
 ```
 
-`env-bytes` 使 Node 可以在不猜测 NUL 数据边界的情况下读取报告。元数据标签必须精确匹配，cwd 必须使用规范 Base64/UTF-8 并落在已挂载且存在的合法 virtual namespace；环境值不得包含 NUL，名称必须是合法 POSIX 标识符，大小写折叠后重复的名称会使整个报告失败。结束标记后不得有额外字节。
+`env-bytes` 使 Node 可以在不猜测 NUL 数据边界的情况下读取报告。两个整数只能使用 `0` 或非零数字开头的十进制形式，不接受符号、前导零、空白、指数或十六进制。元数据标签必须精确匹配，cwd 必须使用规范 Base64/UTF-8 并落在已挂载且存在的合法 virtual namespace；环境值不得包含 NUL，名称必须是合法 POSIX 标识符，大小写折叠后重复的名称会使整个报告失败。每条环境记录必须以 NUL 结束，不允许空记录；空环境使用 `env-bytes=0`。结束标记后不得有额外字节。
 
 ## 提交语义
 

@@ -3,9 +3,9 @@ import test from "node:test";
 import { parseIsolatedReport, parseStateReport } from "../src/core/state-report.js";
 import { PosixLoomService } from "../src/core/service.js";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { inspect } from "node:util";
-import { shellNamespaceIdentity } from "../src/core/shell-namespace.js";
+import { nativeShellNamespaceIdentity, shellNamespaceIdentity } from "../src/core/shell-namespace.js";
 import { runtimeFixture } from "./helpers/runtime-fixture.js";
 
 const receipt = (code: string | number) => Buffer.from(`__POSIXLOOM_COMPLETION_V1\nexit-code=${code}\n__POSIXLOOM_REPORT_END\n`);
@@ -17,6 +17,42 @@ test("Git wrapper and direct Bash share the actual DLL namespace identity", asyn
   await mkdir(join(root, "git", "usr", "bin"), { recursive: true });
   for (const path of [wrapper, direct, join(root, "git", "usr", "bin", "msys-2.0.dll")]) await writeFile(path, "fixture");
   assert.equal(shellNamespaceIdentity(wrapper), shellNamespaceIdentity(direct));
+});
+
+test("native Git layouts and adjacent MSYS executables coordinate the same DLL without serializing unrelated tools", async (context) => {
+  const { root } = await runtimeFixture(context);
+  const installation = join(root, "git"), bash = join(installation, "usr", "bin", "bash.exe");
+  await mkdir(dirname(bash), { recursive: true });
+  await writeFile(bash, "fixture");
+  await writeFile(join(dirname(bash), "msys-2.0.dll"), "fixture");
+  const expected = shellNamespaceIdentity(bash);
+  for (const relative of ["cmd/git.exe", "bin/git.exe", "mingw64/bin/git.exe", "mingw64/libexec/git-core/git.exe", "usr/bin/cat.exe"]) {
+    const executable = join(installation, relative);
+    await mkdir(dirname(executable), { recursive: true });
+    await writeFile(executable, "fixture");
+    assert.equal(nativeShellNamespaceIdentity(executable), expected, relative);
+  }
+  const node = join(installation, "bin", "node.exe"), standaloneGit = join(root, "standalone", "git.exe");
+  await mkdir(dirname(standaloneGit));
+  for (const executable of [node, standaloneGit]) {
+    await writeFile(executable, "fixture");
+    assert.equal(nativeShellNamespaceIdentity(executable), undefined);
+  }
+  assert.equal(nativeShellNamespaceIdentity(join(root, "missing.exe")), undefined);
+});
+
+test("native MSYS helpers require Host coordination while ordinary native tools retain Node fallback", { skip: process.platform !== "win32" }, async (context) => {
+  const { runtime } = await runtimeFixture(context);
+  const service = new PosixLoomService(runtime), sessionId = service.createSession();
+  const preview = await service.explain({ sessionId, kind: "argv", argv: ["git", "--version"] });
+  if (preview.backend !== "native" || !nativeShellNamespaceIdentity(preview.executable)) {
+    context.skip("Git with MSYS helpers unavailable"); return;
+  }
+  context.mock.method(runtime, "findNativeHost", () => undefined);
+  await assert.rejects(service.execute({ sessionId, kind: "argv", argv: ["git", "--version"] }), { code: "NATIVE_HOST_MISSING" });
+  const result = await service.execute({ sessionId, kind: "argv", argv: ["node", "-p", "42"] });
+  assert.deepEqual(result.command, { kind: "exited", exitCode: 0 }, result.stderr.toString());
+  assert.equal(result.stdout.toString().trim(), "42");
 });
 
 test("isolated receipts reject truncation, trailing bytes and invalid codes without weakening StateReport", () => {

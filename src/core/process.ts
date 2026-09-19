@@ -21,13 +21,19 @@ import { runViaNode } from "./process/node.js";
 export async function runProcess(options: ProcessRunOptions): Promise<ProcessRunResult> {
   try {
     validateOutputLimit(options.maxOutputBytes);
+    if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0 || options.timeoutMs > 2147483647) {
+      throw new PosixLoomError("TIMEOUT_INVALID", "timeoutMs must be an integer between 1 and 2147483647", { timeoutMs: options.timeoutMs });
+    }
+    if (options.cancelGraceMs !== undefined && (!Number.isSafeInteger(options.cancelGraceMs) || options.cancelGraceMs < 0 || options.cancelGraceMs > 2147483647)) {
+      throw new PosixLoomError("CANCEL_GRACE_INVALID", "cancelGraceMs must be an integer between 0 and 2147483647", { cancelGraceMs: options.cancelGraceMs });
+    }
     if (options.shellNamespace !== undefined && (process.platform !== "win32" || !options.hostPath || options.reportFd || !/^[a-f0-9]{64}$/.test(options.shellNamespace))) {
       throw new PosixLoomError("SHELL_NAMESPACE_INVALID", "Shell namespace coordination requires Windows Native Host and a 64-digit lowercase SHA-256 identity");
     }
     const outputDrainTimeoutMs = options.outputDrainTimeoutMs ?? DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS;
     const maxReportBytes = options.maxReportBytes ?? DEFAULT_MAX_REPORT_BYTES;
-    if (!Number.isSafeInteger(outputDrainTimeoutMs) || outputDrainTimeoutMs <= 0) {
-      throw new PosixLoomError("OUTPUT_DRAIN_TIMEOUT_INVALID", "outputDrainTimeoutMs must be a positive integer", { outputDrainTimeoutMs });
+    if (!Number.isSafeInteger(outputDrainTimeoutMs) || outputDrainTimeoutMs <= 0 || outputDrainTimeoutMs > 2147483647) {
+      throw new PosixLoomError("OUTPUT_DRAIN_TIMEOUT_INVALID", "outputDrainTimeoutMs must be an integer between 1 and 2147483647", { outputDrainTimeoutMs });
     }
     if (!Number.isSafeInteger(maxReportBytes) || maxReportBytes <= 0) {
       throw new PosixLoomError("REPORT_LIMIT_INVALID", "maxReportBytes must be a positive integer", { maxReportBytes });

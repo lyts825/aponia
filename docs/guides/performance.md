@@ -135,6 +135,7 @@ node scripts/benchmark.mjs --case resource.idempotency-replay --samples 30 --war
 node scripts/benchmark.mjs --case resource.native-base64 --samples 30 --warmup 5 --check --output artifacts/resource-base64.json
 node scripts/benchmark.mjs --case resource.secret-redaction-dense --samples 30 --warmup 5 --check --output artifacts/resource-redaction-dense.json
 node scripts/benchmark.mjs --case resource.secret-redaction-plain --samples 30 --warmup 5 --check --output artifacts/resource-redaction-plain.json
+node scripts/benchmark.mjs --case resource.job-history --samples 30 --warmup 5 --check --output artifacts/resource-job-history.json
 ~~~
 
 每批分别测量 32 个同时保留的 1 KiB 输出（各配置 8 MiB 上限）、1024 项满表中的
@@ -147,6 +148,12 @@ node scripts/benchmark.mjs --case resource.secret-redaction-plain --samples 30 -
 两者都校验完整输出。实现为每个密钥保留本次缓冲中的下一处匹配位置，已确认不存在
 或尚未到达的匹配无需在每次替换后重扫；替换标记也复用同一缓冲。跨块尾部仍由脱敏器
 持有，维持从左到右、同位置最长匹配的语义。此微基准只衡量脱敏阶段，不代表任务整体加速。
+
+历史查询在内部记录上筛选和排序，只深复制返回页中的记录，避免为每次小页请求复制
+全部历史的步骤、报告和产物。返回值仍与内部状态隔离；调用方修改嵌套字段不会影响
+后续查询。`resource.job-history` 预先通过公开接口创建并取消 128 个任务，每个含
+128 个步骤；测量每批 8 次、每页 5 条记录的查询。创建夹具和磁盘写入不计入样本，
+测量包含页大小、总数和状态校验，不包含 HTTP 传输。
 
 Windows 下同一 MSYS 安装、同一用户的挂载表由 DLL 共享，one-shot Bash 本身
 并不隔离挂载。Native Host 对这类 Shell、同一安装的原生 Git，以及与 MSYS/Cygwin

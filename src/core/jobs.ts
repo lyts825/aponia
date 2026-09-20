@@ -551,10 +551,16 @@ export class JobManager {
         const before = fstatSync(fd);
         if ((total += before.size) > 128 * 1024 * 1024) fail("WORKFLOW_INPUT_LIMIT", "Declared input/output files exceed 128 MiB");
         const hash = createHash("sha256"), chunk = Buffer.alloc(64 * 1024);
-        let bytes: number;
-        while ((bytes = readSync(fd, chunk, 0, chunk.length, null))) hash.update(chunk.subarray(0, bytes));
+        let bytes: number, consumed = 0;
+        // Read at most the original size plus one growth-detection byte. A live
+        // producer must not extend this synchronous hash beyond its declared bound.
+        while ((bytes = readSync(fd, chunk, 0, Math.min(chunk.length, before.size - consumed + 1), consumed))) {
+          consumed += bytes;
+          if (consumed > before.size) fail("WORKFLOW_INPUT_CHANGED", "A declared file changed while hashing");
+          hash.update(chunk.subarray(0, bytes));
+        }
         const after = fstatSync(fd);
-        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) fail("WORKFLOW_INPUT_CHANGED", "A declared file changed while hashing");
+        if (consumed !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) fail("WORKFLOW_INPUT_CHANGED", "A declared file changed while hashing");
         result[path] = hash.digest("hex");
       } finally { closeSync(fd); }
     }
@@ -863,8 +869,15 @@ export class JobManager {
     if (query.q !== undefined && (typeof query.q !== "string" || query.q.length > 256)) fail("JOB_QUERY_INVALID", "Search text exceeds 256 characters");
     if (query.status && !["queued", "running", "completed", "failed", "cancelled", "interrupted"].includes(query.status)) fail("JOB_QUERY_INVALID", "Invalid job status");
     for (const value of [query.from, query.to]) if (value !== undefined && !Number.isFinite(Date.parse(value))) fail("JOB_QUERY_INVALID", "Invalid date filter");
-    const q = query.q?.toLowerCase();
-    const matches = this.list(query.sessionId).filter((job) => (!query.taskId || job.taskId === query.taskId) && (!query.status || job.status === query.status) && (!q || [job.jobId, job.label, job.taskId ?? "", ...job.steps.map((step) => step.id)].some((value) => value.toLowerCase().includes(q))) && (!query.from || Date.parse(job.createdAt) >= Date.parse(query.from)) && (!query.to || Date.parse(job.createdAt) <= Date.parse(query.to))).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.jobId.localeCompare(a.jobId));
+    const q = query.q?.toLowerCase(), from = query.from === undefined ? undefined : Date.parse(query.from), to = query.to === undefined ? undefined : Date.parse(query.to);
+    this.ensureOpen(); this.prune();
+    // Filter and page internal records before copying. Only the returned page needs
+    // independent nested metadata, not every retained step, report and artifact.
+    const matches = [...this.jobs.values()].map((job) => job.record).filter((job) => (query.sessionId === undefined || job.sessionId === query.sessionId)
+      && (!query.taskId || job.taskId === query.taskId) && (!query.status || job.status === query.status)
+      && (!q || job.jobId.toLowerCase().includes(q) || job.label.toLowerCase().includes(q) || job.taskId?.toLowerCase().includes(q) || job.steps.some((step) => step.id.toLowerCase().includes(q)))
+      && (from === undefined || Date.parse(job.createdAt) >= from) && (to === undefined || Date.parse(job.createdAt) <= to))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.jobId.localeCompare(a.jobId));
     let start = 0;
     if (query.cursor) {
       const decoded = Buffer.from(query.cursor, "base64url").toString("utf8"), separator = decoded.indexOf("|");
@@ -872,7 +885,7 @@ export class JobManager {
       start = matches.findIndex((job) => job.createdAt < decoded.slice(0, separator) || (job.createdAt === decoded.slice(0, separator) && job.jobId < decoded.slice(separator + 1)));
       if (start < 0) start = matches.length;
     }
-    const jobs = matches.slice(start, start + limit), last = jobs.at(-1);
+    const jobs = matches.slice(start, start + limit).map(clone), last = jobs.at(-1);
     return { jobs, total: matches.length, ...(last && start + jobs.length < matches.length ? { nextCursor: Buffer.from(last.createdAt + "|" + last.jobId).toString("base64url") } : {}) };
   }
   async searchOutput(id: string, q: string, options: { after?: number; limit?: number; stepId?: string; stream?: string } = {}): Promise<{ matches: Array<{ sequence: number; stepId?: string; stream?: string; snippet: string }>; nextSequence: number; hasMore: boolean }> {

@@ -44,6 +44,7 @@ const previousWorkspace = process.env.POSIXLOOM_WORKSPACE;
 const previousRunRoot = process.env.POSIXLOOM_RUN_ROOT;
 let runtime;
 let http;
+let jobs;
 try {
   const data = join(temporary, "data"), workspace = join(temporary, "workspace");
   await mkdir(join(data, "config"), { recursive: true });
@@ -125,6 +126,24 @@ try {
     for (let index = 0; index < 1024; index += 1) collector.push(chunk);
     if (!collector.finish().truncated || collector.totalBytes !== 64 * 1024 * 1024) throw new Error("Output collector benchmark failed");
   }]);
+
+  if (options.extended || options.case === "resource.job-history") {
+    const { JobManager } = await import(pathToFileURL(join(moduleRoot, "core/jobs.js")).href);
+    jobs = await JobManager.create(service, { maxJobs: 128 });
+    const steps = Array.from({ length: 128 }, (_, index) => ({ id: `step-${index}`, input: { kind: "argv", argv: ["node", "-e", "0"] }, statePolicy: "isolated" }));
+    for (let index = 0; index < 128; index++) {
+      const job = await jobs.submit({ sessionId, label: `history-${index}`, steps });
+      const cancelled = await jobs.cancel(job.jobId);
+      if (cancelled.status !== "cancelled" || cancelled.steps.some((step) => step.startedAt)) throw new Error("History fixture unexpectedly executed a command");
+    }
+    cases.push(["resource.job-history", () => {
+      for (let index = 0; index < 8; index++) {
+        const page = jobs.query({ limit: 5, status: "cancelled" });
+        if (page.total !== 128 || page.jobs.length !== 5 || !page.nextCursor || page.jobs.some((job) => job.steps.length !== 128 || job.status !== "cancelled")) throw new Error("History query changed pagination or records");
+      }
+      return { operations: 8 };
+    }]);
+  }
 
   if (options.extended || options.case?.startsWith("resource.")) {
     const [{ IdempotencyStore }, { NativeEventValidator, NATIVE_MAX_FRAME_BYTES }, { SecretRedactor }] = await Promise.all(
@@ -370,13 +389,14 @@ try {
     }
   }
   const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", translation: "batched classification (5000 commands; classify-shell includes quotes and shell syntax) or ripgrep argv adaptation (100 trusted / 10 guarded commands, 32 paths each; guard-missing uses absent files and parents); includes result checks, excludes process startup", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
-  methodology.resourceBatches = "32 simultaneous 1 KiB captures with 8 MiB limits; 1024 receipt replays in a full 1024-entry cache; 128 canonical 64 KiB native output events; four streaming redactions with 16 patterns of either 60000 bytes with 10000 matches or 64 KiB without matches. Includes result checks, excludes process and transport work.";
+  methodology.resourceBatches = "32 simultaneous 1 KiB captures with 8 MiB limits; 1024 receipt replays in a full 1024-entry cache; 128 canonical 64 KiB native output events; four streaming redactions with 16 patterns of either 60000 bytes with 10000 matches or 64 KiB without matches; eight 5-record history queries over 128 cancelled jobs with 128 steps each. Includes result checks, excludes fixture creation, process and transport work.";
   const report = { schemaVersion: 2, timestamp: new Date().toISOString(), environment, methodology, initializationTimings: runtime.info().initializationTimings, options, results, skipped, checks, passed: checks.every((check) => check.passed) };
   const json = JSON.stringify(report, null, 2) + "\n";
   if (options.output) { await mkdir(dirname(options.output), { recursive: true }); await writeFile(options.output, json); console.error("Benchmark report: " + options.output); }
   else process.stdout.write(json);
   if (!report.passed) process.exitCode = 1;
 } finally {
+  await jobs?.close();
   await http?.close();
   await runtime?.close();
   if (previousData === undefined) delete process.env.POSIXLOOM_DATA_ROOT; else process.env.POSIXLOOM_DATA_ROOT = previousData;

@@ -652,27 +652,35 @@ export class JobManager {
     const maximum = record.workflow?.maxParallel ?? 1;
     let fatal: unknown;
     const settled = (step: JobStepRecord) => !["pending", "running"].includes(step.status) && !active.has(step.id);
-    while ((pending.size || active.size) && !job.abort!.signal.aborted) {
-      for (const step of record.steps) {
-        if (!pending.has(step.id) || active.size >= maximum) continue;
-        const dependencies = (step.dependsOn ?? []).map((id) => record.steps.find((candidate) => candidate.id === id)!);
-        if (!dependencies.every(settled)) continue;
-        const failed = dependencies.some((dependency) => dependency.status !== "completed");
-        const anyFailed = record.steps.some((candidate) => candidate.status === "failed" && settled(candidate));
-        const condition = step.when ?? "success";
-        const run = condition === "always" || (condition === "failure" ? (dependencies.length ? failed : anyFailed) : !failed && !(anyFailed && record.workflow?.failFast !== false));
-        pending.delete(step.id);
-        if (!run) {
-          step.status = "skipped"; step.completedAt = now();
-          this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true); this.persist(job); continue;
+    try {
+      while ((pending.size || active.size) && !job.abort!.signal.aborted) {
+        for (const step of record.steps) {
+          if (!pending.has(step.id) || active.size >= maximum) continue;
+          const dependencies = (step.dependsOn ?? []).map((id) => record.steps.find((candidate) => candidate.id === id)!);
+          if (!dependencies.every(settled)) continue;
+          const failed = dependencies.some((dependency) => dependency.status !== "completed");
+          const anyFailed = record.steps.some((candidate) => candidate.status === "failed" && settled(candidate));
+          const condition = step.when ?? "success";
+          const run = condition === "always" || (condition === "failure" ? (dependencies.length ? failed : anyFailed) : !failed && !(anyFailed && record.workflow?.failFast !== false));
+          pending.delete(step.id);
+          if (!run) {
+            step.status = "skipped"; step.completedAt = now();
+            this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true); this.persist(job); continue;
+          }
+          const execution = this.executeStep(job, step, clientId).catch((error) => { fatal ??= error; job.abort!.abort(); }).finally(() => active.delete(step.id));
+          active.set(step.id, execution);
         }
-        const execution = this.executeStep(job, step, clientId).catch((error) => { fatal ??= error; job.abort!.abort(); }).finally(() => active.delete(step.id));
-        active.set(step.id, execution);
+        if (active.size) await Promise.race(active.values());
+        else if (pending.size) fail("WORKFLOW_INVALID", "Workflow cannot make progress");
       }
-      if (active.size) await Promise.race(active.values());
-      else if (pending.size) fail("WORKFLOW_INVALID", "Workflow cannot make progress");
+    } catch (error) {
+      fatal ??= error;
+      job.abort!.abort();
+    } finally {
+      // Scheduler-side journal failures must drain commands just like step failures.
+      // The caller still owns the abort controller, storage reservation and session lease.
+      await Promise.all(active.values());
     }
-    await Promise.all(active.values());
     if (fatal) throw fatal;
   }
   private async collectReports(job: StoredJob): Promise<void> {
@@ -868,30 +876,38 @@ export class JobManager {
     return { jobs, total: matches.length, ...(last && start + jobs.length < matches.length ? { nextCursor: Buffer.from(last.createdAt + "|" + last.jobId).toString("base64url") } : {}) };
   }
   async searchOutput(id: string, q: string, options: { after?: number; limit?: number; stepId?: string; stream?: string } = {}): Promise<{ matches: Array<{ sequence: number; stepId?: string; stream?: string; snippet: string }>; nextSequence: number; hasMore: boolean }> {
+    this.ensureOpen();
     if (typeof q !== "string" || !q || q.length > 256) fail("JOB_QUERY_INVALID", "Log query requires 1..256 characters");
     if (options.stream && !["stdout", "stderr"].includes(options.stream)) fail("JOB_QUERY_INVALID", "Invalid output stream");
     const limit = options.limit ?? 50; safeInteger(limit, 1, 200, "limit");
-    let cursor = options.after ?? -1, scanned = 0, hasMore = true;
+    const target = options.after ?? -1; safeInteger(target, -1, Number.MAX_SAFE_INTEGER, "after");
+    if (target >= this.require(id).record.nextSequence - 1) return { matches: [], nextSequence: target, hasMore: false };
+    let cursor = Math.max(-1, target - 256), scanned = 0, hasMore = true;
     const matches: Array<{ sequence: number; stepId?: string; stream?: string; snippet: string }> = [], tails = new Map<string, string>(), decoders = new Map<string, TextDecoder>();
-    const target = cursor;
-    cursor = Math.max(-1, cursor - 256);
+    // The bounded lookbehind rebuilds decoder/tail state; only new output spends
+    // the scan budget, otherwise a large history can consume it without advancing.
     while (hasMore && scanned < 8 * 1024 * 1024 && matches.length < limit) {
       const page = await this.events(id, cursor, 256);
       for (const event of page.events) {
         cursor = event.sequence;
-        if (event.type !== "output" || (options.stepId && options.stepId !== event.stepId) || (options.stream && options.stream !== event.stream)) continue;
-        const key = event.stepId + ":" + event.stream;
-        if (!decoders.has(key)) decoders.set(key, new TextDecoder());
-        const bytes = Buffer.from(event.dataBase64 ?? "", "base64"), data = decoders.get(key)!.decode(bytes, { stream: true });
-        const text = (tails.get(key) ?? "") + data; scanned += data.length;
-        const index = text.indexOf(q);
-        if (index >= 0 && event.sequence > target) matches.push({ sequence: event.sequence, stepId: event.stepId, stream: event.stream, snippet: text.slice(Math.max(0, index - 100), index + q.length + 200) });
-        tails.set(key, q.length > 1 ? text.slice(-(q.length - 1)) : "");
-        if (matches.length >= limit) break;
+        if (event.type === "output") {
+          // Bound filtered searches too, and count bytes rather than UTF-16 characters.
+          if (event.sequence > target) scanned += Buffer.byteLength(event.dataBase64 ?? "", "base64");
+          if ((!options.stepId || options.stepId === event.stepId) && (!options.stream || options.stream === event.stream)) {
+            const key = event.stepId + ":" + event.stream;
+            if (!decoders.has(key)) decoders.set(key, new TextDecoder());
+            const bytes = Buffer.from(event.dataBase64 ?? "", "base64"), data = decoders.get(key)!.decode(bytes, { stream: true });
+            const text = (tails.get(key) ?? "") + data;
+            const index = text.indexOf(q);
+            if (index >= 0 && event.sequence > target) matches.push({ sequence: event.sequence, stepId: event.stepId, stream: event.stream, snippet: text.slice(Math.max(0, index - 100), index + q.length + 200) });
+            tails.set(key, q.length > 1 ? text.slice(-(q.length - 1)) : "");
+          }
+        }
+        if (matches.length >= limit || scanned >= 8 * 1024 * 1024) break;
       }
       hasMore = cursor + 1 < this.require(id).record.nextSequence;
     }
-    return { matches, nextSequence: cursor, hasMore };
+    return { matches, nextSequence: Math.max(target, cursor), hasMore };
   }
   reportHistory(taskId?: string): Array<{ jobId: string; taskId?: string; createdAt: string; total: number; passed: number; failed: number; skipped: number; durationMs: number }> {
     return this.list().filter((job) => (!taskId || job.taskId === taskId) && job.reports?.length).slice(0, 100).map((job) => ({

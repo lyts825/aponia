@@ -133,12 +133,20 @@ Native Host 的 Base64 输出以解码/重编码严格相等验证规范形式�
 node scripts/benchmark.mjs --case resource.output-small --samples 30 --warmup 5 --check --output artifacts/resource-small.json
 node scripts/benchmark.mjs --case resource.idempotency-replay --samples 30 --warmup 5 --check --output artifacts/resource-replay.json
 node scripts/benchmark.mjs --case resource.native-base64 --samples 30 --warmup 5 --check --output artifacts/resource-base64.json
+node scripts/benchmark.mjs --case resource.secret-redaction-dense --samples 30 --warmup 5 --check --output artifacts/resource-redaction-dense.json
+node scripts/benchmark.mjs --case resource.secret-redaction-plain --samples 30 --warmup 5 --check --output artifacts/resource-redaction-plain.json
 ~~~
 
 每批分别测量 32 个同时保留的 1 KiB 输出（各配置 8 MiB 上限）、1024 项满表中的
 1024 次回执重放，以及 128 个 64 KiB Native 输出事件。测量包含内容检查，不含
 进程启动或传输；不要据此推算 HTTP 或命令的整体延迟。`buffer.output-64mib`
 继续覆盖持续大输出的头尾截断，资源审查结果见[本轮记录](runtime-efficiency-review.md)。
+
+脱敏场景每批处理 4 份输出，每份配置 16 个字面密钥并分两块输入，再排空尾部。
+`dense` 每份 60,000 字节、包含 10,000 次命中；`plain` 每份 64 KiB、没有命中。
+两者都校验完整输出。实现为每个密钥保留本次缓冲中的下一处匹配位置，已确认不存在
+或尚未到达的匹配无需在每次替换后重扫；替换标记也复用同一缓冲。跨块尾部仍由脱敏器
+持有，维持从左到右、同位置最长匹配的语义。此微基准只衡量脱敏阶段，不代表任务整体加速。
 
 Windows 下同一 MSYS 安装、同一用户的挂载表由 DLL 共享，one-shot Bash 本身
 并不隔离挂载。Native Host 对这类 Shell、同一安装的原生 Git，以及与 MSYS/Cygwin

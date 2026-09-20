@@ -127,8 +127,8 @@ try {
   }]);
 
   if (options.extended || options.case?.startsWith("resource.")) {
-    const [{ IdempotencyStore }, { NativeEventValidator, NATIVE_MAX_FRAME_BYTES }] = await Promise.all(
-      ["http/idempotency.js", "core/process/protocol.js"].map((path) => import(pathToFileURL(join(moduleRoot, path)).href)),
+    const [{ IdempotencyStore }, { NativeEventValidator, NATIVE_MAX_FRAME_BYTES }, { SecretRedactor }] = await Promise.all(
+      ["http/idempotency.js", "core/process/protocol.js", "core/redaction.js"].map((path) => import(pathToFileURL(join(moduleRoot, path)).href)),
     );
     const small = Buffer.alloc(1024, 0x61);
     cases.push(["resource.output-small", () => {
@@ -162,6 +162,20 @@ try {
       }
       return { operations: 128, outputBytes: 128 * chunk.length };
     }]);
+    const secrets = ["token", ...Array.from({ length: 15 }, (_, index) => `absent-secret-${index}`)];
+    for (const [kind, input, expected] of [
+      ["dense", Buffer.from("token ".repeat(10000)), Buffer.from("[REDACTED] ".repeat(10000))],
+      ["plain", chunk, chunk],
+    ]) {
+      cases.push([`resource.secret-redaction-${kind}`, () => {
+        for (let index = 0; index < 4; index++) {
+          const redactor = new SecretRedactor(secrets);
+          const actual = Buffer.concat([redactor.write(input.subarray(0, 317)), redactor.write(input.subarray(317)), redactor.finish()]);
+          if (!actual.equals(expected)) throw new Error("Secret redaction changed output bytes");
+        }
+        return { operations: 4, outputBytes: input.length * 4 };
+      }]);
+    }
   }
 
   // Batch pure translation work so timer/await overhead does not dominate. These
@@ -356,7 +370,7 @@ try {
     }
   }
   const methodology = { cold: "new Node process with direct CLI entry", launcher: "new public executable process including integrity validation", warm: "candidate modules in a reused Runtime/Service", translation: "batched classification (5000 commands; classify-shell includes quotes and shell syntax) or ripgrep argv adaptation (100 trusted / 10 guarded commands, 32 paths each; guard-missing uses absent files and parents); includes result checks, excludes process startup", warmup: options.warmup, diskCache: "uncontrolled; repeated process starts are not disk-cold measurements", resources: "sampled RSS and CPU of benchmark process only; excludes child processes; sampling can miss short peaks" };
-  methodology.resourceBatches = "32 simultaneous 1 KiB captures with 8 MiB limits; 1024 receipt replays in a full 1024-entry cache; 128 canonical 64 KiB native output events. Includes result checks, excludes process and transport work.";
+  methodology.resourceBatches = "32 simultaneous 1 KiB captures with 8 MiB limits; 1024 receipt replays in a full 1024-entry cache; 128 canonical 64 KiB native output events; four streaming redactions with 16 patterns of either 60000 bytes with 10000 matches or 64 KiB without matches. Includes result checks, excludes process and transport work.";
   const report = { schemaVersion: 2, timestamp: new Date().toISOString(), environment, methodology, initializationTimings: runtime.info().initializationTimings, options, results, skipped, checks, passed: checks.every((check) => check.passed) };
   const json = JSON.stringify(report, null, 2) + "\n";
   if (options.output) { await mkdir(dirname(options.output), { recursive: true }); await writeFile(options.output, json); console.error("Benchmark report: " + options.output); }

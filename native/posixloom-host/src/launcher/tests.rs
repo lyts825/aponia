@@ -231,9 +231,43 @@ fn canonical_runtime_paths_reject_parent_symlink_escape() {
     std::fs::write(outside.join("node"), b"outside").unwrap();
     std::os::unix::fs::symlink(&outside, trusted.join("redirect")).unwrap();
     let escaped = trusted.join("redirect").join("node");
-    ensure_path_under_root(&trusted, &candidate, "node").unwrap();
+    assert_eq!(ensure_path_under_root(&trusted, &candidate, "node"), Ok(()));
     assert!(ensure_path_under_root(&trusted, &escaped, "node")
         .unwrap_err()
         .contains("escapes its trusted root"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn canonical_runtime_paths_reject_parent_junction_escape() {
+    let root = temp_root("launcher-canonical-junction-root");
+    let trusted = root.join("trusted");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&trusted).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let candidate = trusted.join("node");
+    std::fs::write(&candidate, b"inside").unwrap();
+    std::fs::write(outside.join("node"), b"outside").unwrap();
+    let redirect = trusted.join("redirect");
+    // Junctions exercise directory reparse points without symlink privileges.
+    let output = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&redirect)
+        .arg(&outside)
+        .output()
+        .expect("cannot run mklink to create a test junction");
+    assert!(
+        output.status.success(),
+        "cannot create a test junction: stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let escaped = redirect.join("node");
+    assert_eq!(ensure_path_under_root(&trusted, &candidate, "node"), Ok(()));
+    assert!(ensure_path_under_root(&trusted, &escaped, "node")
+        .unwrap_err()
+        .contains("escapes its trusted root"));
+    std::fs::remove_dir(redirect).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

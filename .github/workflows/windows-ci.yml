@@ -33,10 +33,14 @@ jobs:
       - name: Check source and build TypeScript and Native Host
         run: npm run verify
 
-      - name: Assemble and verify development package
+      - name: Assemble development package
         shell: pwsh
         run: |
           $output = Join-Path $env:RUNNER_TEMP 'posixloom 开发包'
           ./packaging/build-runtime.ps1 -Mode development -Output $output -SkipArchive
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify development package
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'posixloom 开发包'
           ./packaging/verify-runtime.ps1 -PackageRoot $output

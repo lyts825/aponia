@@ -56,7 +56,7 @@ param(
   # 发布包输出目录
   [string]$Output = (Join-Path (Get-Location) 'artifacts\posixloom-portable-win-x64'),
   # 本次发布的语义化版本
-  [string]$RuntimeSemver = '0.1.1',
+  [string]$RuntimeSemver = '0.1.2',
   # 签名 Feed 输出路径
   [string]$FeedOutput = (Join-Path (Get-Location) 'artifacts\environment-feed.json'),
   # Runtime 归档的发布地址；缺省为归档文件名

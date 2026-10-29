@@ -82,7 +82,7 @@ param(
   # Runtime 标识；development 固定为 runtime-dev
   [string]$RuntimeId = 'runtime-dev',
   # Runtime 语义化版本号
-  [string]$RuntimeSemver = '0.1.1-dev',
+  [string]$RuntimeSemver = '0.1.2-dev',
   # 单调递增的更新序号（须为 JS 安全整数）
   [Int64]$UpdateSequence = 0,
   # 可复现构建时间戳（Unix 秒）

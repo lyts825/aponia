@@ -618,7 +618,7 @@ export class RuntimeManager {
       const manifest: RuntimeManifest = parsedManifest ?? {
         manifestVersion: 1,
         runtimeId,
-        runtimeSemver: config.runtimeSource === "development" ? "0.1.1-dev" : "0.0.0-invalid",
+        runtimeSemver: config.runtimeSource === "development" ? "0.1.2-dev" : "0.0.0-invalid",
         mode: config.runtimeSource === "development" ? "development" : "release",
         required: [],
         notes: "Fallback manifest used for runtime recovery diagnostics",

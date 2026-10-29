@@ -19,7 +19,7 @@ Node/taskkill 回退来提供这些保证。只执行纯模块单元测试仍不
 ## 初始化与构建
 
 ```powershell
-npm install
+npm ci
 
 # 只编译 TypeScript
 npm run build
@@ -166,6 +166,30 @@ npm run --silent serve:stdio
 准备本地测试材料后，`npm run test:sdk` 从实际 tarball 创建临时离线消费项目，使用独立模块解析检查公共类型，再执行示例。它不从网络安装依赖。
 
 ## 常见问题
+
+### npm 下载时 TLS 连接被重置
+
+浏览器能联网、npm 却报 `ECONNRESET` 时，先检查 npm 是否使用了当前网络所需的代理。
+本机曾启用 Windows 系统代理，但 npm 与环境变量均未配置代理，导致官方源直连失败。
+通过已有代理请求同一个包时，证书校验和下载均成功。
+
+```powershell
+npm config get proxy
+npm config get https-proxy
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' |
+  Select-Object ProxyEnable, ProxyServer
+```
+
+确认已有代理可用后，将下面的占位地址替换为实际地址，再执行锁文件安装：
+
+```powershell
+npm ci --https-proxy="http://<代理主机>:<端口>" --strict-ssl=true
+```
+
+该参数只作用于本次安装，不修改用户的 npm 配置。使用当前网络已有的代理地址；
+项目不固定本机端口。证书校验保持开启，包仍从锁文件记录的官方地址下载。
+系统使用 PAC 自动配置时，应先取得可供 npm 使用的代理地址，不能直接把 PAC URL
+填入 `--https-proxy`。参数含义见 [npm 官方配置说明](https://docs.npmjs.com/cli/v11/using-npm/config/#https-proxy)。
 
 ### doctor 找不到 Bash
 

@@ -148,12 +148,14 @@ interface StoredJob {
   listeners: Set<() => void>;
   /** Sparse byte offsets keep reconnect reads independent of prior log volume. */
   logOffsets: Map<number, number>;
+  lastIndexedLogByte: number;
 }
 const DEFAULTS = { maxJobs: 256, maxActiveJobs: 32, maxLogBytes: 64 * 1024 * 1024, maxArtifactBytes: 64 * 1024 * 1024, maxTotalBytes: 512 * 1024 * 1024, retentionMs: 7 * 24 * 60 * 60 * 1000 };
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_PAGE_BYTES = 1024 * 1024;
 const MAX_PENDING_LOG_BYTES = 2 * 1024 * 1024;
+const MAX_LOG_INDEX_BYTES = 256 * 1024;
 const activeStores = new Set<string>();
 const terminal = (status: JobStatus) => status !== "queued" && status !== "running";
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -295,14 +297,16 @@ export class JobManager {
       if (!existsSync(output)) writeFileSync(output, "", { flag: "wx", mode: 0o600 });
       const logSize = statSync(output).size;
       if (logSize > this.options.maxLogBytes) fail("JOB_STORAGE_FULL", "Existing job log exceeds the configured log quota");
-      let validBytes = 0, sequence = 0;
+      let validBytes = 0, sequence = 0, lastIndexedLogByte = 0;
       const hash = createHash("sha256");
       const offsets = new Map<number, number>();
       for await (const item of jobLines(output, logSize)) {
         let event: JobEvent;
         try { event = JSON.parse(item.line); } catch { break; }
         if (!isRecord(event) || event.sequence !== sequence) break;
-        if (sequence % 64 === 0) offsets.set(sequence, validBytes);
+        if (sequence % 64 === 0 || validBytes - lastIndexedLogByte >= MAX_LOG_INDEX_BYTES) {
+          offsets.set(sequence, validBytes); lastIndexedLogByte = validBytes;
+        }
         hash.update(`${item.line}\n`);
         sequence++;
         validBytes = item.end;
@@ -337,7 +341,7 @@ export class JobManager {
         if (!file.endsWith(".tmp") || !lstatSync(target).isFile()) fail("JOB_STORE_CORRUPT", "Unknown file in job storage");
         unlinkSync(target);
       }
-      const job: StoredJob = { record, metadataBytes, reserve: 0, diskBytes, logHash: hash, logOffsets: offsets, revision: 0, listeners: new Set() };
+      const job: StoredJob = { record, metadataBytes, reserve: 0, diskBytes, logHash: hash, logOffsets: offsets, lastIndexedLogByte, revision: 0, listeners: new Set() };
       this.jobs.set(record.jobId, job);
       this.totalBytes += diskBytes;
       if (!terminal(record.status)) {
@@ -407,7 +411,9 @@ export class JobManager {
     } finally { const elapsed = performance.now() - started; this.ioMetrics.writeMs += elapsed; this.ioMetrics.maxWriteMs = Math.max(this.ioMetrics.maxWriteMs, elapsed); }
     this.ioMetrics.appends++;
     job.logHash.update(bytes);
-    if (job.record.nextSequence % 64 === 0) job.logOffsets.set(job.record.nextSequence, job.record.logBytes);
+    if (job.record.nextSequence % 64 === 0 || job.record.logBytes - job.lastIndexedLogByte >= MAX_LOG_INDEX_BYTES) {
+      job.logOffsets.set(job.record.nextSequence, job.record.logBytes); job.lastIndexedLogByte = job.record.logBytes;
+    }
     job.record.nextSequence++;
     job.record.logBytes += bytes.length;
     job.diskBytes += bytes.length;
@@ -508,7 +514,7 @@ export class JobManager {
     const reserve = 4096 + (workflow.reports?.length ?? 0) * 64 * 1024 + steps.length * 2048 + steps.filter((step) => step.cache).length * 16384 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
     const reclaimedBytes = evictions.reduce((bytes, job) => bytes + job.diskBytes + job.reserve, 0);
     if (metadataBytes + reserve > MAX_METADATA_BYTES || this.totalBytes - reclaimedBytes + metadataBytes + reserve > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Insufficient space to retain this job and its final result");
-    const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map(), revision: 0, listeners: new Set() };
+    const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map(), lastIndexedLogByte: 0, revision: 0, listeners: new Set() };
     const directory = this.jobDirectory(record.jobId);
     this.totalBytes += reserve;
     try {
@@ -843,8 +849,13 @@ export class JobManager {
     let bytes = 0, nextSequence = after;
     const available = job.record.nextSequence;
     if (after >= available - 1) return { events, nextSequence, hasMore: false };
-    const first = Math.floor((after + 1) / 64) * 64, start = job.logOffsets.get(first);
-    let expected = start === undefined ? 0 : first, limited = false;
+    const first = Math.floor((after + 1) / 64) * 64;
+    // Retain the sequence checkpoints while bounding large-output lookbehind by
+    // bytes. The nearest checkpoint needs at most 64 map probes, never a scan.
+    let indexed = after + 1;
+    while (indexed > first && !job.logOffsets.has(indexed)) indexed--;
+    const start = job.logOffsets.get(indexed);
+    let expected = start === undefined ? 0 : indexed, limited = false;
     for await (const item of jobLines(join(this.jobDirectory(id), "output.ndjson"), job.record.logBytes, start ?? 0)) {
       let event: JobEvent;
       try { event = JSON.parse(item.line); }

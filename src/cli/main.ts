@@ -128,7 +128,7 @@ async function main(): Promise<void> {
   }
   // version 短路：版本串硬编码，避免为拿版本号而加载运行时。
   if (args[0] === "version" || args[0] === "--version") {
-    console.log("posixloom 0.1.1-dev (PosixLoom Runtime; architecture v2.0 plugin kernel)");
+    console.log("posixloom 0.1.2-dev (PosixLoom Runtime; architecture v2.0 plugin kernel)");
     return;
   }
 

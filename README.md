@@ -42,10 +42,13 @@ CLI / Harness
 开发环境需要 Windows 10/11 x64、Node.js 22+、npm 和 Rust stable。
 
 ```powershell
-npm install
+npm ci
 npm run build:all
 npm run verify
 ```
+
+依赖按 `package-lock.json` 安装。若本机浏览器可联网而 npm 报 TLS 连接重置，
+按[开发指南](docs/guides/development.md#npm-下载时-tls-连接被重置)检查 npm 与系统代理配置。
 
 常用命令：
 
@@ -94,7 +97,7 @@ node dist/src/cli/main.js serve --stdio
 npm run build
 npm pack
 # 在宿主项目中安装上一步生成的 tarball
-npm install C:\path\to\posixloom-runtime-0.1.1.tgz
+npm install C:\path\to\posixloom-runtime-0.1.2.tgz
 ```
 
 宿主可使用 `import { RuntimeManager, PosixLoomService } from "posixloom-runtime"`。SDK 调度已有 Runtime，第三方工具和 Native Host 由便携包或开发仓库提供。完整生命周期示例见 [embedded.mjs](examples/embedded.mjs)，运行时传入该 Runtime 的根目录：
@@ -167,7 +170,7 @@ npm run posixloom -- plugin run workspace-inspector git-status
 Windows Shell 需要已构建的 Native Host。同一 MSYS 安装的 Shell 会跨进程
 互斥执行以保护共享挂载，原生命令继续并发；详见[性能与资源边界](docs/guides/performance.md)。
 
-项目目前处于 `0.1.1` 开发阶段，目标平台为 Windows 10/11 x64。活动 Session 在当前服务进程内保存；可显式保存 cwd 与选定环境变量的快照，在重启后恢复到新会话。历史字段 `session.persistAcrossRestart: true` 仍被拒绝。后台任务可在客户端断线后继续，服务关闭会取消任务；归档跨重启保留，意外退出遗留的任务标为 interrupted，不恢复进程或自动重跑。HTTP 服务自身不终止 TLS，跨机器或公网使用时应置于 HTTPS 反向代理之后。市场插件是不会自动加载代码的声明式命令包；进程内 `RuntimePlugin` 只能由宿主显式注入，必须视为与宿主等权的可信代码。默认策略提供的是防误操作 Guardrail，不是针对恶意本地代码的 OS 级安全沙箱。源码门禁：
+项目目前处于 `0.1.2` 开发阶段，目标平台为 Windows 10/11 x64。活动 Session 在当前服务进程内保存；可显式保存 cwd 与选定环境变量的快照，在重启后恢复到新会话。历史字段 `session.persistAcrossRestart: true` 仍被拒绝。后台任务可在客户端断线后继续，服务关闭会取消任务；归档跨重启保留，意外退出遗留的任务标为 interrupted，不恢复进程或自动重跑。HTTP 服务自身不终止 TLS，跨机器或公网使用时应置于 HTTPS 反向代理之后。市场插件是不会自动加载代码的声明式命令包；进程内 `RuntimePlugin` 只能由宿主显式注入，必须视为与宿主等权的可信代码。默认策略提供的是防误操作 Guardrail，不是针对恶意本地代码的 OS 级安全沙箱。源码门禁：
 
 ```powershell
 npm run verify

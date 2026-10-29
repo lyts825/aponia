@@ -231,8 +231,17 @@ node scripts/benchmark.mjs --case resource.job-summary --samples 30 --warmup 3 -
 输出场景另报告累计 `storageWriteMs` 与追加次数，恢复报告 `restoreMs`。SDK 可通过
 `JobManager.storageMetrics()` 和 `TriggerManager.scanMetrics()` 读取相应计数与耗时。
 
+`sampleDiagnostics` 按样本保存时间、CPU 用量、主线程利用率、延迟直方图和 GC 事件；
+延迟与 GC 的观察窗口包含操作后的让出周期。后台输出另在 `observations.phases` 中
+区分提交、执行和日志回读耗时。需要定位停顿时，添加 `--profile-dir <目录>` 可保存
+每场景的 1 ms 主线程 CPU profile，样本的 `startHrtimeUs` / `endHrtimeUs` 可对齐
+profile 时间轴。采样会增加开销，对照必须使用相同设置；原有汇总指标和预算保持不变。
+
 日志使用有界异步串行写入和活动句柄复用，错误仍回滚到已提交前缀。历史恢复按块
-异步读取，元数据未变化时不重写。文件监听使用可复用工作线程、同轮去重与轮转预算，
+异步读取，元数据未变化时不重写。日志索引保留每 64 条记录的检查点，并在距上个
+检查点累计至少 256 KiB 时为下一条有效记录建立字节索引，减少大输出分页时的重复
+读取。查询最多向前探测 64 个序号；新增索引数量受日志字节数约束，恢复时重建相同索引。
+文件监听使用可复用工作线程、同轮去重与轮转预算，
 不使用跨轮内容缓存，详见[触发器说明](advanced-workflows.md)。
 
 Runtime 文件哈希使用 64 KiB 缓冲，检查读取前后的身份、大小和修改时间。一次目录

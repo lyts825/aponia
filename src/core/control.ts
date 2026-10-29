@@ -228,6 +228,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
   let rejectedRequests = 0;
   // 首个输出侧致命错误；一经记录即视为连接已死，后续写入全部拒绝。
   let outputFailure: Error | undefined;
+  let failWrite: ((error: Error) => void) | undefined;
   // 中止全部在途命令（Harness 已不可达，继续执行只会浪费资源并留下孤儿进程）。
   const abortInflight = (): void => {
     for (const controller of inflight.values()) controller.abort();
@@ -240,6 +241,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
     closing = true;
     abortInflight();
     input.destroy();
+    failWrite?.(outputFailure);
   };
   // 输出流关闭（Harness 主动断开）同样视作输出失效。
   const outputClosed = (): void => failOutput(new PosixLoomError("CONTROL_OUTPUT_CLOSED", "Harness control output closed"));
@@ -265,11 +267,13 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          failWrite = undefined;
           if (error) {
             failOutput(error);
             reject(error);
           } else resolve();
         };
+        failWrite = done;
         try { output.write(frame, done); } catch (error) { done(error instanceof Error ? error : new Error(String(error))); }
       });
     });

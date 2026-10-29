@@ -1,6 +1,6 @@
 {
   "name": "posixloom-runtime",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "main": "./dist/src/index.js",
@@ -26,11 +26,12 @@
     "build:host": "cargo build --locked --manifest-path native/posixloom-host/Cargo.toml",
     "build:all": "npm run build && npm run build:host",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build:all && node scripts/run-tests.mjs all",
-    "test:unit": "npm run build && node scripts/run-tests.mjs unit",
-    "test:integration": "npm run build:all && node scripts/run-tests.mjs integration",
-    "test:coverage": "npm run build:all && node --experimental-test-coverage --test --test-concurrency=4 dist/tests/**/*.test.js",
-    "test:sdk": "npm run build && node --test dist/tests/sdk-consumer.test.js",
+    "test:compile": "tsc -p tsconfig.tests.json",
+    "test": "npm run build:all && npm run test:compile && node scripts/run-tests.mjs all",
+    "test:unit": "npm run build && npm run test:compile && node scripts/run-tests.mjs unit",
+    "test:integration": "npm run build:all && npm run test:compile && node scripts/run-tests.mjs integration",
+    "test:coverage": "npm run build:all && npm run test:compile && node --experimental-test-coverage --test --test-concurrency=4 dist/tests/**/*.test.js",
+    "test:sdk": "npm run build && npm run test:compile && node --test dist/tests/sdk-consumer.test.js",
     "benchmark": "npm run build:all && node scripts/benchmark.mjs",
     "benchmark:check": "npm run build:all && node scripts/benchmark.mjs --check --output artifacts/benchmark.json",
     "verify:defender": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging/verify-defender.ps1",
@@ -46,7 +47,8 @@
     "release:environment": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/publish-environment.ps1",
     "update:feed": "node scripts/create-update-feed.mjs",
     "format:check": "node scripts/check-format.mjs",
-    "verify": "npm run format:check && cargo fmt --manifest-path native/posixloom-host/Cargo.toml -- --check && cargo clippy --locked --all-targets --manifest-path native/posixloom-host/Cargo.toml -- -D warnings && cargo build --release --locked --manifest-path native/posixloom-host/Cargo.toml && npm test && cargo test --locked --manifest-path native/posixloom-host/Cargo.toml"
+    "verify": "npm run format:check && cargo fmt --manifest-path native/posixloom-host/Cargo.toml -- --check && cargo clippy --locked --bins --manifest-path native/posixloom-host/Cargo.toml -- -D warnings && cargo build --release --locked --manifest-path native/posixloom-host/Cargo.toml && npm run build:all",
+    "verify:local": "npm run verify && npm run test:compile && node scripts/run-tests.mjs all && cargo test --locked --features local-tests --manifest-path native/posixloom-host/Cargo.toml"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

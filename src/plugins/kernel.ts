@@ -84,7 +84,12 @@ interface RegisteredPlugin {
   registrationOrder: number;
   state: RuntimePluginState;
   cleanups: PluginCleanup[];
-  contextOpen: boolean;
+  contextToken?: object;
+}
+
+interface PluginCleanupFailure {
+  pluginId: string;
+  error: string;
 }
 
 interface Contribution<T = unknown> {
@@ -174,7 +179,6 @@ export class PluginKernel {
       registrationOrder: this.plugins.size,
       state: "registered",
       cleanups: [],
-      contextOpen: false,
     });
     return this;
   }
@@ -225,11 +229,10 @@ export class PluginKernel {
     try {
       for (const entry of this.dependencyOrder()) {
         current = entry;
-        entry.contextOpen = true;
         try {
           await entry.plugin.activate(this.contextFor(entry, true));
         } finally {
-          entry.contextOpen = false;
+          entry.contextToken = undefined;
         }
         entry.state = "active";
         this.activeOrder.push(entry);
@@ -243,21 +246,26 @@ export class PluginKernel {
         // reached the normal active-order append below.
         if (!this.activeOrder.includes(current)) this.activeOrder.push(current);
       }
-      await this.rollback();
+      const rollbackErrors = await this.rollback();
       this.currentState = "failed";
       const failure = asPosixLoomError(error, "PLUGIN_ACTIVATION_FAILED");
       throw new PosixLoomError(failure.code, failure.message, {
         ...failure.details,
         pluginId: current?.manifest.id,
+        ...(rollbackErrors.length ? { rollbackErrors } : {}),
       });
     }
   }
 
   private contextFor(entry: RegisteredPlugin, allowContributions: boolean): RuntimePluginContext {
+    // An activation context must stay closed when deactivation receives a new
+    // context. A shared open/closed flag would revive retained activation APIs.
+    const token = {};
+    entry.contextToken = token;
     return Object.freeze({
       manifest: entry.manifest,
       provide: <T>(point: ExtensionPoint<T>, value: T, options: ExtensionContributionOptions = {}): void => {
-        if (!allowContributions || !entry.contextOpen) {
+        if (!allowContributions || entry.contextToken !== token) {
           throw new PosixLoomError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer contribute extensions`, { pluginId: entry.manifest.id });
         }
         if (!entry.manifest.provides.includes(point.id)) {
@@ -287,7 +295,7 @@ export class PluginKernel {
       extensions: <T>(point: ExtensionPoint<T>): readonly T[] => this.values(point),
       extension: <T>(point: ExtensionPoint<T>): T => this.value(point),
       defer: (cleanup: PluginCleanup): void => {
-        if (!entry.contextOpen) throw new PosixLoomError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer register cleanup callbacks`, { pluginId: entry.manifest.id });
+        if (entry.contextToken !== token) throw new PosixLoomError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer register cleanup callbacks`, { pluginId: entry.manifest.id });
         if (typeof cleanup !== "function") throw new PosixLoomError("PLUGIN_CLEANUP_INVALID", "Plugin cleanup must be a function", { pluginId: entry.manifest.id });
         entry.cleanups.push(cleanup);
       },
@@ -369,32 +377,35 @@ export class PluginKernel {
     }
   }
 
-  private async rollback(): Promise<void> {
-    await this.deactivate(this.activeOrder);
+  private async rollback(): Promise<PluginCleanupFailure[]> {
+    const errors = await this.deactivate(this.activeOrder);
     this.activeOrder = [];
     this.contributions.clear();
+    return errors;
   }
 
-  private async deactivate(entries: readonly RegisteredPlugin[]): Promise<Array<{ pluginId: string; error: string }>> {
-    const errors: Array<{ pluginId: string; error: string }> = [];
+  private async deactivate(entries: readonly RegisteredPlugin[]): Promise<PluginCleanupFailure[]> {
+    const errors: PluginCleanupFailure[] = [];
     for (const entry of [...entries].reverse()) {
-      entry.contextOpen = true;
+      let failed = false;
       try {
         await entry.plugin.deactivate?.(this.contextFor(entry, false));
       } catch (error) {
+        failed = true;
         errors.push({ pluginId: entry.manifest.id, error: String(error) });
       } finally {
-        entry.contextOpen = false;
+        entry.contextToken = undefined;
       }
       for (const cleanup of [...entry.cleanups].reverse()) {
         try {
           await cleanup();
         } catch (error) {
+          failed = true;
           errors.push({ pluginId: entry.manifest.id, error: String(error) });
         }
       }
       entry.cleanups = [];
-      if (entry.state !== "failed") entry.state = "stopped";
+      if (entry.state !== "failed") entry.state = failed ? "failed" : "stopped";
       for (const [pointId, contributions] of this.contributions) {
         const retained = contributions.filter((contribution) => contribution.pluginId !== entry.manifest.id);
         if (retained.length) this.contributions.set(pointId, retained);

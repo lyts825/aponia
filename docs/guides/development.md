@@ -31,7 +31,7 @@ npm run build:host
 npm run build:all
 ```
 
-TypeScript 的 JavaScript 与 `.d.ts` 声明输出写入 `dist/`，Rust 输出写入 `native/posixloom-host/target/`。二者都已被 Git 忽略。
+TypeScript 只编译 `src/`，JavaScript 与 `.d.ts` 声明写入 `dist/src/`。Rust 输出写入 `native/posixloom-host/target/`。两处都已被 Git 忽略，生产构建不依赖本地测试材料。
 
 ## 运行 CLI
 
@@ -86,7 +86,7 @@ npm run posixloom -- shell -c 'printf "%s\n" "hello" | grep hello'
 
 # 同一 Session 中保留 cwd 和 exported env
 @'
-cd /workspace/tests
+cd /workspace/src
 export POSIXLOOM_DEMO=yes
 printf '%s\n' "$POSIXLOOM_DEMO"
 '@ | npm run posixloom -- repl
@@ -97,6 +97,8 @@ npm run posixloom -- shell --pty -c 'read -p "name: " name; printf "hello %s\n" 
 
 ## 测试与质量门禁
 
+干净检出可直接执行源码门禁：
+
 ```powershell
 # 不生成文件的类型检查
 npm run typecheck
@@ -104,7 +106,18 @@ npm run typecheck
 # 源文件行尾与末尾换行检查
 npm run format:check
 
-# TypeScript/Node 测试；会先构建 TS 与 Native Host
+# 格式、Rust Clippy、debug/release Host 与 TypeScript 生产构建
+npm run verify
+```
+
+测试材料保留在本地，不纳入 Git。运行下面的命令前，需要准备同版本的 `tests/`、
+`tsconfig.tests.json`、`scripts/run-tests.mjs`，以及 Rust 的 `local-tests/`、`tests/`、
+`src/protocol_tests.rs` 和 `src/launcher/tests.rs`。性能测量另需 `scripts/benchmark.mjs`、
+`scripts/workbench-benchmarks.mjs` 和 `benchmarks/`。已有工作区保留了这些文件；
+新检出需从受信的本地备份恢复，缺失时测试命令会失败，不会报告跳过后成功。
+
+```powershell
+# Node 回归；先构建生产文件，再编译本地测试
 npm test
 
 # 快速模块测试 / 进程与打包集成测试
@@ -118,14 +131,16 @@ npm run test:sdk
 # 冷/热启动和有界输出收集的性能门禁
 npm run benchmark:check
 
-# Rust 单元测试
-cargo test --locked --manifest-path native/posixloom-host/Cargo.toml
+# Rust 本地回归；显式启用本地测试模块
+cargo test --locked --features local-tests --manifest-path native/posixloom-host/Cargo.toml
 
-# 提交前完整门禁
-npm run verify
+# 源码门禁与完整本地回归
+npm run verify:local
 ```
 
-`npm run verify` 会检查源码格式、Rust 格式和 Clippy（警告视为错误），构建 release Native Host，并运行 Node 与 Rust 测试。Windows CI 覆盖 Node 22/24，另外执行性能预算检查；基线与采样方法见[性能指南](performance.md)。
+Windows CI 在 Node 22/24 上执行 `npm run verify`，组装开发包并核对完整性与运行时诊断。
+Node/Rust 回归和性能预算在本地执行，CI 通过只代表源码与包检查通过。
+本地采样方法见[性能指南](performance.md)。
 
 Windows 的全量与集成测试最多同时运行 4 个测试文件，避免高核数机器把大量共享
 MSYS 安装的夹具一起启动。测试中的并发执行、取消和跨进程互斥场景仍按原来的
@@ -148,7 +163,7 @@ npm run --silent serve:stdio
 
 `RuntimeManager.create(runRoot)` 的参数是已有 PosixLoom 便携包或开发仓库根目录；SDK 安装包不附带第三方 Runtime 二进制。宿主工作区默认为进程 cwd，数据目录可通过 `POSIXLOOM_DATA_ROOT` 指定。示例位于 [`examples/embedded.mjs`](../../examples/embedded.mjs)，涵盖会话、精确 argv、二进制输出和 `finally` 中的 `runtime.close()`。
 
-`npm run test:sdk` 从实际 tarball 创建临时离线消费项目，使用独立模块解析检查公共类型，再执行示例。它不从网络安装依赖。
+准备本地测试材料后，`npm run test:sdk` 从实际 tarball 创建临时离线消费项目，使用独立模块解析检查公共类型，再执行示例。它不从网络安装依赖。
 
 ## 常见问题
 
@@ -162,4 +177,7 @@ npm run --silent serve:stdio
 
 ### 哪些目录可以清理
 
-`dist/`、`artifacts/`、`data/`、`node_modules/` 和 `native/posixloom-host/target/` 都是可再生成内容。`runtime/versions/runtime-dev/manifest.json` 与 `runtime/current` 是已提交的开发运行时元数据，不应当作普通缓存删除。
+`dist/` 和 `native/posixloom-host/target/` 可重新构建，`node_modules/` 可按锁文件恢复。
+`data/` 可能含用户配置与任务历史，`artifacts/` 可能含验收证据或恢复快照；清理前须确认用途。
+被忽略的测试文件应保留。`runtime/versions/runtime-dev/manifest.json` 与 `runtime/current`
+是已提交的开发运行时元数据，也不应当作缓存删除。

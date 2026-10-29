@@ -44,7 +44,7 @@ CLI / Harness
 ```powershell
 npm install
 npm run build:all
-npm test
+npm run verify
 ```
 
 常用命令：
@@ -94,7 +94,7 @@ node dist/src/cli/main.js serve --stdio
 npm run build
 npm pack
 # 在宿主项目中安装上一步生成的 tarball
-npm install C:\path\to\posixloom-runtime-0.1.0.tgz
+npm install C:\path\to\posixloom-runtime-0.1.1.tgz
 ```
 
 宿主可使用 `import { RuntimeManager, PosixLoomService } from "posixloom-runtime"`。SDK 调度已有 Runtime，第三方工具和 Native Host 由便携包或开发仓库提供。完整生命周期示例见 [embedded.mjs](examples/embedded.mjs)，运行时传入该 Runtime 的根目录：
@@ -103,7 +103,7 @@ npm install C:\path\to\posixloom-runtime-0.1.0.tgz
 node node_modules/posixloom-runtime/examples/embedded.mjs C:\path\to\posixloom
 ```
 
-执行结束后应 `await runtime.close()` 释放观察器、插件和日志资源。`npm run test:sdk` 会在仓库外创建离线消费项目，检查实际 tarball、类型声明和命令执行。
+执行结束后应 `await runtime.close()` 释放观察器、插件和日志资源。已准备本地测试材料时，`npm run test:sdk` 会在仓库外创建离线消费项目，检查实际 tarball、类型声明和命令执行。
 
 启动本地 GUI（默认分别监听 GUI `127.0.0.1:7330` 与 API `127.0.0.1:7331`）：
 
@@ -143,10 +143,12 @@ npm run posixloom -- plugin run workspace-inspector git-status
 | `runtime/` | 开发 Runtime 指针与快照元数据 |
 | `packaging/` | 组件锁定、Runtime 组装、签名发布与验证 |
 | `scripts/` | 格式检查、组件同步、密钥与更新 Feed 工具 |
-| `tests/` | Node 测试与跨模块集成验证 |
+| `tests/` | 本地 Node 回归测试，保留在磁盘、不纳入 Git |
 | `docs/` | 开发、发布指南与对外协议 |
 
 `dist/`、`artifacts/`、`data/`、`node_modules/` 和 `native/posixloom-host/target/` 都是本地生成目录，不属于源码。
+
+生产构建只编译 `src/`。测试、性能脚本和预算保留在本地并由 Git 忽略；完整本地门禁使用 `npm run verify:local`。新检出可直接执行 `npm run verify`，本地测试材料的准备方式见[开发指南](docs/guides/development.md)。
 
 ## 文档导航
 
@@ -165,7 +167,7 @@ npm run posixloom -- plugin run workspace-inspector git-status
 Windows Shell 需要已构建的 Native Host。同一 MSYS 安装的 Shell 会跨进程
 互斥执行以保护共享挂载，原生命令继续并发；详见[性能与资源边界](docs/guides/performance.md)。
 
-项目目前处于 `0.1.0` 开发阶段，目标平台为 Windows 10/11 x64。活动 Session 在当前服务进程内保存；可显式保存 cwd 与选定环境变量的快照，在重启后恢复到新会话。历史字段 `session.persistAcrossRestart: true` 仍被拒绝。后台任务可在客户端断线后继续，服务关闭会取消任务；归档跨重启保留，意外退出遗留的任务标为 interrupted，不恢复进程或自动重跑。HTTP 服务自身不终止 TLS，跨机器或公网使用时应置于 HTTPS 反向代理之后。市场插件是不会自动加载代码的声明式命令包；进程内 `RuntimePlugin` 只能由宿主显式注入，必须视为与宿主等权的可信代码。默认策略提供的是防误操作 Guardrail，不是针对恶意本地代码的 OS 级安全沙箱。发布前应执行完整门禁：
+项目目前处于 `0.1.1` 开发阶段，目标平台为 Windows 10/11 x64。活动 Session 在当前服务进程内保存；可显式保存 cwd 与选定环境变量的快照，在重启后恢复到新会话。历史字段 `session.persistAcrossRestart: true` 仍被拒绝。后台任务可在客户端断线后继续，服务关闭会取消任务；归档跨重启保留，意外退出遗留的任务标为 interrupted，不恢复进程或自动重跑。HTTP 服务自身不终止 TLS，跨机器或公网使用时应置于 HTTPS 反向代理之后。市场插件是不会自动加载代码的声明式命令包；进程内 `RuntimePlugin` 只能由宿主显式注入，必须视为与宿主等权的可信代码。默认策略提供的是防误操作 Guardrail，不是针对恶意本地代码的 OS 级安全沙箱。源码门禁：
 
 ```powershell
 npm run verify

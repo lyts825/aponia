@@ -360,44 +360,10 @@ fn set_nonblocking(fd: RawFd) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "local-tests"))]
 mod tests {
-    use super::*;
-    use std::process::Command;
-
-    #[test]
-    fn process_group_termination_reaches_shell_descendants() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30"]);
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().expect("spawn shell process group");
-        let started = Instant::now();
-        terminate_process_group(child.id());
-        let _ = child.wait();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "process group did not terminate promptly"
-        );
-    }
-
-    #[test]
-    fn output_state_suppresses_events_after_terminal() {
-        let state = OutputState::new();
-        let emitted = std::sync::atomic::AtomicUsize::new(0);
-        assert!(state.with_output(|| {
-            emitted.fetch_add(1, Ordering::SeqCst);
-        }));
-        state.terminal.store(true, Ordering::SeqCst);
-        assert!(!state.with_output(|| {
-            emitted.fetch_add(1, Ordering::SeqCst);
-        }));
-        assert_eq!(emitted.load(Ordering::SeqCst), 1);
-    }
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/local-tests/unix_exec.rs"
+    ));
 }

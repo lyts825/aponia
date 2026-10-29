@@ -29,7 +29,7 @@
  */
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isSafeRuntimeId, loadConfig, type LoadedConfig } from "./config.js";
 import { PosixLoomError } from "./errors.js";
@@ -141,9 +141,25 @@ function safeManifestPath(value: unknown): value is string {
     && value.split(/[\\/]/).every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
 }
 
-/** 读取整个文件内容并计算 SHA-256 十六进制摘要。 */
-function hashFile(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+/** Bounded streaming hash; reject replacement, growth and in-place edits during validation. */
+function hashFile(path: string, buffer = Buffer.allocUnsafe(64 * 1024)): string {
+  const before = lstatSync(path);
+  if (!before.isFile() || before.isSymbolicLink()) throw new PosixLoomError("RUNTIME_LINK_FORBIDDEN", "Runtime file must be a regular file", { path });
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(fd), digest = createHash("sha256");
+    if (opened.dev !== before.dev || opened.ino !== before.ino) throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", "Runtime file changed while opening", { path });
+    let consumed = 0, bytes: number;
+    while ((bytes = readSync(fd, buffer, 0, Math.min(buffer.length, before.size - consumed + 1), consumed))) {
+      consumed += bytes;
+      if (consumed > before.size) throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", "Runtime file grew while hashing", { path });
+      digest.update(buffer.subarray(0, bytes));
+    }
+    const after = fstatSync(fd), current = lstatSync(path);
+    if (consumed !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs
+      || current.isSymbolicLink() || current.dev !== before.dev || current.ino !== before.ino) throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", "Runtime file changed while hashing", { path });
+    return digest.digest("hex");
+  } finally { closeSync(fd); }
 }
 
 /**
@@ -175,17 +191,18 @@ function listFiles(root: string): string[] {
  * 把路径混入摘要可防止"只换文件名、内容不变"的替换绕过检测；返回文件数供与
  * manifest 声明的 fileCount 交叉比对，防止在树中静默增删文件。
  */
-function hashTree(root: string): { hash: string; fileCount: number } {
-  const files = listFiles(root).sort((left, right) => {
-    const leftRelative = relativePath(root, left);
-    const rightRelative = relativePath(root, right);
-    return leftRelative < rightRelative ? -1 : leftRelative > rightRelative ? 1 : 0;
-  });
+function hashTree(root: string, entrypoint: string): { hash: string; fileCount: number; entrypointHash?: string } {
+  const files = listFiles(root).map((file) => ({ file, name: relativePath(root, file) }))
+    .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
   const digest = createHash("sha256");
-  for (const file of files) {
-    digest.update(`${relativePath(root, file)}\0${hashFile(file)}\n`, "utf8");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let entrypointHash: string | undefined;
+  for (const { file, name } of files) {
+    const hash = hashFile(file, buffer);
+    digest.update(`${name}\0${hash}\n`, "utf8");
+    if (process.platform === "win32" ? file.toLowerCase() === entrypoint.toLowerCase() : file === entrypoint) entrypointHash = hash;
   }
-  return { hash: digest.digest("hex"), fileCount: files.length };
+  return { hash: digest.digest("hex"), fileCount: files.length, entrypointHash };
 }
 
 /** 计算 file 相对 root 的 POSIX 风格路径（统一 / 分隔）；file 不在 root 下时返回其绝对路径。 */
@@ -331,14 +348,7 @@ export function validateRuntimeManifest(value: unknown, runtimeRoot: string): Do
     const entryHashValid = entryHash !== undefined;
     if (release && !entryHashValid) add(`manifest.component.${component.id}.hash`, "FAIL", "Release component must declare a valid entrypoint SHA-256");
     else if (component.sha256 !== undefined && !entryHashValid) add(`manifest.component.${component.id}.hash`, "FAIL", "Component entrypoint SHA-256 is invalid");
-    if (entryHashValid) {
-      try {
-        const actual = hashFile(entrypoint);
-        if (actual.toLowerCase() !== entryHash.toLowerCase()) add(`manifest.component.${component.id}.hash`, "FAIL", "Component entrypoint hash mismatch", { path: entrypoint, expected: entryHash, actual });
-      } catch (error) {
-        add(`manifest.component.${component.id}.hash`, "FAIL", "Unable to hash component entrypoint", { path: entrypoint, cause: String(error) });
-      }
-    }
+    let treeEntrypointHash: string | undefined;
     // 段落 5b：整树哈希与文件数。treeSha256 覆盖组件目录内全部文件（见 hashTree），
     // fileCount 交叉验证，防止在树中增删文件而不被发现。
     const treeHashValid = typeof component.treeSha256 === "string" && /^[a-f0-9]{64}$/i.test(component.treeSha256);
@@ -350,11 +360,21 @@ export function validateRuntimeManifest(value: unknown, runtimeRoot: string): Do
     }
     if (componentRootExists && (treeHashValid || fileCountValid)) {
       try {
-        const tree = hashTree(componentRoot);
+        const tree = hashTree(componentRoot, entrypoint);
+        treeEntrypointHash = tree.entrypointHash;
         if (treeHashValid && tree.hash.toLowerCase() !== component.treeSha256!.toLowerCase()) add(`manifest.component.${component.id}.tree-hash`, "FAIL", "Component tree hash mismatch", { expected: component.treeSha256, actual: tree.hash });
         if (fileCountValid && tree.fileCount !== component.fileCount) add(`manifest.component.${component.id}.file-count`, "FAIL", "Component file count mismatch", { expected: component.fileCount, actual: tree.fileCount });
       } catch (error) {
         add(`manifest.component.${component.id}.tree-hash`, "FAIL", "Unable to hash component tree", { path: componentRoot, cause: String(error) });
+      }
+    }
+    if (entryHashValid) {
+      try {
+        // The same read contributes to both comparisons; no cross-validation cache.
+        const actual = treeEntrypointHash ?? hashFile(entrypoint);
+        if (actual.toLowerCase() !== entryHash.toLowerCase()) add(`manifest.component.${component.id}.hash`, "FAIL", "Component entrypoint hash mismatch", { path: entrypoint, expected: entryHash, actual });
+      } catch (error) {
+        add(`manifest.component.${component.id}.hash`, "FAIL", "Unable to hash component entrypoint", { path: entrypoint, cause: String(error) });
       }
     }
   }
@@ -598,7 +618,7 @@ export class RuntimeManager {
       const manifest: RuntimeManifest = parsedManifest ?? {
         manifestVersion: 1,
         runtimeId,
-        runtimeSemver: config.runtimeSource === "development" ? "0.1.0-dev" : "0.0.0-invalid",
+        runtimeSemver: config.runtimeSource === "development" ? "0.1.1-dev" : "0.0.0-invalid",
         mode: config.runtimeSource === "development" ? "development" : "release",
         required: [],
         notes: "Fallback manifest used for runtime recovery diagnostics",

@@ -1,9 +1,11 @@
 /** Durable, bounded background jobs. HTTP request lifetimes never own these executions. */
 import { createHash, randomUUID } from "node:crypto";
-import { constants, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { constants, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { TextDecoder } from "node:util";
+import { JobLogWriter, jobLines } from "./job-storage.js";
+import { FileFingerprinter, FingerprintScan } from "./file-fingerprints.js";
 import { PosixLoomError, asPosixLoomError } from "./errors.js";
 import { acquireFileLock } from "./file-lock.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
@@ -89,6 +91,11 @@ export interface JobRecord {
 }
 export interface JobCheckpoint { cwd: string; exportedEnv: Record<string, string>; snapshotId: string; workspace: string; inputs: Record<string, string>; capturedAt: string }
 export interface JobQuery { sessionId?: string; taskId?: string; q?: string; status?: string; from?: string; to?: string; cursor?: string; limit?: number }
+export interface JobSummary extends Pick<JobRecord, "jobId" | "sessionId" | "label" | "status" | "createdAt" | "updatedAt" | "completedAt" | "taskId" | "truncated" | "logBytes"> {
+  stepCount: number;
+  completedStepCount: number;
+  hasCommand: boolean;
+}
 export interface ResumeOptions { sessionId?: string; acceptChanges?: boolean }
 export interface SubmitJobOptions {
   sessionId: string;
@@ -134,8 +141,11 @@ interface StoredJob {
   interactive?: InteractiveProcessController;
   done?: Promise<JobRecord>;
   logHash: ReturnType<typeof createHash>;
-  /** A failed tail rollback must complete before another log record is appended. */
-  logRepair?: { error: unknown };
+  writer?: JobLogWriter;
+  logLane?: Promise<void>;
+  pendingLogBytes?: number;
+  revision: number;
+  listeners: Set<() => void>;
   /** Sparse byte offsets keep reconnect reads independent of prior log volume. */
   logOffsets: Map<number, number>;
 }
@@ -143,7 +153,7 @@ const DEFAULTS = { maxJobs: 256, maxActiveJobs: 32, maxLogBytes: 64 * 1024 * 102
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_PAGE_BYTES = 1024 * 1024;
-const MAX_LINE_BYTES = 128 * 1024;
+const MAX_PENDING_LOG_BYTES = 2 * 1024 * 1024;
 const activeStores = new Set<string>();
 const terminal = (status: JobStatus) => status !== "queued" && status !== "running";
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -179,30 +189,6 @@ function secureFile(path: string, flags = constants.O_RDONLY): number {
     return fd;
   } catch (error) { closeSync(fd); throw error; }
 }
-/** Bounded NDJSON scan; incomplete trailing records are ignored for crash recovery. */
-function* lines(path: string, length: number, start = 0): Generator<{ line: string; end: number }> {
-  const fd = secureFile(path);
-  try {
-    let offset = start, remainder = Buffer.alloc(0), consumed = start;
-    const chunk = Buffer.alloc(64 * 1024);
-    while (offset < length) {
-      const bytes = readSync(fd, chunk, 0, Math.min(chunk.length, length - offset), offset);
-      if (!bytes) break;
-      offset += bytes;
-      remainder = Buffer.concat([remainder, chunk.subarray(0, bytes)]);
-      let index: number;
-      while ((index = remainder.indexOf(10)) !== -1) {
-        if (index > MAX_LINE_BYTES) fail("JOB_STORE_CORRUPT", "Job log record exceeds its size limit");
-        const line = remainder.subarray(0, index).toString("utf8");
-        consumed += index + 1;
-        remainder = remainder.subarray(index + 1);
-        yield { line, end: consumed };
-      }
-      if (remainder.length > MAX_LINE_BYTES) fail("JOB_STORE_CORRUPT", "Job log record exceeds its size limit");
-    }
-  } finally { closeSync(fd); }
-}
-
 export class JobManager {
   readonly directory: string;
   readonly options: typeof DEFAULTS;
@@ -215,6 +201,9 @@ export class JobManager {
   private timer?: ReturnType<typeof setInterval>;
   private readonly policy: PolicyGate;
   private readonly secretProvider: SecretProvider;
+  private readonly fingerprinter = new FileFingerprinter();
+  private readonly ioMetrics = { appends: 0, writeMs: 0, maxWriteMs: 0, maxPendingBytes: 0, restoreMs: 0 };
+  storageMetrics(): Readonly<typeof this.ioMetrics> { return { ...this.ioMetrics }; }
 
   private constructor(private readonly service: PosixLoomService, options: JobManagerOptions) {
     const configured = (service.runtime.config.runtime as typeof service.runtime.config.runtime & { jobs?: JobManagerOptions }).jobs;
@@ -237,7 +226,9 @@ export class JobManager {
     const manager = new JobManager(service, options);
     manager.acquireLock();
     try {
-      manager.restore();
+      const started = performance.now();
+      await manager.restore();
+      manager.ioMetrics.restoreMs = performance.now() - started;
       manager.prune();
       if (manager.totalBytes > manager.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Existing job storage exceeds the configured quota");
       manager.timer = setInterval(() => {
@@ -281,7 +272,7 @@ export class JobManager {
   }
   private ensureOpen(): void { if (this.closed) fail("JOB_MANAGER_CLOSED", "Job manager is closed"); }
 
-  private restore(): void {
+  private async restore(): Promise<void> {
     for (const entry of readdirSync(this.directory, { withFileTypes: true })) {
       if (!UUID.test(entry.name)) continue;
       const directory = this.jobDirectory(entry.name);
@@ -290,11 +281,12 @@ export class JobManager {
       const metadata = join(directory, "record.json");
       if (!existsSync(metadata)) { this.removeDirectory(directory); continue; }
       const fd = secureFile(metadata);
-      let record: JobRecord, metadataBytes: number;
+      let record: JobRecord, metadataBytes: number, originalMetadata: string;
       try {
         metadataBytes = fstatSync(fd).size;
         if (metadataBytes > MAX_METADATA_BYTES) fail("JOB_STORE_CORRUPT", "Job metadata exceeds its size limit");
-        record = JSON.parse(readFileSync(fd, "utf8"));
+        originalMetadata = readFileSync(fd, "utf8");
+        record = JSON.parse(originalMetadata);
       } finally { closeSync(fd); }
       if (!isRecord(record) || record.jobId !== entry.name || !Array.isArray(record.steps) || record.steps.length > 128 || !Array.isArray(record.artifacts)
         || !["queued", "running", "completed", "failed", "cancelled", "interrupted"].includes(record.status)
@@ -306,10 +298,10 @@ export class JobManager {
       let validBytes = 0, sequence = 0;
       const hash = createHash("sha256");
       const offsets = new Map<number, number>();
-      for (const item of lines(output, logSize)) {
+      for await (const item of jobLines(output, logSize)) {
         let event: JobEvent;
         try { event = JSON.parse(item.line); } catch { break; }
-        if (event.sequence !== sequence) break;
+        if (!isRecord(event) || event.sequence !== sequence) break;
         if (sequence % 64 === 0) offsets.set(sequence, validBytes);
         hash.update(`${item.line}\n`);
         sequence++;
@@ -345,7 +337,7 @@ export class JobManager {
         if (!file.endsWith(".tmp") || !lstatSync(target).isFile()) fail("JOB_STORE_CORRUPT", "Unknown file in job storage");
         unlinkSync(target);
       }
-      const job: StoredJob = { record, metadataBytes, reserve: 0, diskBytes, logHash: hash, logOffsets: offsets };
+      const job: StoredJob = { record, metadataBytes, reserve: 0, diskBytes, logHash: hash, logOffsets: offsets, revision: 0, listeners: new Set() };
       this.jobs.set(record.jobId, job);
       this.totalBytes += diskBytes;
       if (!terminal(record.status)) {
@@ -355,12 +347,12 @@ export class JobManager {
         for (const step of record.steps) { if (step.status === "running") step.status = "interrupted"; else if (step.status === "pending") step.status = "skipped"; }
       }
       this.outputArtifact(job);
-      this.persist(job);
+      if (JSON.stringify(job.record) !== originalMetadata) this.persist(job);
     }
   }
 
-  private persist(job: StoredJob, plannedReclamation = 0): void {
-    const bytes = Buffer.from(JSON.stringify(job.record));
+  private persist(job: StoredJob, plannedReclamation = 0, record = job.record): void {
+    const bytes = Buffer.from(JSON.stringify(record));
     if (bytes.length > MAX_METADATA_BYTES) fail("JOB_STORAGE_FULL", "Job metadata exceeds its limit");
     const delta = bytes.length - job.metadataBytes;
     const reservationUsed = Math.min(job.reserve, Math.max(0, delta));
@@ -376,7 +368,19 @@ export class JobManager {
     this.totalBytes += delta - reservationUsed;
   }
 
-  private append(job: StoredJob, event: Omit<JobEvent, "sequence" | "time">, final = false): void {
+  private async append(job: StoredJob, event: Omit<JobEvent, "sequence" | "time">, final = false): Promise<void> {
+    const pending = Buffer.byteLength(JSON.stringify(event)) + 128;
+    if ((job.pendingLogBytes ?? 0) + pending > MAX_PENDING_LOG_BYTES) fail("JOB_LOG_QUEUE_FULL", "Job log write queue exceeds 2 MiB");
+    job.pendingLogBytes = (job.pendingLogBytes ?? 0) + pending;
+    this.ioMetrics.maxPendingBytes = Math.max(this.ioMetrics.maxPendingBytes, job.pendingLogBytes);
+    const previous = job.logLane;
+    let release!: () => void;
+    job.logLane = new Promise<void>((done) => { release = done; });
+    await previous;
+    try { await this.appendCommitted(job, event, final); }
+    finally { job.pendingLogBytes -= pending; release(); }
+  }
+  private async appendCommitted(job: StoredJob, event: Omit<JobEvent, "sequence" | "time">, final: boolean): Promise<void> {
     const item: JobEvent = { ...event, sequence: job.record.nextSequence, time: now() };
     const bytes = Buffer.from(`${JSON.stringify(item)}\n`);
     const tail = final ? 0 : Math.min(2048, Math.floor(this.options.maxLogBytes / 4));
@@ -389,40 +393,35 @@ export class JobManager {
       job.record.truncated = true;
       fail("JOB_STORAGE_FULL", "Job output reached the total storage quota");
     }
-    // Windows append-only handles cannot truncate. The exclusive store owner
-    // serializes these synchronous writes at the committed end of the log.
-    const fd = secureFile(join(this.jobDirectory(job.record.jobId), "output.ndjson"), constants.O_RDWR);
-    let failed = false;
+    // Reserve globally before yielding to disk I/O; concurrent jobs cannot spend it.
+    this.totalBytes += bytes.length - reservationUsed;
+    job.reserve -= reservationUsed;
+    job.writer ??= new JobLogWriter(join(this.jobDirectory(job.record.jobId), "output.ndjson"));
+    const started = performance.now();
     try {
-      if (job.logRepair) {
-        const repair = job.logRepair;
-        try { ftruncateSync(fd, job.record.logBytes); job.logRepair = undefined; }
-        catch { throw repair.error; }
-      }
-      let offset = 0;
-      while (offset < bytes.length) {
-        const written = writeSync(fd, bytes, offset, bytes.length - offset, job.record.logBytes + offset);
-        if (written <= 0) fail("JOB_LOG_WRITE_FAILED", "Job log write made no progress");
-        offset += written;
-      }
+      await job.writer.write(bytes, job.record.logBytes);
     } catch (error) {
-      failed = true;
-      // The hash, sequence and quota still describe this committed prefix only.
-      try { ftruncateSync(fd, job.record.logBytes); job.logRepair = undefined; }
-      catch { job.logRepair ??= { error }; }
+      this.totalBytes -= bytes.length - reservationUsed;
+      job.reserve += reservationUsed;
       throw error;
-    } finally {
-      try { closeSync(fd); } catch (error) {
-        if (!failed) { job.logRepair = { error }; throw error; }
-      }
-    }
+    } finally { const elapsed = performance.now() - started; this.ioMetrics.writeMs += elapsed; this.ioMetrics.maxWriteMs = Math.max(this.ioMetrics.maxWriteMs, elapsed); }
+    this.ioMetrics.appends++;
     job.logHash.update(bytes);
     if (job.record.nextSequence % 64 === 0) job.logOffsets.set(job.record.nextSequence, job.record.logBytes);
     job.record.nextSequence++;
     job.record.logBytes += bytes.length;
     job.diskBytes += bytes.length;
-    job.reserve -= reservationUsed;
-    this.totalBytes += bytes.length - reservationUsed;
+    this.notify(job);
+  }
+
+  private notify(job: StoredJob): void { job.revision++; for (const listener of [...job.listeners]) listener(); }
+  private changed(job: StoredJob, revision: number, signal: AbortSignal, timeoutMs: number): Promise<void> {
+    return new Promise((done) => {
+      const finish = (): void => { clearTimeout(timer); job.listeners.delete(finish); signal.removeEventListener("abort", finish); done(); };
+      const timer = setTimeout(finish, Math.max(1, timeoutMs));
+      job.listeners.add(finish); signal.addEventListener("abort", finish, { once: true });
+      if (signal.aborted || this.closed || job.revision !== revision) finish();
+    });
   }
 
   private validateArtifactPath(path: string, existing: boolean): string {
@@ -509,7 +508,7 @@ export class JobManager {
     const reserve = 4096 + (workflow.reports?.length ?? 0) * 64 * 1024 + steps.length * 2048 + steps.filter((step) => step.cache).length * 16384 + artifacts.reduce((bytes, path) => bytes + Buffer.byteLength(path) + 4096, 0);
     const reclaimedBytes = evictions.reduce((bytes, job) => bytes + job.diskBytes + job.reserve, 0);
     if (metadataBytes + reserve > MAX_METADATA_BYTES || this.totalBytes - reclaimedBytes + metadataBytes + reserve > this.options.maxTotalBytes) fail("JOB_STORAGE_FULL", "Insufficient space to retain this job and its final result");
-    const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map() };
+    const job: StoredJob = { record, metadataBytes: 0, reserve, diskBytes: 0, abort: new AbortController(), interactive: options.terminal ? new InteractiveProcessController() : undefined, logHash: createHash("sha256"), logOffsets: new Map(), revision: 0, listeners: new Set() };
     const directory = this.jobDirectory(record.jobId);
     this.totalBytes += reserve;
     try {
@@ -566,6 +565,27 @@ export class JobManager {
     }
     return result;
   }
+  async fingerprintFilesAsync(paths: string[], scan = new FingerprintScan(), signal?: AbortSignal): Promise<Record<string, string>> {
+    this.ensureOpen();
+    const result: Record<string, string> = Object.create(null);
+    let total = 0;
+    for (const path of paths) {
+      signal?.throwIfAborted();
+      const host = this.validateArtifactPath(path, false), key = process.platform === "win32" ? host.toLowerCase() : host;
+      let pending = scan.files.get(key);
+      if (!pending) {
+        pending = this.fingerprinter.hash(host, signal).then((value) => { scan.bytesRead += value.size; scan.fileReads++; return value; });
+        scan.files.set(key, pending);
+      }
+      const value = await pending;
+      signal?.throwIfAborted();
+      this.ensureOpen(); this.validateArtifactPath(path, false);
+      if ((total += value.size) > 128 * 1024 * 1024) fail("WORKFLOW_INPUT_LIMIT", "Declared input/output files exceed 128 MiB");
+      result[path] = value.hash;
+      scan.paths.add(path);
+    }
+    return result;
+  }
   private checkpoint(sessionId: string, workflow: WorkflowOptions): JobCheckpoint {
     const state = this.service.sessionSnapshot(sessionId);
     const env: Record<string, string> = Object.create(null);
@@ -592,7 +612,7 @@ export class JobManager {
       if (hit) {
         step.cacheKey = key; step.cacheOutputs = outputs; step.cacheHit = hit.record.jobId;
         step.status = "completed"; step.completedAt = now(); step.attempts = 0;
-        this.append(job, { type: "step", stepId: step.id, status: "cached" });
+        await this.append(job, { type: "step", stepId: step.id, status: "cached" });
         this.persist(job); return;
       }
     }
@@ -600,12 +620,12 @@ export class JobManager {
     for (let attempt = 1; attempt <= maxAttempts && !signal.aborted; attempt++) {
       step.status = "running"; step.attempts = attempt; step.error = undefined;
       record.updatedAt = now();
-      this.append(job, { type: "step", stepId: step.id, status: "running", attempt }); this.persist(job);
+      await this.append(job, { type: "step", stepId: step.id, status: "running", attempt }); this.persist(job);
       let secrets: string[] = [];
-      const output = (stream: "stdout" | "stderr", data: Buffer): void => {
+      const output = async (stream: "stdout" | "stderr", data: Buffer): Promise<void> => {
         if (record.error) return;
         try {
-          for (let offset = 0; offset < data.length; offset += 64 * 1024) this.append(job, { type: "output", stepId: step.id, stream, dataBase64: data.subarray(offset, offset + 64 * 1024).toString("base64") });
+          for (let offset = 0; offset < data.length; offset += 64 * 1024) await this.append(job, { type: "output", stepId: step.id, stream, dataBase64: data.subarray(offset, offset + 64 * 1024).toString("base64") });
         } catch (error) { record.error = jobError(error); record.truncated = true; job.abort!.abort(); }
       };
       let redactors: Record<"stdout" | "stderr", SecretRedactor> | undefined;
@@ -633,7 +653,7 @@ export class JobManager {
         step.error = { code: parsed.code, message: redactBytes(Buffer.from(parsed.message), secrets).toString("utf8") };
         step.status = "failed";
       } finally {
-        if (redactors) for (const stream of ["stdout", "stderr"] as const) output(stream, redactors[stream].finish());
+        if (redactors) for (const stream of ["stdout", "stderr"] as const) await output(stream, redactors[stream].finish());
       }
       step.completedAt = record.updatedAt = now();
       if (step.status === "completed") {
@@ -644,10 +664,10 @@ export class JobManager {
         }
         record.checkpoint = this.checkpoint(record.sessionId, record.workflow ?? {});
       }
-      this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, outcome: step.outcome, error: step.error }, true); this.persist(job);
+      await this.append(job, { type: "step", stepId: step.id, status: step.status, attempt, outcome: step.outcome, error: step.error }, true); this.persist(job);
       if (step.status === "completed" || signal.aborted) return;
       if (attempt < maxAttempts) {
-        this.append(job, { type: "step", stepId: step.id, status: "retrying", attempt }); this.persist(job);
+        await this.append(job, { type: "step", stepId: step.id, status: "retrying", attempt }); this.persist(job);
         await delay(Math.min(step.retry?.maxBackoffMs ?? 30000, (step.retry?.backoffMs ?? 250) * 2 ** (attempt - 1)), undefined, { signal }).catch((error) => { if (error.name !== "AbortError") throw error; });
       }
     }
@@ -671,7 +691,7 @@ export class JobManager {
           pending.delete(step.id);
           if (!run) {
             step.status = "skipped"; step.completedAt = now();
-            this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true); this.persist(job); continue;
+            await this.append(job, { type: "step", stepId: step.id, status: "skipped" }, true); this.persist(job); continue;
           }
           const execution = this.executeStep(job, step, clientId).catch((error) => { fatal ??= error; job.abort!.abort(); }).finally(() => active.delete(step.id));
           active.set(step.id, execution);
@@ -701,22 +721,23 @@ export class JobManager {
   }
   private async run(job: StoredJob, clientId?: string): Promise<JobRecord> {
     const record = job.record;
+    let status = record.status;
     let executionFailed = false;
     try {
-      if (job.abort!.signal.aborted) record.status = "cancelled";
+      if (job.abort!.signal.aborted) status = "cancelled";
       else {
-        record.status = "running";
+        status = record.status = "running";
         record.updatedAt = now();
-        this.append(job, { type: "started", status: "running" });
+        await this.append(job, { type: "started", status: "running" });
         this.persist(job);
         await this.schedule(job, clientId);
         executionFailed = record.steps.some((step) => step.status === "failed" || step.status === "interrupted");
         const infrastructure = record.steps.find((step) => step.error && step.error.code !== "JOB_STEP_FAILED" && step.status === "failed");
         record.error ??= infrastructure?.error;
-        if (job.abort!.signal.aborted) record.status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled";
-        if (record.status === "running") {
+        if (job.abort!.signal.aborted) status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled";
+        if (status === "running") {
           for (const path of record.artifactPaths) {
-            if (job.abort!.signal.aborted) { record.status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled"; break; }
+            if (job.abort!.signal.aborted) { status = record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled"; break; }
             try { await this.captureArtifact(job, path); }
             catch (error) {
               if (!executionFailed || job.abort!.signal.aborted) throw error;
@@ -725,25 +746,33 @@ export class JobManager {
             }
           }
           await this.collectReports(job);
-          if (record.status === "running") record.status = job.abort!.signal.aborted ? (record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled") : executionFailed ? "failed" : "completed";
+          if (status === "running") status = job.abort!.signal.aborted ? (record.error && record.error.code !== "JOB_CANCELLED" ? "failed" : "cancelled") : executionFailed ? "failed" : "completed";
         }
       }
-    } catch (error) { record.error = jobError(error); record.status = record.error.code === "JOB_CANCELLED" ? "cancelled" : "failed"; }
+    } catch (error) { record.error = jobError(error); status = record.error.code === "JOB_CANCELLED" ? "cancelled" : "failed"; }
     finally {
       for (const step of record.steps) {
         if (step.status === "pending") step.status = "skipped";
-        else if (step.status === "running") { step.status = record.status === "cancelled" ? "cancelled" : "failed"; step.error = record.error; step.completedAt = now(); }
+        else if (step.status === "running") { step.status = status === "cancelled" ? "cancelled" : "failed"; step.error = record.error; step.completedAt = now(); }
       }
+      // Polling clients must not observe completion before the final log is readable.
       record.completedAt = record.updatedAt = now();
-      try { this.append(job, { type: "completed", status: record.status, error: record.error }, true); }
-      catch (error) { record.error ??= jobError(error); record.truncated = true; record.status = "failed"; }
+      // Observe handle-close failures before publishing the one terminal event.
+      try { await job.writer?.close(); }
+      catch (error) { record.error ??= jobError(error); record.truncated = true; status = "failed"; }
+      try { await this.append(job, { type: "completed", status, error: record.error }, true); }
+      catch (error) { record.error ??= jobError(error); record.truncated = true; status = "failed"; }
+      try { await job.writer?.close(); }
+      catch (error) { record.error ??= jobError(error); status = "failed"; }
       this.outputArtifact(job);
-      try { this.persist(job); }
-      catch (error) { record.error = jobError(error); record.status = "failed"; }
+      try { this.persist(job, 0, { ...record, status }); }
+      catch (error) { record.error = jobError(error); status = "failed"; }
+      record.status = status;
       this.totalBytes -= job.reserve;
       job.reserve = 0;
       job.interactive?.terminate();
       job.abort = undefined;
+      this.notify(job);
     }
     return clone(record);
   }
@@ -778,7 +807,11 @@ export class JobManager {
           if (!bytes) fail("JOB_ARTIFACT_CHANGED", "Artifact was shortened while being captured");
           hash.update(buffer.subarray(0, bytes));
           let written = 0;
-          while (written < bytes) written += (await destinationHandle.write(buffer, written, bytes - written, offset + written)).bytesWritten;
+          while (written < bytes) {
+            const { bytesWritten } = await destinationHandle.write(buffer, written, bytes - written, offset + written);
+            if (bytesWritten <= 0) fail("JOB_ARTIFACT_WRITE_FAILED", "Artifact write made no progress");
+            written += bytesWritten;
+          }
           offset += bytes;
         }
         const after = fstatSync(sourceFd);
@@ -810,15 +843,23 @@ export class JobManager {
     let bytes = 0, nextSequence = after;
     const available = job.record.nextSequence;
     if (after >= available - 1) return { events, nextSequence, hasMore: false };
-    const start = job.logOffsets.get(Math.floor((after + 1) / 64) * 64) ?? 0;
-    for (const item of lines(join(this.jobDirectory(id), "output.ndjson"), job.record.logBytes, start)) {
-      const event = JSON.parse(item.line) as JobEvent;
+    const first = Math.floor((after + 1) / 64) * 64, start = job.logOffsets.get(first);
+    let expected = start === undefined ? 0 : first, limited = false;
+    for await (const item of jobLines(join(this.jobDirectory(id), "output.ndjson"), job.record.logBytes, start ?? 0)) {
+      let event: JobEvent;
+      try { event = JSON.parse(item.line); }
+      catch { fail("JOB_STORE_CORRUPT", "Job log contains an invalid record"); }
+      if (!isRecord(event) || event.sequence !== expected || expected >= available) fail("JOB_STORE_CORRUPT", "Job log sequence differs from its committed index");
+      expected++;
       if (event.sequence <= after) continue;
-      if (events.length >= limit || (events.length > 0 && bytes + Buffer.byteLength(item.line) > MAX_PAGE_BYTES)) break;
+      if (events.length >= limit || (events.length > 0 && bytes + Buffer.byteLength(item.line) > MAX_PAGE_BYTES)) { limited = true; break; }
       events.push(event);
       bytes += Buffer.byteLength(item.line);
       nextSequence = event.sequence;
     }
+    // An incomplete committed tail must fail instead of returning a nonadvancing
+    // page that would make searches and subscribers reread it indefinitely.
+    if (!limited && expected !== available) fail("JOB_STORE_CORRUPT", "Job log is missing committed records");
     return { events, nextSequence, hasMore: nextSequence + 1 < available };
   }
   async wait(id: string): Promise<JobRecord> { this.ensureOpen(); const job = this.require(id); return clone(job.done ? await job.done : job.record); }
@@ -864,6 +905,20 @@ export class JobManager {
     } catch (error) { if (!options.sessionId) this.service.sessions.close(sessionId); throw error; }
   }
   query(query: JobQuery = {}): { jobs: JobRecord[]; nextCursor?: string; total: number } {
+    const page = this.queryRecords(query);
+    return { ...page, jobs: page.jobs.map(clone) };
+  }
+  querySummaries(query: JobQuery = {}): { jobs: JobSummary[]; nextCursor?: string; total: number } {
+    const page = this.queryRecords(query);
+    return { ...page, jobs: page.jobs.map((record) => ({
+      jobId: record.jobId, sessionId: record.sessionId, label: record.label, status: record.status,
+      createdAt: record.createdAt, updatedAt: record.updatedAt, completedAt: record.completedAt,
+      taskId: record.taskId, truncated: record.truncated, logBytes: record.logBytes,
+      stepCount: record.steps.length, completedStepCount: record.steps.filter((step) => step.status === "completed").length,
+      hasCommand: Boolean(record.steps[0]?.input),
+    })) };
+  }
+  private queryRecords(query: JobQuery): { jobs: JobRecord[]; nextCursor?: string; total: number } {
     const limit = query.limit ?? 50;
     safeInteger(limit, 1, 200, "limit");
     if (query.q !== undefined && (typeof query.q !== "string" || query.q.length > 256)) fail("JOB_QUERY_INVALID", "Search text exceeds 256 characters");
@@ -885,7 +940,7 @@ export class JobManager {
       start = matches.findIndex((job) => job.createdAt < decoded.slice(0, separator) || (job.createdAt === decoded.slice(0, separator) && job.jobId < decoded.slice(separator + 1)));
       if (start < 0) start = matches.length;
     }
-    const jobs = matches.slice(start, start + limit).map(clone), last = jobs.at(-1);
+    const jobs = matches.slice(start, start + limit), last = jobs.at(-1);
     return { jobs, total: matches.length, ...(last && start + jobs.length < matches.length ? { nextCursor: Buffer.from(last.createdAt + "|" + last.jobId).toString("base64url") } : {}) };
   }
   async searchOutput(id: string, q: string, options: { after?: number; limit?: number; stepId?: string; stream?: string } = {}): Promise<{ matches: Array<{ sequence: number; stepId?: string; stream?: string; snippet: string }>; nextSequence: number; hasMore: boolean }> {
@@ -929,10 +984,22 @@ export class JobManager {
     }));
   }
   clearCache(): number {
+    this.ensureOpen();
     let count = 0;
-    for (const job of this.jobs.values()) if (terminal(job.record.status)) {
-      for (const step of job.record.steps) if (step.cacheKey) { delete step.cacheKey; delete step.cacheOutputs; count++; }
-      this.persist(job);
+    for (const job of this.jobs.values()) if (terminal(job.record.status) && !job.abort) {
+      const cached = job.record.steps.filter((step) => step.cacheKey);
+      if (!cached.length) continue;
+      const steps = job.record.steps.map((step) => {
+        if (!step.cacheKey) return step;
+        const cleared = { ...step };
+        delete cleared.cacheKey; delete cleared.cacheOutputs;
+        return cleared;
+      });
+      // Publish only index changes that reached disk. A failed cache write
+      // leaves this job's committed index available for a later retry.
+      this.persist(job, 0, { ...job.record, steps });
+      job.record.steps = steps;
+      count += cached.length;
     }
     return count;
   }
@@ -943,15 +1010,16 @@ export class JobManager {
     let cursor = after;
     let lastKeepalive = Date.now();
     while (!signal.aborted) {
+      const job = this.require(id), revision = job.revision;
       const page = await this.events(id, cursor, 256);
       for (const event of page.events) { if (signal.aborted) return; cursor = event.sequence; await onEvent(event); }
-      const current = this.require(id).record;
-      if (!page.hasMore && terminal(current.status)) return;
+      const current = this.require(id);
+      if (cursor + 1 >= current.record.nextSequence && terminal(current.record.status) && !current.abort) return;
       if (!page.events.length && Date.now() - lastKeepalive >= 15_000) {
         await onEvent({ sequence: cursor, time: now(), type: "keepalive" });
         lastKeepalive = Date.now();
       }
-      if (!page.events.length) await delay(150, undefined, { signal }).catch((error) => { if (error.name !== "AbortError") throw error; });
+      if (!page.hasMore) await this.changed(job, revision, signal, 15_000 - (Date.now() - lastKeepalive));
     }
   }
   async cancel(id: string): Promise<JobRecord> {
@@ -1055,6 +1123,7 @@ export class JobManager {
     this.removeDirectory(this.jobDirectory(job.record.jobId));
     this.jobs.delete(job.record.jobId);
     this.totalBytes -= job.diskBytes + job.reserve;
+    this.notify(job);
   }
   private prune(): void {
     for (const job of this.jobs.values()) if (terminal(job.record.status) && !job.abort && Date.now() - Date.parse(job.record.updatedAt) >= this.options.retentionMs) this.remove(job);
@@ -1070,8 +1139,8 @@ export class JobManager {
     this.closed = true;
     clearInterval(this.timer);
     this.closing = (async () => {
-      for (const job of this.jobs.values()) job.abort?.abort();
-      try { await Promise.allSettled([...this.jobs.values()].map((job) => job.done)); }
+      for (const job of this.jobs.values()) { job.abort?.abort(); this.notify(job); }
+      try { await Promise.all([this.fingerprinter.close(), Promise.allSettled([...this.jobs.values()].map((job) => job.done))]); }
       finally { this.releaseLock(); }
     })();
     return this.closing;

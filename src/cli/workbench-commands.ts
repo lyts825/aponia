@@ -7,9 +7,10 @@ import { parseTaskDefinition, ProjectTaskStore, resolveTaskDefinition } from "..
 import { PosixLoomService } from "../core/service.js";
 import { diagnosticReport } from "../core/diagnostics.js";
 import type { RuntimeManager } from "../core/runtime.js";
+import { forwardEventStream } from "./event-stream.js";
+import { writeOutput } from "./output.js";
 
 function json(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item, 2); }
-function compactJson(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item); }
 const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use secret keygen|list|set|delete [reference] [--request secret-value-file]; trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]; report [--taskId id]; cache clear; task list|show|run <id> [--param name=value] [--json]; job list|show|events|stream|recovery|resume|search|reports|cancel|delete|preview|diff|submit [id] [--request file] [--artifact id] [--against job-id] [--q text] [--status status] [--from ISO-date] [--to ISO-date] [--taskId id] [--cursor token] [--limit n] [--accept-changes] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
 
 class RemoteRequestError extends PosixLoomError {
@@ -75,7 +76,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
   const emit = async (value: unknown): Promise<void> => {
     const text = json(value) + "\n";
     if (output) await writeFile(output, text, { encoding: "utf8", flag: "wx" });
-    else process.stdout.write(text);
+    else await writeOutput(process.stdout, text, runtime.config.runtime.process.outputDrainTimeoutMs);
   };
   if (group === "secret" && action === "keygen") { await emit({ key: randomBytes(32).toString("base64") }); return; }
   if (group === "task") {
@@ -94,23 +95,34 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     const createdSession = service.createSession();
     let activeId: string | undefined;
     let cursor = -1;
-    let polling = false;
-    const poll = async (): Promise<void> => {
-      if (polling || !activeId || asJson) return;
-      polling = true;
-      try {
+    let polling: Promise<void> | undefined;
+    let pollFailure: Error | undefined;
+    const poll = (): Promise<void> => {
+      if (pollFailure) return Promise.reject(pollFailure);
+      if (polling) return polling;
+      if (!activeId || asJson) return Promise.resolve();
+      const id = activeId;
+      const pending = (async () => {
         let more = true;
         while (more) {
-          const page = await jobs.events(activeId, cursor, 256);
+          const page = await jobs.events(id, cursor, 256);
           for (const event of page.events) {
             if (event.type === "output") {
               const stream = event.stream === "stderr" ? process.stderr : process.stdout;
-              stream.write(Buffer.from(event.dataBase64 as string, "base64"));
+              await writeOutput(stream, Buffer.from(event.dataBase64 as string, "base64"), runtime.config.runtime.process.outputDrainTimeoutMs);
             }
+            cursor = event.sequence;
           }
           cursor = page.nextSequence; more = page.hasMore;
         }
-      } finally { polling = false; }
+      })();
+      polling = pending;
+      void pending.then(() => { polling = undefined; }, (error) => {
+        polling = undefined;
+        pollFailure = error instanceof Error ? error : new Error(String(error));
+        cancel();
+      });
+      return pending;
     };
     const cancel = (): void => { if (activeId) void jobs.cancel(activeId).catch(() => undefined); };
     process.once("SIGINT", cancel);
@@ -118,14 +130,14 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     try {
       const job = await jobs.submit({ sessionId: createdSession, ...resolved });
       activeId = job.jobId;
-      timer = setInterval(() => { void poll().catch(() => undefined); }, 100);
+      if (!asJson) timer = setInterval(() => { void poll().catch(() => undefined); }, 100);
       const result = await jobs.wait(job.jobId);
       clearInterval(timer);
       // Join an in-progress read before the final drain.
-      while (polling) await new Promise((resolve) => setTimeout(resolve, 10));
+      await polling;
       await poll();
       if (asJson) await emit({ job: result });
-      else process.stderr.write(`\nJob ${result.jobId}: ${result.status}\n`);
+      else await writeOutput(process.stderr, `\nJob ${result.jobId}: ${result.status}\n`, runtime.config.runtime.process.outputDrainTimeoutMs);
       if (result.status !== "completed") process.exitCode = result.status === "cancelled" ? 130 : 1;
     } finally {
       if (timer) clearInterval(timer);
@@ -159,25 +171,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
       throw new RemoteRequestError(result.error?.code ?? "HTTP_REQUEST_FAILED", result.error?.message ?? `HTTP ${response.status}`, response.status);
     }
     if (!response.body) throw new PosixLoomError("HTTP_STREAM_FAILED", "The server did not return an event stream");
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    try {
-      while (true) {
-        const chunk = await reader.read();
-        pending += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !chunk.done });
-        let newline = pending.indexOf("\n");
-        while (newline >= 0) {
-          const line = pending.slice(0, newline).trim();
-          pending = pending.slice(newline + 1);
-          if (line) process.stdout.write(`${compactJson(JSON.parse(line))}\n`);
-          newline = pending.indexOf("\n");
-        }
-        if (chunk.done) break;
-      }
-      const tail = pending.trim();
-      if (tail) process.stdout.write(`${compactJson(JSON.parse(tail))}\n`);
-    } finally { reader.releaseLock(); }
+    await forwardEventStream(response.body, process.stdout);
   };
   if (group === "diagnostics") { await emit((await api(`/diagnostics${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ""}`)).report); return; }
   if (group === "secret") {

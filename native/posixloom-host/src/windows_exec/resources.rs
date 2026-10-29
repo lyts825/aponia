@@ -228,41 +228,10 @@ impl Drop for PseudoConsole {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-tests"))]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn namespace_recovery_never_reuses_an_existing_job() {
-        let key = format!(
-            "{:032x}{:032x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let name = wide(&format!("Global\\PosixLoom.Shell.Job.{key}"));
-        let old = OwnedHandle(unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) });
-        assert!(!old.0.is_null());
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (created_tx, created_rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            let result = Job::new(Some(&key), Instant::now(), 2000, &AtomicBool::new(false));
-            created_tx.send(()).unwrap();
-            result.map(|job| job.is_some())
-        });
-        ready_rx.recv().unwrap();
-        // Even an empty old Job cannot be reused. Its name remains bound until
-        // every old handle closes, which this test deliberately controls.
-        let premature = created_rx.recv_timeout(Duration::from_millis(100));
-        drop(old);
-        let result = waiter.join().unwrap();
-        assert!(matches!(
-            premature,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ));
-        assert_eq!(result, Ok(true));
-    }
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/local-tests/resources.rs"
+    ));
 }

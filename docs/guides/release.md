@@ -95,8 +95,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\verify-defender.
 
 发布前还应手动运行 GitHub Actions 的 `release-defender-client-gate`，把同一个已
 暂存包的绝对路径及该包 `SHA256SUMS` 文件的 SHA-256 传给工作流。两台客户端
-必须匹配同一个摘要，随后执行完整清单校验、真实 corpus、从公开 EXE 启动的性能
-门禁和 Defender 扫描。它只在标记为 `posixloom-clean-win10-x64` 与
+必须匹配同一个摘要，随后执行完整清单校验、真实 corpus 和 Defender 扫描。
+性能脚本与预算保留在本地，发布前须另行测量候选包并保留报告；此工作流不执行性能门禁。
+它只在标记为 `posixloom-clean-win10-x64` 与
 `posixloom-clean-win11-x64` 的一次性自托管客户端上执行 Runtime corpus 和
 Defender 门禁，不接受不受信任的 pull request 触发。两个作业都通过后，才把对应
 字节投入分发；工作流日志和摘要保留各机扫描证据。

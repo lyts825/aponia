@@ -1,4 +1,4 @@
-import { bytesFromBase64, createTerminalView } from "./console-output.js";
+import { bytesFromBase64, createTerminalView, consumeNdjson } from "./console-output.js";
 import { activeJob, jobStatus, storageKey, readSessionState, rememberSession, taskParameters, textToBase64, JobEventCursor } from "./workbench.js";
 
 const byId = (id) => document.getElementById(id);
@@ -149,38 +149,35 @@ async function api(path, options = {}, connection = state, isCurrent = () => tru
 }
 
 async function streamJobEvents(id, after, isCurrent, consume) {
+  const connection = { apiBaseUrl: state.apiBaseUrl, token: state.token };
+  const isCurrentRequest = () => isCurrent() && state.apiBaseUrl === connection.apiBaseUrl && state.token === connection.token;
   const headers = new Headers({ accept: "application/x-ndjson" });
-  if (state.token) headers.set("authorization", `Bearer ${state.token}`);
+  if (connection.token) headers.set("authorization", `Bearer ${connection.token}`);
   const controller = new AbortController(); state.eventStream?.abort(); state.eventStream = controller;
-  const response = await fetch(`${state.apiBaseUrl}/api/v1/jobs/${encodeURIComponent(id)}/stream?after=${after}`, { headers, signal: controller.signal });
-  if (!response.ok) {
-    let payload = {};
-    try { payload = await response.json(); } catch { /* preserve status below */ }
-    throw new ApiError(payload.error?.code || `HTTP_${response.status}`, payload.error?.message || response.statusText, response.status, payload.error?.details || {});
-  }
-  if (!response.body) throw new ApiError("STREAM_UNAVAILABLE", "任务事件流不可用。");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!isCurrent()) { await reader.cancel(); return; }
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > 2 * 1024 * 1024) throw new ApiError("STREAM_TOO_LARGE", "事件流记录超过限制。");
-      let newline;
-      while ((newline = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
-        if (!line.trim() || !isCurrent()) continue;
-        const event = JSON.parse(line);
-        if (event.type === "keepalive" || event.status === "keepalive") continue;
-        await consume(event);
-      }
+    let response;
+    try {
+      response = await fetch(`${connection.apiBaseUrl}/api/v1/jobs/${encodeURIComponent(id)}/stream?after=${after}`, { headers, signal: controller.signal });
+    } catch (error) {
+      if (!controller.signal.aborted && isCurrentRequest()) setConnection("offline", "连接失败");
+      throw error;
     }
-    buffer += decoder.decode();
-    if (buffer.trim() && isCurrent()) await consume(JSON.parse(buffer));
-  } finally { reader.releaseLock(); }
+    if (!response.ok) {
+      let payload = {};
+      try { payload = await response.json(); } catch { /* preserve status below */ }
+      if (response.status === 401 && isCurrentRequest()) requestToken("令牌无效或已失效，请重新输入。");
+      throw new ApiError(payload.error?.code || `HTTP_${response.status}`, payload.error?.message || response.statusText, response.status, payload.error?.details || {});
+    }
+    if (!response.body) throw new ApiError("STREAM_UNAVAILABLE", "任务事件流不可用。");
+    if (!isCurrentRequest()) controller.abort();
+    await consumeNdjson(response.body, async (event) => {
+      if (!isCurrentRequest()) { controller.abort(); return; }
+      if (event.type !== "keepalive" && event.status !== "keepalive") await consume(event);
+    }, { maxFrameBytes: 1024 * 1024, signal: controller.signal });
+  } finally {
+    controller.abort();
+    if (state.eventStream === controller) state.eventStream = null;
+  }
 }
 
 function navigate(view) {
@@ -634,10 +631,13 @@ function renderJob(job) {
     preview.addEventListener("click", () => void previewArtifact(job.jobId, artifact).catch((error) => toast(errorText(error), "error")));
     row.append(download, preview);
     const previous = state.jobs.find((candidate) => candidate.jobId !== job.jobId && candidate.artifacts?.some((item) => item.name === artifact.name || (item.virtualPath && item.virtualPath === artifact.virtualPath)));
-    if (previous) {
+    if (previous || state.jobs.some((candidate) => candidate.jobId !== job.jobId && !candidate.artifacts)) {
       const diff = createElement("button", "text-button", "差异");
       diff.type = "button";
-      diff.addEventListener("click", () => void diffArtifact(job.jobId, artifact, previous.jobId).catch((error) => toast(errorText(error), "error")));
+      diff.addEventListener("click", () => {
+        diff.disabled = true;
+        void diffPreviousArtifact(job, artifact).catch((error) => toast(errorText(error), "error")).finally(() => { diff.disabled = false; });
+      });
       row.append(diff);
     }
     elements.jobArtifacts.append(row);
@@ -832,7 +832,8 @@ async function selectJob(id) {
   const version = state.followVersion;
   const sessionVersion = state.sessionVersion;
   const tokenAtStart = state.token;
-  const isCurrent = () => version === state.followVersion && sessionVersion === state.sessionVersion && state.token === tokenAtStart;
+  const apiBaseUrl = state.apiBaseUrl;
+  const isCurrent = () => version === state.followVersion && sessionVersion === state.sessionVersion && state.token === tokenAtStart && state.apiBaseUrl === apiBaseUrl;
   const payload = await api(`/api/v1/jobs/${encodeURIComponent(id)}`, {}, state, isCurrent);
   if (!isCurrent()) return;
   const job = payload.job;
@@ -881,6 +882,7 @@ async function selectJob(id) {
         cursor.finish(appendTerminal);
         terminal.flush();
         await loadJobs();
+        if (!isCurrent()) return;
         if (current.sessionId === state.sessionId) await refreshSession();
       }
     } catch (error) {
@@ -898,10 +900,17 @@ async function selectJob(id) {
       await streamJobEvents(id, cursor.sequence, isCurrent, async (event) => { await consumePage([event]); });
       if (!isCurrent()) return;
       const current = (await api(`/api/v1/jobs/${encodeURIComponent(id)}`, {}, state, isCurrent)).job;
+      if (!isCurrent()) return;
       renderJob(current);
       terminal.flush();
       if (activeJob(current)) state.pollTimer = setTimeout(() => void stream(), 0);
-      else { cursor.finish(appendTerminal); await loadJobs(); if (current.sessionId === state.sessionId) await refreshSession(); }
+      else {
+        cursor.finish(appendTerminal);
+        terminal.flush();
+        await loadJobs();
+        if (!isCurrent()) return;
+        if (current.sessionId === state.sessionId) await refreshSession();
+      }
     } catch (error) {
       if (!isCurrent()) return;
       elements.executionTime.textContent = error.status === 401 ? "等待授权" : "连接中断 · 正在续接";
@@ -927,6 +936,21 @@ function loadHistoryCommand(step, job) {
   toast("已载入历史命令，可编辑后执行。");
 }
 
+let historyLoadVersion = 0;
+async function loadHistoryJob(job) {
+  const version = ++historyLoadVersion;
+  if (job.steps) { loadHistoryCommand(job.steps[0], job); return; }
+  const connection = { apiBaseUrl: state.apiBaseUrl, token: state.token };
+  const session = state.sessionVersion, follow = state.followVersion;
+  const draft = () => JSON.stringify([state.mode, elements.commandInput.value, elements.cwdInput.value, elements.timeoutInput.value, elements.interactiveMode.checked, elements.artifactPaths.value]);
+  const original = draft();
+  const current = () => version === historyLoadVersion && session === state.sessionVersion && follow === state.followVersion && connection.apiBaseUrl === state.apiBaseUrl && connection.token === state.token && draft() === original;
+  try {
+    const payload = await api(`/api/v1/jobs/${encodeURIComponent(job.jobId)}`, {}, connection, current);
+    if (current()) loadHistoryCommand(payload.job.steps[0], payload.job);
+  } catch (error) { if (current()) throw error; }
+}
+
 let jobsRequestVersion = 0;
 async function loadJobs(append = false) {
   const version = ++jobsRequestVersion;
@@ -937,6 +961,7 @@ async function loadJobs(append = false) {
   let payload;
   try {
     const query = new URLSearchParams();
+    if (state.capabilities.includes("job-summary-v1")) query.set("view", "summary");
     if (!all && sessionId) query.set("sessionId", sessionId);
     if (state.capabilities.includes("job-search-v1")) {
       byId("historyFilters").hidden = false;
@@ -967,10 +992,10 @@ async function loadJobs(append = false) {
     const status = createElement("span", "job-status", jobStatus(job.status));
     status.dataset.status = job.status;
     row.append(copy, status);
-    if (jobInput(job)) {
+    if (job.hasCommand || jobInput(job)) {
       const load = createElement("button", "text-button", "载入");
       load.type = "button";
-      load.addEventListener("click", () => loadHistoryCommand(job.steps[0], job));
+      load.addEventListener("click", () => void loadHistoryJob(job).catch((error) => toast(errorText(error), "error")));
       row.append(load);
     }
     elements.jobList.append(row);
@@ -1011,8 +1036,29 @@ async function previewArtifact(jobId, artifact) {
   else appendTerminal(`二进制产物，Base64 预览：${String(payload.preview.dataBase64 || "").slice(0, 2048)}${payload.preview.truncated ? "…" : ""}\n`, "terminal-muted");
 }
 
-async function diffArtifact(jobId, artifact, againstJobId) {
-  const payload = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}/diff/${encodeURIComponent(artifact.artifactId)}?against=${encodeURIComponent(againstJobId)}`);
+async function diffPreviousArtifact(job, artifact) {
+  const connection = { apiBaseUrl: state.apiBaseUrl, token: state.token }, version = state.followVersion;
+  const current = () => version === state.followVersion && connection.apiBaseUrl === state.apiBaseUrl && connection.token === state.token;
+  try {
+    for (const candidate of [...state.jobs]) {
+      if (candidate.jobId === job.jobId) continue;
+      let details = candidate;
+      if (!candidate.artifacts) {
+        try { details = (await api(`/api/v1/jobs/${encodeURIComponent(candidate.jobId)}`, {}, connection, current)).job; }
+        catch (error) { if (error.status === 404) continue; throw error; }
+      }
+      if (!current()) return;
+      if (details.artifacts?.some((item) => item.name === artifact.name || (item.virtualPath && item.virtualPath === artifact.virtualPath))) {
+        await diffArtifact(job.jobId, artifact, details.jobId, connection, current); return;
+      }
+    }
+    if (current()) toast("当前历史中没有可比较的同名产物。");
+  } catch (error) { if (current()) throw error; }
+}
+
+async function diffArtifact(jobId, artifact, againstJobId, connection = state, current = () => true) {
+  const payload = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}/diff/${encodeURIComponent(artifact.artifactId)}?against=${encodeURIComponent(againstJobId)}`, {}, connection, current);
+  if (!current()) return;
   clearTerminal();
   appendTerminal(`[产物差异] ${artifact.name}\n`, "system");
   appendTerminal(`${payload.diff.diff || (payload.diff.changed ? "二进制或缺失产物已发生变化。" : "无变化。")}\n`);

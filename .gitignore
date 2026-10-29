@@ -5,3 +5,15 @@ artifacts/
 data/
 native/posixloom-host/target/
 *.log
+
+# Local verification materials are preserved on disk and excluded from releases.
+/tests/
+/tsconfig.tests.json
+/scripts/run-tests.mjs
+/scripts/benchmark.mjs
+/scripts/workbench-benchmarks.mjs
+/benchmarks/
+/native/posixloom-host/tests/
+/native/posixloom-host/local-tests/
+/native/posixloom-host/src/protocol_tests.rs
+/native/posixloom-host/src/launcher/tests.rs

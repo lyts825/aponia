@@ -712,5 +712,7 @@ fn select_launcher_node(root: &str) -> Result<String, String> {
     Ok("node".to_string())
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(test, feature = "local-tests"))]
+mod tests {
+    include!("tests.rs");
+}

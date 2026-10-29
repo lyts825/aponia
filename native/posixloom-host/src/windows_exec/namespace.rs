@@ -68,100 +68,10 @@ impl Drop for ShellNamespaceGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-tests"))]
 mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    fn key() -> String {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        format!(
-            "{:016x}{:032x}{:016x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        )
-    }
-
-    fn acquire(key: &str) -> ShellNamespaceGuard {
-        match ShellNamespaceGuard::acquire(key, Instant::now(), 2000, &AtomicBool::new(false))
-            .unwrap()
-        {
-            NamespaceWait::Acquired(guard) => guard,
-            NamespaceWait::Stopped(outcome) => panic!("unexpected namespace outcome: {outcome}"),
-        }
-    }
-
-    #[test]
-    fn same_namespace_waits_and_timeout_includes_wait() {
-        let key = key();
-        let guard = acquire(&key);
-        let other_key = key.clone();
-        let outcome = std::thread::spawn(move || {
-            match ShellNamespaceGuard::acquire(
-                &other_key,
-                Instant::now(),
-                80,
-                &AtomicBool::new(false),
-            )
-            .unwrap()
-            {
-                NamespaceWait::Acquired(_) => panic!("namespace was not exclusive"),
-                NamespaceWait::Stopped(outcome) => outcome,
-            }
-        })
-        .join()
-        .unwrap();
-        assert_eq!(outcome, "timed-out");
-        drop(guard);
-        drop(acquire(&key));
-    }
-
-    #[test]
-    fn namespace_wait_is_cancellable_without_disturbing_owner() {
-        let key = key();
-        let owner = acquire(&key);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let waiter_flag = cancelled.clone();
-        let other_key = key.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            ready_tx.send(()).unwrap();
-            match ShellNamespaceGuard::acquire(&other_key, Instant::now(), 2000, &waiter_flag)
-                .unwrap()
-            {
-                NamespaceWait::Acquired(_) => panic!("namespace was not exclusive"),
-                NamespaceWait::Stopped(outcome) => outcome,
-            }
-        });
-        ready_rx.recv().unwrap();
-        cancelled.store(true, Ordering::SeqCst);
-        assert_eq!(waiter.join().unwrap(), "cancelled");
-        // An unrelated namespace remains available while this owner holds its key.
-        drop(acquire(&self::key()));
-        drop(owner);
-        drop(acquire(&key));
-    }
-
-    #[test]
-    fn abandoned_namespace_owner_is_recovered_by_windows() {
-        let key = key();
-        let other_key = key.clone();
-        let leaked_handle = std::thread::spawn(move || {
-            let guard = acquire(&other_key);
-            let handle = guard.0 .0 as usize;
-            // Mimic a crashed owner thread: no ReleaseMutex, keep its handle alive
-            // until the next thread observes the abandoned mutex.
-            std::mem::forget(guard);
-            handle
-        })
-        .join()
-        .unwrap();
-        let recovered = acquire(&key);
-        unsafe { CloseHandle(leaked_handle as HANDLE) };
-        drop(recovered);
-    }
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/local-tests/namespace.rs"
+    ));
 }

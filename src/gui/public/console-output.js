@@ -185,27 +185,33 @@ export class NdjsonDecoder {
   finish() { return this.length ? this.take() : undefined; }
 }
 
-export async function consumeNdjson(body, consume, { maxFrameBytes = STREAM_MAX_FRAME_BYTES, yieldControl = () => new Promise((resolve) => setTimeout(resolve, 0)) } = {}) {
+export async function consumeNdjson(body, consume, { maxFrameBytes = STREAM_MAX_FRAME_BYTES, signal, yieldControl = () => new Promise((resolve) => setTimeout(resolve, 0)) } = {}) {
   const reader = body.getReader();
   const decoder = new NdjsonDecoder(maxFrameBytes);
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener("abort", cancel, { once: true });
   let complete = false;
   let events = 0;
   try {
     for (;;) {
+      signal?.throwIfAborted();
       const { value, done } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       for (const event of decoder.push(value)) {
-        consume(event);
+        signal?.throwIfAborted();
+        await consume(event);
         // A large network read must still yield to painting and the Stop button.
         if (++events % 64 === 0) await yieldControl();
       }
     }
     const last = decoder.finish();
-    if (last !== undefined) consume(last);
+    if (last !== undefined) await consume(last);
     complete = true;
   } finally {
     // Do not wait indefinitely for a broken remote producer to acknowledge cancellation.
-    if (!complete) void reader.cancel().catch(() => undefined);
+    signal?.removeEventListener("abort", cancel);
+    if (!complete) cancel();
     reader.releaseLock();
   }
 }

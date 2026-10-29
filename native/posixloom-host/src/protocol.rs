@@ -5,9 +5,10 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 
-#[cfg(test)]
-#[path = "protocol_tests.rs"]
-mod tests;
+#[cfg(all(test, feature = "local-tests"))]
+mod tests {
+    include!("protocol_tests.rs");
+}
 
 /// v1 帧协议版本号。hello 事件与 exec/control 请求帧都必须携带该值，
 /// 任一端不匹配即拒绝；修改它属于不兼容的协议变更，需与 TS 侧同步演进。

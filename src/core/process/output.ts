@@ -97,6 +97,33 @@ export const MAX_STREAM_CHUNK_BYTES = 64 * 1024;
 export const DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS = 5000;
 export const DEFAULT_MAX_REPORT_BYTES = 1024 * 1024;
 
+type OutputDeliveryOutcome = { ok: true } | { ok: false; error: unknown };
+interface OutputDeliveryToken {
+  start?: () => void;
+  finish?: (outcome: OutputDeliveryOutcome) => void;
+}
+
+// A sink may keep its Promise alive forever. Its reactions must retain only a
+// detachable token, never the forwarder, process handles or queued output.
+function finishOutputDelivery(token: OutputDeliveryToken, outcome: OutputDeliveryOutcome): void {
+  const finish = token.finish;
+  token.start = token.finish = undefined;
+  finish?.(outcome);
+}
+function observeOutputDelivery(token: OutputDeliveryToken, result: void | Promise<void>): void {
+  void Promise.resolve(result).then(
+    () => finishOutputDelivery(token, { ok: true }),
+    (error) => finishOutputDelivery(token, { ok: false, error }),
+  );
+}
+function scheduleOutputDelivery(token: OutputDeliveryToken): void {
+  queueMicrotask(() => {
+    const start = token.start;
+    token.start = undefined;
+    start?.();
+  });
+}
+
 /**
  * 把同步到达的 stdout/stderr 分片串行转发给异步接收器。
  *
@@ -106,8 +133,10 @@ export const DEFAULT_MAX_REPORT_BYTES = 1024 * 1024;
  */
 export class ProcessOutputForwarder {
   private sequence = 0;
-  private pending = 0;
-  private lane: Promise<void> = Promise.resolve();
+  private readonly pending: ProcessOutputEvent[] = [];
+  private readonly drainWaiters = new Set<() => void>();
+  private active?: OutputDeliveryToken;
+  private paused = false;
   private sinkFailed = false;
 
   constructor(
@@ -120,7 +149,41 @@ export class ProcessOutputForwarder {
   private fail(error: unknown): void {
     if (this.sinkFailed) return;
     this.sinkFailed = true;
-    this.onFailure(error);
+    if (this.active) {
+      this.active.start = this.active.finish = undefined;
+      this.active = undefined;
+    }
+    this.pending.length = 0;
+    try { this.onFailure(error); }
+    finally { this.finishDraining(); }
+  }
+
+  private finishDraining(): void {
+    if (this.paused) {
+      this.paused = false;
+      this.resume();
+    }
+    if (!this.active && !this.pending.length) {
+      for (const resolve of this.drainWaiters) resolve();
+    }
+  }
+
+  private pump(): void {
+    if (this.active || this.sinkFailed) return;
+    const event = this.pending.shift();
+    if (!event) { this.finishDraining(); return; }
+    const token: OutputDeliveryToken = {};
+    this.active = token;
+    token.finish = (outcome) => {
+      this.active = undefined;
+      if (outcome.ok) this.pump();
+      else this.fail(outcome.error);
+    };
+    token.start = () => {
+      try { observeOutputDelivery(token, this.sink?.(event)); }
+      catch (error) { finishOutputDelivery(token, { ok: false, error }); }
+    };
+    scheduleOutputDelivery(token);
   }
 
   push(stream: ProcessOutputEvent["stream"], data: Buffer): void {
@@ -128,36 +191,25 @@ export class ProcessOutputForwarder {
     for (let offset = 0; offset < data.length; offset += MAX_STREAM_CHUNK_BYTES) {
       const chunk = Buffer.from(data.subarray(offset, Math.min(offset + MAX_STREAM_CHUNK_BYTES, data.length)));
       const event: ProcessOutputEvent = { sequence: this.sequence++, stream, data: chunk };
-      this.pending += 1;
-      if (this.pending === 1) this.pause();
-      this.lane = this.lane
-        .then(() => this.sinkFailed ? undefined : this.sink?.(event))
-        .catch((error) => {
-          this.fail(error);
-        })
-        .then(() => {
-          this.pending -= 1;
-          if (this.pending === 0) this.resume();
-        });
+      this.pending.push(event);
     }
+    if (!this.paused) { this.paused = true; this.pause(); }
+    this.pump();
   }
 
   async drain(timeoutMs: number): Promise<void> {
-    if (this.pending === 0) {
-      await this.lane;
-      return;
-    }
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      this.lane,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          this.fail(new PosixLoomError("OUTPUT_SINK_TIMEOUT", "Output sink did not drain before the configured deadline", { timeoutMs }));
-          resolve();
-        }, timeoutMs);
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
+    if (!this.active && !this.pending.length) return;
+    await new Promise<void>((resolve) => {
+      const complete = (): void => {
+        clearTimeout(timer);
+        this.drainWaiters.delete(complete);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.fail(new PosixLoomError("OUTPUT_SINK_TIMEOUT", "Output sink did not drain before the configured deadline", { timeoutMs }));
+      }, timeoutMs);
+      this.drainWaiters.add(complete);
+    });
   }
 
   get failed(): boolean {

@@ -23,7 +23,8 @@ export const workbenchSchemas = {
   JobArtifact: object({ artifactId: text, name: text, size: number, sha256: text, virtualPath: text, mediaType: text }, ["artifactId", "name", "size", "sha256", "mediaType"]),
   JobRecord: object({ jobId: text, sessionId: text, label: text, status: jobStatus, createdAt: text, updatedAt: text, steps: list({ type: "object" }), artifacts: list(ref("JobArtifact")), resumedFrom: text, taskId: text, workflow, checkpoint: { type: "object" }, reports: list({ type: "object" }), reportErrors: list({ type: "object" }) }, ["jobId", "sessionId", "status", "createdAt", "updatedAt", "steps", "artifacts"]),
   JobResponse: envelope({ job: ref("JobRecord") }),
-  JobListResponse: object({ jobs: list(ref("JobRecord")), total: number, nextCursor: text, requestId: text }, ["jobs", "total", "requestId"]),
+  JobSummary: { ...object({ jobId: text, sessionId: text, label: text, status: jobStatus, createdAt: text, updatedAt: text, completedAt: text, taskId: text, truncated: { type: "boolean" }, logBytes: number, stepCount: number, completedStepCount: number, hasCommand: { type: "boolean" } }, ["jobId", "sessionId", "label", "status", "createdAt", "updatedAt", "truncated", "logBytes", "stepCount", "completedStepCount", "hasCommand"]), additionalProperties: false },
+  JobListResponse: object({ jobs: list({ oneOf: [ref("JobRecord"), ref("JobSummary")] }), total: number, nextCursor: text, requestId: text }, ["jobs", "total", "requestId"]),
   JobEvent: object({ type: text, sequence: number, stream: { enum: ["stdout", "stderr"] }, dataBase64: { type: "string", contentEncoding: "base64" }, stepId: text }, ["type", "sequence"]),
   JobEventsResponse: envelope({ events: list(ref("JobEvent")), nextSequence: { type: "integer", minimum: -1 }, hasMore: { type: "boolean" } }),
   ArtifactChunkResponse: envelope({ dataBase64: { type: "string", contentEncoding: "base64" }, eof: { type: "boolean" } }),
@@ -70,7 +71,7 @@ export const workbenchPaths = {
   "/api/v1/jobs/{id}/reports": { get: operation(undefined, 200, [parameter("id")]) },
   "/api/v1/jobs/{id}/search": { get: operation(undefined, 200, [parameter("id"), { name: "q", in: "query", required: true, schema: { type: "string", minLength: 1, maxLength: 256 } }, ...["stepId", "stream"].map((name) => ({ name, in: "query", schema: text })), query("after", -1, -1), query("limit", 1, 50, 200)]) },
   "/api/v1/jobs": {
-    get: operation("JobListResponse", 200, [...["sessionId", "taskId", "q", "status", "from", "to", "cursor"].map((name) => ({ name, in: "query", schema: text })), query("limit", 1, 50, 200)]),
+    get: operation("JobListResponse", 200, [...["sessionId", "taskId", "q", "status", "from", "to", "cursor"].map((name) => ({ name, in: "query", schema: text })), { name: "view", in: "query", schema: { enum: ["full", "summary"], default: "full" }, description: "Summary omits commands, steps, checkpoints, artifacts and reports; fetch /jobs/{id} for details." }, query("limit", 1, 50, 200)]),
     post: operation("JobResponse", 202, [{ name: "Idempotency-Key", in: "header", schema: text }], ref("JobSubmission")),
   },
   "/api/v1/jobs/{id}": { get: operation("JobResponse", 200, [parameter("id")]), delete: operation(undefined, 200, [parameter("id")]) },

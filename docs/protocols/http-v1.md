@@ -141,6 +141,12 @@ Idempotency-Key: job-123-command-4
 完整请求、限制与恢复语义见[任务工作台](../guides/task-workbench.md)，所有端点也在
 `/openapi.json` 发布。它们使用与原有端点相同的 Bearer、Host、CORS 和请求大小检查。
 
+支持 `job-summary-v1` 的服务接受 `GET /api/v1/jobs?view=summary`，以相同筛选和游标
+返回 `JobSummary`。摘要包含身份、标签、状态、时间、截断标志、日志字节数、
+`stepCount/completedStepCount/hasCommand`；步骤、命令、检查点、报告与产物需通过
+`GET /api/v1/jobs/{id}` 获取。省略 `view` 或使用 `view=full` 保持原有完整记录响应；
+其他值返回 400。OpenAPI 的列表元素公开两种互斥响应结构。
+
 ## 可选扩展
 
 HTTP 实现只暴露通用扩展端口，不引用任何扩展实现。CLI 装配插件适配器时，capabilities 增加 `plugins`，并提供：

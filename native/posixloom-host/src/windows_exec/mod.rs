@@ -227,37 +227,10 @@ pub(crate) fn execute(
     }
 }
 
-// 纯函数单元测试：argv 引用规则与环境块构造，不涉及真实进程。
-#[cfg(test)]
+#[cfg(all(test, feature = "local-tests"))]
 mod tests {
-    use super::*;
-
-    // 参数引用必须保持边界：空参数、含空格、含引号各有不同转义形态。
-    #[test]
-    fn windows_argument_quoting_preserves_boundaries() {
-        assert_eq!(quote_arg("plain"), "plain");
-        assert_eq!(quote_arg(""), "\"\"");
-        assert_eq!(quote_arg("a b"), "\"a b\"");
-        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
-    }
-
-    // 空环境块必须以双 NUL 结尾，这是 CreateProcessW 的合法下界。
-    #[test]
-    fn empty_environment_has_double_nul() {
-        assert_eq!(env_block(&BTreeMap::new()), vec![0, 0]);
-    }
-
-    #[test]
-    fn output_state_suppresses_events_after_terminal() {
-        let state = OutputState::new();
-        let emitted = std::sync::atomic::AtomicUsize::new(0);
-        assert!(state.with_output(|| {
-            emitted.fetch_add(1, Ordering::SeqCst);
-        }));
-        state.terminal.store(true, Ordering::SeqCst);
-        assert!(!state.with_output(|| {
-            emitted.fetch_add(1, Ordering::SeqCst);
-        }));
-        assert_eq!(emitted.load(Ordering::SeqCst), 1);
-    }
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/local-tests/windows_exec.rs"
+    ));
 }

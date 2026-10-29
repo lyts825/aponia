@@ -2,7 +2,8 @@
 
 ## 重复运行的基线
 
-从仓库根目录执行（不会修改用户配置；使用临时 DataRoot/Workspace）：
+本页命令依赖本地性能脚本与预算文件，它们不纳入 Git。准备方式见[开发指南](development.md)。
+从仓库根目录执行，使用临时 DataRoot/Workspace，不修改用户配置：
 
 ~~~powershell
 npm run benchmark:check
@@ -34,7 +35,8 @@ Node 启动 CLI；`launcher.*` 从公开 EXE 入口开始，包含 Launcher 的�
 两者不包含子进程，也不能当作整个进程树的精确峰值。进程冷启动不等于磁盘冷缓存。
 
 `benchmarks/budgets.json` 是开发/发布两种配置的宽松 p95 回归门禁，不是性能承诺。
-Windows CI 在 Node 22、24 上执行开发配置门禁及真实 HTTP 输出检查。7 次样本的
+本地 `--extended` 开发配置门禁包含资源微基准、真实 HTTP 输出和下述工作台负载。
+Windows CI 只执行源码、构建与包检查，不再执行这些本地性能材料。7 次样本的
 p95 等于样本最大值，只用于烟测；做性能结论时使用 30 次以上并检查原始分布。
 schemaVersion 1 基线因测量方法不同不能直接用于自动比较。更精细的比较使用同机基线：
 默认 p50 允许增幅为 `max(5ms, 25%)`，可用 `--max-regression 0.15` 调整。
@@ -136,6 +138,8 @@ node scripts/benchmark.mjs --case resource.native-base64 --samples 30 --warmup 5
 node scripts/benchmark.mjs --case resource.secret-redaction-dense --samples 30 --warmup 5 --check --output artifacts/resource-redaction-dense.json
 node scripts/benchmark.mjs --case resource.secret-redaction-plain --samples 30 --warmup 5 --check --output artifacts/resource-redaction-plain.json
 node scripts/benchmark.mjs --case resource.job-history --samples 30 --warmup 5 --check --output artifacts/resource-job-history.json
+node scripts/benchmark.mjs --case resource.cache-clear --samples 30 --warmup 5 --check --output artifacts/resource-cache-clear.json
+node scripts/benchmark.mjs --case resource.state-json --samples 30 --warmup 5 --check --output artifacts/resource-state-json.json
 ~~~
 
 每批分别测量 32 个同时保留的 1 KiB 输出（各配置 8 MiB 上限）、1024 项满表中的
@@ -154,6 +158,15 @@ node scripts/benchmark.mjs --case resource.job-history --samples 30 --warmup 5 -
 后续查询。`resource.job-history` 预先通过公开接口创建并取消 128 个任务，每个含
 128 个步骤；测量每批 8 次、每页 5 条记录的查询。创建夹具和磁盘写入不计入样本，
 测量包含页大小、总数和状态校验，不包含 HTTP 传输。
+
+`resource.cache-clear` 使用相同的 128 条历史夹具，每个样本执行一次空缓存清理，
+校验清理数量为零；避免为没有缓存索引的任务重写元数据。此场景只衡量无变更的
+遍历路径，有缓存条目时仍需逐条原子写盘，不能套用该场景的耗时。
+
+状态文件读取按已观察到的文件大小分配缓冲，文件增长时才按几何级数扩容，仍最多
+读取容量上限加一个检测字节，并严格校验 UTF-8。`resource.state-json` 每批顺序
+读取 32 次 1012 字节 JSON，配置上限为 4 MiB；包含文件打开、读取、关闭、解析和
+内容检查，不包含事务锁、写入或服务传输。小文件无需预分配整个容量上限。
 
 Windows 下同一 MSYS 安装、同一用户的挂载表由 DLL 共享，one-shot Bash 本身
 并不隔离挂载。Native Host 对这类 Shell、同一安装的原生 Git，以及与 MSYS/Cygwin
@@ -192,3 +205,38 @@ trace 默认保存最近 5000 条。落盘启用后按批次异步写入，默�
 100ms 刷盘、每文件 10 MiB，保留当前文件及 3 个历史文件。IO 失败或队列满只增加
 诊断计数，不改变已执行命令的结果。它是尽力诊断，不是事务审计日志。
 同进程的同路径写入串行化；多个独立进程应使用独立 DataRoot，或外接集中日志系统。
+
+## 工作台响应性与发布校验
+
+以下场景均纳入本地 `--extended` 门禁，也可单独运行：
+
+~~~powershell
+node scripts/benchmark.mjs --case load.job-output-8mib --samples 30 --warmup 3 --check --output artifacts/job-output.json
+node scripts/benchmark.mjs --case load.job-cancel-output --samples 30 --warmup 3 --check --output artifacts/job-cancel.json
+node scripts/benchmark.mjs --case load.watchers-shared-32mib --samples 30 --warmup 3 --check --output artifacts/watchers.json
+node scripts/benchmark.mjs --case load.job-restore-history --samples 30 --warmup 3 --check --output artifacts/job-restore.json
+node scripts/benchmark.mjs --case resource.job-summary --samples 30 --warmup 3 --check --output artifacts/job-summary.json
+~~~
+
+后台输出场景运行真实进程，保存 8 MiB 输出后分页读回并核对字节数与序号；取消场景
+在读到已保存的首条输出后发起取消，分别记录整个样本耗时和 `cancelResponseMs`。
+文件监视场景让八个触发器监视同一个未变化的 32 MiB 文件，校验每轮仅哈希一次、
+没有误启动任务。恢复场景重开 72 条历史：64 个取消的 16 步工作流，以及八个各保存
+512 KiB 输出的已完成任务。建夹具不计时，恢复、结果核对和关闭计入样本。
+摘要查询每批读取八次 50 条摘要，使用与历史查询相同的 128 × 128 步夹具。
+
+每个场景记录 `eventLoopDelayMs`（10ms 分辨率的 p50/p95/max，含定时器调度噪声）。
+采样器预备及样本后的让出时间不计入操作耗时。`metricProfiles` 除整体 p95 外检查
+主线程延迟、取消响应、待写日志预算和扫描字节数；发布模式保留更宽的完整性校验预算。
+输出场景另报告累计 `storageWriteMs` 与追加次数，恢复报告 `restoreMs`。SDK 可通过
+`JobManager.storageMetrics()` 和 `TriggerManager.scanMetrics()` 读取相应计数与耗时。
+
+日志使用有界异步串行写入和活动句柄复用，错误仍回滚到已提交前缀。历史恢复按块
+异步读取，元数据未变化时不重写。文件监听使用可复用工作线程、同轮去重与轮转预算，
+不使用跨轮内容缓存，详见[触发器说明](advanced-workflows.md)。
+
+Runtime 文件哈希使用 64 KiB 缓冲，检查读取前后的身份、大小和修改时间。一次目录
+校验得到的入口文件哈希同时用于入口与目录摘要比较，路径排序也只生成一次相对路径。
+没有跨校验缓存，执行前完整性复验、文件数量检查及链接拒绝继续生效。
+`warm.native` 的 observations 包含 `integrityPreSpawnMs`，`warm.initialize` 包含
+初始化阶段耗时，便于在真实候选发布包上区分校验与进程启动成本。

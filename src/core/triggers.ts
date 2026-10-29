@@ -6,6 +6,7 @@ import { approvalFingerprint } from "./approvals.js";
 import { inFileLane, readBoundedJson, writeAtomicJson } from "./state-files.js";
 import { fileList } from "./workflow.js";
 import type { JobManager } from "./jobs.js";
+import { FingerprintScan } from "./file-fingerprints.js";
 import type { ProjectTaskStore, ResolvedProjectTask } from "./tasks.js";
 import type { PosixLoomService } from "./service.js";
 
@@ -17,6 +18,7 @@ export interface TriggerRecord extends TaskTrigger {
   taskFingerprint: string; nextRunAt?: string; lastRunAt?: string; lastJobId?: string;
   lastStatus?: string; error?: string; updatedAt: string;
 }
+export interface TriggerManagerOptions { automatic?: boolean; scanBudgetBytes?: number; scanBudgetMs?: number }
 function invalid(message: string): never { throw new PosixLoomError("TRIGGER_INVALID", message); }
 export function parseTrigger(value: unknown): TaskTrigger {
   if (!isRecord(value) || Object.keys(value).some((key) => !["id", "taskId", "parameters", "kind", "everyMs", "paths", "debounceMs", "overlap", "enabled"].includes(key))) invalid("Unknown trigger field");
@@ -53,7 +55,12 @@ export class TriggerManager {
   private active = new Map<string, Promise<void>>();
   private queued = new Set<string>();
   private watches = new Map<string, { fingerprint: string; due?: number }>();
-  constructor(private service: PosixLoomService, private tasks: ProjectTaskStore, private getJobs: () => Promise<JobManager>) {
+  private readonly scanAbort = new AbortController();
+  private nextWatch = 0;
+  private lastScan = { files: 0, bytes: 0, durationMs: 0, deferred: 0 };
+  scanMetrics(): Readonly<typeof this.lastScan> { return { ...this.lastScan }; }
+  constructor(private service: PosixLoomService, private tasks: ProjectTaskStore, private getJobs: () => Promise<JobManager>, private readonly options: TriggerManagerOptions = {}) {
+    for (const value of [options.scanBudgetBytes, options.scanBudgetMs]) if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) invalid("Scan budgets must be positive safe integers");
     const workspace = resolve(service.runtime.config.runtime.runtime.workspace);
     const hash = createHash("sha256").update(process.platform === "win32" ? workspace.toLowerCase() : workspace).digest("hex");
     this.path = join(service.runtime.config.dataRoot, "triggers", hash + ".json");
@@ -78,7 +85,7 @@ export class TriggerManager {
     if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Triggers are stopping");
     this.jobs ??= await this.getJobs();
     if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Triggers are stopping");
-    if (!this.timer) { this.timer = setInterval(() => { void this.tick().catch(() => undefined); }, 500); this.timer.unref(); }
+    if (!this.timer && this.options.automatic !== false) { this.timer = setInterval(() => { void this.tick().catch(() => undefined); }, 500); this.timer.unref(); }
   }
   private update<T>(operation: (records: TriggerRecord[]) => T, committed?: () => void): Promise<T> {
     const next = this.lane.then(async () => {
@@ -117,7 +124,8 @@ export class TriggerManager {
     const { trigger, fingerprint } = await this.describe(value);
     if (expectedFingerprint && expectedFingerprint !== fingerprint) throw new PosixLoomError("TRIGGER_TASK_CHANGED", "Task changed after approval; review it again");
     await this.activate();
-    if (trigger.paths) this.jobs!.fingerprintFiles(trigger.paths);
+    if (trigger.paths) await this.jobs!.fingerprintFilesAsync(trigger.paths, undefined, this.scanAbort.signal);
+    if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Triggers are stopping");
     return this.update((records) => {
       const index = records.findIndex((item) => item.id === trigger.id);
       if (index < 0 && records.length >= 128) invalid("Trigger limit reached");
@@ -147,8 +155,13 @@ export class TriggerManager {
     this.ticking = true;
     let finish!: () => void;
     this.tickDone = new Promise<void>((done) => { finish = done; });
+    const scan = new FingerprintScan();
+    const watches = this.records.filter((record) => record.enabled && record.kind === "watch");
+    const offset = watches.length ? this.nextWatch % watches.length : 0;
+    const records = [...this.records.filter((record) => record.kind === "interval"), ...watches.slice(offset), ...watches.slice(0, offset)];
+    let started = 0, visited = 0;
     try {
-      for (const record of [...this.records]) {
+      for (const record of records) {
         if (this.stopped) break;
         if (!this.records.includes(record) || !record.enabled) continue;
         try {
@@ -159,7 +172,12 @@ export class TriggerManager {
               await this.updateRecord(record, (draft) => { draft.nextRunAt = new Date(time + draft.everyMs!).toISOString(); });
             }
           } else {
-            const fingerprint = JSON.stringify(this.jobs.fingerprintFiles(record.paths!)), previous = this.watches.get(record.id);
+            // Finish at most one bounded trigger beyond the budget, then rotate fairly.
+            if (visited && record.paths!.some((path) => !scan.paths.has(path)) && (scan.bytesRead >= (this.options.scanBudgetBytes ?? 256 * 1024 * 1024) || performance.now() - started >= (this.options.scanBudgetMs ?? 100))) break;
+            if (!visited) started = performance.now();
+            visited++;
+            const fingerprint = JSON.stringify(await this.jobs.fingerprintFilesAsync(record.paths!, scan, this.scanAbort.signal)), previous = this.watches.get(record.id);
+            if (this.stopped || !this.records.includes(record) || !record.enabled) continue;
             if (!previous) this.watches.set(record.id, { fingerprint });
             else if (previous.fingerprint !== fingerprint) { previous.fingerprint = fingerprint; previous.due = time + record.debounceMs; }
             else if (previous.due !== undefined && previous.due <= time) { previous.due = undefined; due = true; }
@@ -167,12 +185,22 @@ export class TriggerManager {
           if (due && !this.stopped && this.records.includes(record) && record.enabled) await this.fire(record.id);
         } catch (error) {
           if (this.stopped) break;
+          // A normal save may overlap hashing. Retry after another debounce window.
+          if ((error as { code?: string }).code === "WORKFLOW_INPUT_CHANGED" || (error as { code?: string }).code === "ENOENT") {
+            const previous = this.watches.get(record.id);
+            if (previous) previous.due = time + record.debounceMs;
+            continue;
+          }
           await this.updateRecord(record, (draft) => {
             if (draft.enabled) { draft.error = asPosixLoomError(error).message.slice(0, 512); draft.enabled = false; }
           });
         }
       }
-    } finally { this.ticking = false; finish(); this.tickDone = undefined; }
+    } finally {
+      this.nextWatch = watches.length ? (offset + visited) % watches.length : 0;
+      this.lastScan = { files: scan.fileReads, bytes: scan.bytesRead, durationMs: started ? performance.now() - started : 0, deferred: watches.length - visited };
+      this.ticking = false; finish(); this.tickDone = undefined;
+    }
   }
   async fire(id: string): Promise<{ queued: boolean; jobId?: string }> {
     await this.start(); await this.activate();
@@ -217,6 +245,7 @@ export class TriggerManager {
   }
   async stop(): Promise<void> {
     this.stopped = true;
+    this.scanAbort.abort();
     if (this.timer) clearInterval(this.timer);
     this.queued.clear();
     await this.tickDone;

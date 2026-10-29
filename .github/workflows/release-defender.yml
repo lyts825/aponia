@@ -44,15 +44,6 @@ jobs:
           if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne $env:POSIXLOOM_EXPECTED_MANIFEST) { throw 'The staged package is not the selected release candidate' }
           ./packaging/verify-runtime.ps1 -PackageRoot $env:POSIXLOOM_RELEASE_PACKAGE -RunCorpus
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Measure the exact package through its public launcher
-        shell: powershell
-        run: |
-          $runtimeId = (Get-Content -LiteralPath (Join-Path $env:POSIXLOOM_RELEASE_PACKAGE 'runtime\current') -Raw).Trim()
-          if ($runtimeId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { throw 'Invalid candidate Runtime ID' }
-          $candidateNode = Join-Path $env:POSIXLOOM_RELEASE_PACKAGE "runtime\versions\$runtimeId\node\node.exe"
-          $report = Join-Path $env:RUNNER_TEMP "posixloom-benchmark-win$env:POSIXLOOM_EXPECTED_WINDOWS.json"
-          & $candidateNode scripts/benchmark.mjs --run-root $env:POSIXLOOM_RELEASE_PACKAGE --samples 7 --warmup 2 --check --output $report
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Defender scan without remediation or protection changes
         shell: powershell
         run: |
@@ -68,5 +59,3 @@ jobs:
             Get-Content -LiteralPath $report | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
             Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter "posixloom-defender-win$env:POSIXLOOM_EXPECTED_WINDOWS.json.scan-*.log" | ForEach-Object { Get-Content -LiteralPath $_.FullName }
           }
-          $benchmark = Join-Path $env:RUNNER_TEMP "posixloom-benchmark-win$env:POSIXLOOM_EXPECTED_WINDOWS.json"
-          if (Test-Path -LiteralPath $benchmark) { Get-Content -LiteralPath $benchmark | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }

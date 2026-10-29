@@ -12,7 +12,7 @@ import type { PosixLoomService } from "../core/service.js";
 import { redactEnvForTransport } from "../core/env.js";
 import type { SessionState } from "../core/types.js";
 
-export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "job-events-stream-v1", "job-resume-v1", "artifacts-v1", "artifact-preview-v1", "artifact-diff-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export", "approvals-v1", "secret-refs-v1", "job-recovery-v1", "workflow-parallel-v1", "step-cache-v1", "job-search-v1", "test-reports-v1", "secrets-v1", "task-triggers-v1"];
+export const WORKBENCH_CAPABILITIES = ["jobs-v1", "job-output-resume", "job-events-stream-v1", "job-resume-v1", "artifacts-v1", "artifact-preview-v1", "artifact-diff-v1", "project-tasks-v1", "session-checkpoints", "session-fork", "terminal-jobs", "diagnostic-export", "approvals-v1", "secret-refs-v1", "job-recovery-v1", "workflow-parallel-v1", "step-cache-v1", "job-search-v1", "job-summary-v1", "test-reports-v1", "secrets-v1", "task-triggers-v1"];
 
 export function isWorkbenchRoute(path: string): boolean {
   return /^\/api\/v1\/(?:jobs|tasks|checkpoints|diagnostics|approvals|secrets|triggers|reports|cache)(?:\/|$)/.test(path)
@@ -157,8 +157,10 @@ export class WorkbenchHttp {
     if (path === "/api/v1/jobs") {
       const jobs = await this.jobs();
       if (method === "GET") {
-        const query = Object.fromEntries(url.searchParams);
-        return ok(jobs.query({ ...query, limit: integer(url.searchParams.get("limit"), 50, 1, 200) }));
+        const { view, ...query } = Object.fromEntries(url.searchParams);
+        if (view !== undefined && view !== "full" && view !== "summary") return invalid("Job view must be full or summary");
+        const parsed = { ...query, limit: integer(url.searchParams.get("limit"), 50, 1, 200) };
+        return ok(view === "summary" ? jobs.querySummaries(parsed) : jobs.query(parsed));
       }
       if (method === "POST") {
         const parsed = parseJobRequest(body);

@@ -116,15 +116,22 @@ export async function readBoundedJson(path: string, maximum: number): Promise<un
       const current = await lstat(path);
       if (!opened.isFile() || opened.nlink !== 1 || current.isSymbolicLink() || opened.dev !== info.dev || opened.ino !== info.ino || opened.dev !== current.dev || opened.ino !== current.ino) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State file changed while opening");
       if (!opened.isFile() || opened.size > maximum) throw new PosixLoomError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
-      const buffer = Buffer.alloc(maximum + 1);
+      // Reserve for the observed file, not its quota. Keep one detection byte
+      // and grow geometrically if a writer appends after the size check.
+      let buffer = Buffer.allocUnsafe(Math.min(opened.size + 1, maximum + 1));
       let used = 0;
-      while (used < buffer.length) {
+      for (;;) {
+        if (used === buffer.length) {
+          const grown = Buffer.allocUnsafe(Math.min(maximum + 1, buffer.length * 2));
+          buffer.copy(grown, 0, 0, used);
+          buffer = grown;
+        }
         const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
         if (!bytesRead) break;
         used += bytesRead;
+        if (used > maximum) throw new PosixLoomError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
       }
-      if (used > maximum) throw new PosixLoomError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
-      try { return JSON.parse(buffer.subarray(0, used).toString("utf8")); }
+      try { return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, used))); }
       catch { throw new PosixLoomError("STATE_FILE_INVALID", "State file contains invalid JSON"); }
     } finally { await handle.close(); }
   } catch (error) {

@@ -2,6 +2,19 @@
 
 PosixLoom Runtime 是面向 Windows 自动化与 AI Harness 的便携式 POSIX 命令运行时。它把 Windows 原生工具、MSYS2 Bash 语义和虚拟 POSIX 路径组合成统一、可诊断、可更新的执行环境。
 
+## 下载并运行
+
+在 [GitHub Releases](https://github.com/lyts825/posixloom/releases) 有 Windows x64 便携包时，下载 `posixloom-portable-win-x64.zip`，完整解压后在解压目录运行。便携包内含 `posixloom.exe` 原生宿主与所需运行时。
+
+```powershell
+.\posixloom.exe exec -- rg --version
+.\posixloom.exe explain --json exec -- rg --version
+```
+
+如果 Releases 尚无便携包，见下方的[源码快速开始](#源码快速开始)。
+
+> 截图待补充。计划展示 GUI 执行结果，以及 `explain --json` 输出中的后端和路径决策。
+
 > **统一命名空间**：CLI 与可执行文件使用 `posixloom`，环境变量使用 `POSIXLOOM_*`，虚拟运行时路径使用 `/posixloom`，Rust Native Host 位于 `native/posixloom-host/`。项目不提供其他历史前缀或别名。
 
 ## 项目定位
@@ -37,14 +50,14 @@ CLI / Harness
 - 提供声明式插件市场；插件安装只落盘经过校验的命令清单，不加载或执行第三方 JavaScript。
 - 以内置与自定义能力共用的 `RuntimePlugin` 协议组合命令流水线，支持依赖排序、优先级、事务激活和逆序清理。
 
-## 快速开始
+## 源码快速开始
 
 开发环境需要 Windows 10/11 x64、Node.js 22+、npm 和 Rust stable。
 
 ```powershell
 npm ci
 npm run build:all
-npm run verify
+node dist/src/cli/main.js exec -- node --version
 ```
 
 依赖按 `package-lock.json` 安装。若本机浏览器可联网而 npm 报 TLS 连接重置，

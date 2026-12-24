@@ -1,8 +1,8 @@
 import type { Readable } from "node:stream";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import type { ProcessRunOptions, ProcessOutputEvent } from "./contracts.js";
 
-const TRUNCATION_MARKER = Buffer.from("\n[PosixLoom OUTPUT TRUNCATED]\n");
+const TRUNCATION_MARKER = Buffer.from("\n[Aponia OUTPUT TRUNCATED]\n");
 
 /** Grow only as output arrives; limits are ceilings, not eager reservations. */
 function reserve(buffer: Buffer | undefined, used: number, required: number, limit: number): Buffer {
@@ -15,7 +15,7 @@ function reserve(buffer: Buffer | undefined, used: number, required: number, lim
 
 /** Validate the capture limit before either backend can create a process. */
 export function validateOutputLimit(maxBytes: number): void {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new PosixLoomError("OUTPUT_LIMIT_INVALID", "maxOutputBytes must be positive", { maxBytes });
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new AponiaError("OUTPUT_LIMIT_INVALID", "maxOutputBytes must be positive", { maxBytes });
 }
 
 /**
@@ -24,7 +24,7 @@ export function validateOutputLimit(maxBytes: number): void {
  * 为什么头尾截断：诊断价值往往集中在输出开头（命令头、配置回显、早期错误）
  * 与结尾（错误摘要、退出信息），只保留头部会丢掉最有价值的尾部，全量保留又
  * 会爆内存。因此在恒定内存占用下保留 headLimit + tailLimit 字节，超出部分
- * 丢弃，并在 finish() 时于两段之间插入 "\n[PosixLoom OUTPUT TRUNCATED]\n" 标记，
+ * 丢弃，并在 finish() 时于两段之间插入 "\n[Aponia OUTPUT TRUNCATED]\n" 标记，
  * 让下游能明确感知中间有内容被丢弃。
  *
  * totalBytes 始终按真实字节数累计（与保留策略无关），因此结果里的
@@ -206,7 +206,7 @@ export class ProcessOutputForwarder {
         resolve();
       };
       const timer = setTimeout(() => {
-        this.fail(new PosixLoomError("OUTPUT_SINK_TIMEOUT", "Output sink did not drain before the configured deadline", { timeoutMs }));
+        this.fail(new AponiaError("OUTPUT_SINK_TIMEOUT", "Output sink did not drain before the configured deadline", { timeoutMs }));
       }, timeoutMs);
       this.drainWaiters.add(complete);
     });

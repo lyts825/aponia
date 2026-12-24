@@ -1,12 +1,12 @@
 import { join, posix } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
 import { normalizeEnv, validateStatePatch } from "./env.js";
 import { expandCleanupDependencies, parseCache, parseCondition, parseWorkflow, type WorkflowOptions } from "./workflow.js";
 import { normalizeVirtual } from "./path.js";
 import { inFileLane, plainDirectory, readBoundedJson, writeAtomicJson } from "./state-files.js";
 import type { JobStep, RetryPolicy } from "./jobs.js";
-import type { PosixLoomService } from "./service.js";
+import type { AponiaService } from "./service.js";
 
 export const TASK_LIMITS = Object.freeze({ maxTasks: 128, maxSteps: 64, maxParameters: 32, maxArtifacts: 64, maxFileBytes: 1024 * 1024, maxValueBytes: 32768 });
 export interface TaskParameter { type: "string" | "enum"; default?: string; required?: boolean; values?: string[] }
@@ -17,7 +17,7 @@ export interface ResolvedProjectTask { taskId: string; label: string; steps: Job
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const parameterName = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const placeholder = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
-function invalid(message: string): never { throw new PosixLoomError("TASK_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("TASK_INVALID", message); }
 function keys(value: Record<string, unknown>, allowed: string[]): void {
   if (Object.keys(value).some((key) => !allowed.includes(key))) invalid("Task definition contains an unknown field");
 }
@@ -144,7 +144,7 @@ export function parseTaskDefinition(value: unknown): TaskDefinition {
       const validationEnv: Record<string, string> = Object.create(null);
       normalizeEnv(Object.fromEntries(Object.keys(parsed.envDelta).map((key) => [key, ""])));
       for (const [key, item] of Object.entries(parsed.envDelta)) {
-        if (item !== null) { checkTemplates(item, parameters); validationEnv[key] = key.toUpperCase() === "PATH" && [...item.matchAll(placeholder)].length ? "/posixloom/bin:/usr/bin" : item; }
+        if (item !== null) { checkTemplates(item, parameters); validationEnv[key] = key.toUpperCase() === "PATH" && [...item.matchAll(placeholder)].length ? "/aponia/bin:/usr/bin" : item; }
       }
       normalizeEnv(validationEnv);
       validateStatePatch({ baseStateVersion: 0n, setEnv: validationEnv, removeEnv: Object.entries(parsed.envDelta).filter(([, item]) => item === null).map(([key]) => key) }, { version: 0n, cwd: "/workspace", exportedEnv: {} }, "cwd-env");
@@ -201,8 +201,8 @@ export function parseTaskManifest(value: unknown): TaskManifest {
 export class ProjectTaskStore {
   readonly manifestPath: string;
   private readonly directory: string;
-  constructor(service: PosixLoomService) {
-    this.directory = join(service.runtime.config.runtime.runtime.workspace, ".posixloom");
+  constructor(service: AponiaService) {
+    this.directory = join(service.runtime.config.runtime.runtime.workspace, ".aponia");
     this.manifestPath = join(this.directory, "tasks.json");
   }
   private async readManifest(): Promise<TaskDefinition[]> {
@@ -231,13 +231,13 @@ export class ProjectTaskStore {
   async delete(taskId: string): Promise<void> {
     await inFileLane(this.manifestPath, async () => {
       const tasks = await this.readManifest();
-      if (!tasks.some((task) => task.id === taskId)) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
+      if (!tasks.some((task) => task.id === taskId)) throw new AponiaError("TASK_NOT_FOUND", "Unknown project task");
       await writeAtomicJson(this.manifestPath, { schemaVersion: 1, tasks: tasks.filter((task) => task.id !== taskId) }, TASK_LIMITS.maxFileBytes);
     });
   }
   async resolve(taskId: string, supplied: unknown = {}): Promise<ResolvedProjectTask> {
     const definition = (await this.list()).find((task) => task.id === taskId);
-    if (!definition) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
+    if (!definition) throw new AponiaError("TASK_NOT_FOUND", "Unknown project task");
     return resolveTaskDefinition(definition, supplied);
   }
 }

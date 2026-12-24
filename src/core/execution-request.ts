@@ -1,4 +1,4 @@
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import type { StatePolicy, TerminalSize } from "./types.js";
 
 export const EXECUTION_LIMITS = Object.freeze({ maxTextBytes: 1024 * 1024, maxArgs: 4096, maxArgumentBytes: 32768, maxEnvironmentBytes: 1024 * 1024 });
@@ -21,7 +21,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Shared semantic boundary for CLI, stdio, HTTP and embedders. Byte limits are UTF-8. */
 export function parseExecutionRequest(value: unknown, options: { code?: string; allowEmpty?: boolean; allowTerminal?: boolean } = {}): ExecutionRequest {
-  const invalid = (message: string): never => { throw new PosixLoomError(options.code ?? "EXECUTE_REQUEST_INVALID", message); };
+  const invalid = (message: string): never => { throw new AponiaError(options.code ?? "EXECUTE_REQUEST_INVALID", message); };
   if (!isRecord(value) || !isRecord(value.input)) return invalid("execute requires an input object");
   let input: ExecutionRequest["input"];
   if (value.input.kind === "text") {
@@ -75,7 +75,7 @@ export function parseExecutionRequest(value: unknown, options: { code?: string; 
 
 /** UTF-8 byte limits supplement JSON Schema's code-point lengths via x-maxUtf8Bytes. */
 export const executionRequestSchema = {
-  $schema: "https://json-schema.org/draft/2020-12/schema", title: "PosixLoom Execution Request v1", type: "object", required: ["input"],
+  $schema: "https://json-schema.org/draft/2020-12/schema", title: "Aponia Execution Request v1", type: "object", required: ["input"],
   properties: {
     input: { oneOf: [
       { type: "object", required: ["kind", "raw"], properties: { kind: { const: "text" }, raw: { type: "string", pattern: "^[^\\u0000]*$", "x-maxUtf8Bytes": EXECUTION_LIMITS.maxTextBytes } } },

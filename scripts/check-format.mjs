@@ -18,7 +18,7 @@ import { relative, resolve } from "node:path";
 
 const localOnly = new Set([
   "scripts/run-tests.mjs", "scripts/benchmark.mjs", "scripts/workbench-benchmarks.mjs",
-  "native/posixloom-host/src/protocol_tests.rs", "native/posixloom-host/src/launcher/tests.rs",
+  "native/aponia-host/src/protocol_tests.rs", "native/aponia-host/src/launcher/tests.rs",
 ]);
 
 /**

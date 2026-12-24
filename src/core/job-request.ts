@@ -1,4 +1,4 @@
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isRecord, parseExecutionRequest, type ExecutionRequest } from "./execution-request.js";
 import { normalizeVirtual } from "./path.js";
 
@@ -10,7 +10,7 @@ export type ParsedJobRequest = JobRequestFields & (
 
 /** Shared, side-effect-free validation before either transport creates resources. */
 export function parseJobRequest(value: unknown, options: { code?: string; requireSession?: boolean } = {}): ParsedJobRequest {
-  const invalid = (message: string): never => { throw new PosixLoomError(options.code ?? "HTTP_WORKBENCH_INVALID", message); };
+  const invalid = (message: string): never => { throw new AponiaError(options.code ?? "HTTP_WORKBENCH_INVALID", message); };
   if (!isRecord(value)) return invalid("Job request must be an object");
   if (value.sessionId === undefined) {
     if (options.requireSession !== false) return invalid("sessionId is required");

@@ -17,7 +17,7 @@
  */
 import { existsSync, lstatSync } from "node:fs";
 import { dirname, resolve, win32 } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isHostPathInside, MountTable, physicalCheck } from "./path.js";
 import type { HostPath, PathDecision, PathIntent, PolicyProfile, RuntimeSnapshot, VirtualPath } from "./types.js";
 
@@ -64,14 +64,14 @@ export class PolicyGate {
    *
    * @param virtualCwd 虚拟工作目录
    * @param hostCwd 对应的宿主工作目录
-   * @throws {PosixLoomError} POLICY_CWD_DENIED -- cwd 在挂载表之外或策略读根之外
+   * @throws {AponiaError} POLICY_CWD_DENIED -- cwd 在挂载表之外或策略读根之外
    */
   assertCwd(virtualCwd: VirtualPath, hostCwd: HostPath): void {
     if (this.trusted) return;
     const mount = this.mounts.findMount(virtualCwd);
-    if (!mount) throw new PosixLoomError("POLICY_CWD_DENIED", `Working directory is outside configured mounts: ${virtualCwd}`, { virtualCwd, hostCwd });
+    if (!mount) throw new AponiaError("POLICY_CWD_DENIED", `Working directory is outside configured mounts: ${virtualCwd}`, { virtualCwd, hostCwd });
     if (!this.isVirtualAllowed(virtualCwd, "read")) {
-      throw new PosixLoomError("POLICY_CWD_DENIED", `Working directory is outside policy read roots: ${virtualCwd}`, { virtualCwd, hostCwd, profile: this.profileName });
+      throw new AponiaError("POLICY_CWD_DENIED", `Working directory is outside policy read roots: ${virtualCwd}`, { virtualCwd, hostCwd, profile: this.profileName });
     }
     physicalCheck(hostCwd, this.allowedHostRoots("read"), "read");
   }
@@ -86,17 +86,17 @@ export class PolicyGate {
    *   直接报错，尽早失败而不是交给 spawn。
    *
    * @param executable 宿主可执行文件路径
-   * @throws {PosixLoomError} POLICY_EXECUTABLE_DENIED -- release 模式下可执行文件在 RuntimeRoot 之外
-   * @throws {PosixLoomError} POLICY_EXECUTABLE_MISSING -- 可执行文件不存在
+   * @throws {AponiaError} POLICY_EXECUTABLE_DENIED -- release 模式下可执行文件在 RuntimeRoot 之外
+   * @throws {AponiaError} POLICY_EXECUTABLE_MISSING -- 可执行文件不存在
    */
   assertExecutable(executable: HostPath): void {
     if (this.trusted) return;
     const resolved = resolve(executable);
     const runtimeOwned = isHostPathInside(this.snapshot.runtimeRoot, resolved);
     if (this.snapshot.manifest.mode === "release" && !runtimeOwned) {
-      throw new PosixLoomError("POLICY_EXECUTABLE_DENIED", "Release execution cannot use an executable outside RuntimeRoot", { executable: resolved });
+      throw new AponiaError("POLICY_EXECUTABLE_DENIED", "Release execution cannot use an executable outside RuntimeRoot", { executable: resolved });
     }
-    if (!existsSync(resolved)) throw new PosixLoomError("POLICY_EXECUTABLE_MISSING", `Executable does not exist: ${resolved}`, { executable: resolved });
+    if (!existsSync(resolved)) throw new AponiaError("POLICY_EXECUTABLE_MISSING", `Executable does not exist: ${resolved}`, { executable: resolved });
     // Reject symlinks/junctions in the executable path. Lexical containment alone
     // is insufficient because a reparse point can redirect spawn outside RuntimeRoot.
     if (runtimeOwned) {
@@ -107,7 +107,7 @@ export class PolicyGate {
         try { details = lstatSync(current); }
         catch { break; }
         if (details.isSymbolicLink()) {
-          throw new PosixLoomError("POLICY_EXECUTABLE_DENIED", "Executable path contains a symbolic link or junction", { executable: resolved, path: current });
+          throw new AponiaError("POLICY_EXECUTABLE_DENIED", "Executable path contains a symbolic link or junction", { executable: resolved, path: current });
         }
         if (current === runtimeRoot) break;
         const parent = dirname(current);
@@ -162,12 +162,12 @@ export class PolicyGate {
    * @param hostPath 待访问的宿主路径
    * @param intent 访问意图
    * @returns 本次物理校验结果，供路径决策复用；trusted 返回 not-applicable。
-   * @throws {PosixLoomError} POLICY_RUNTIME_READ_ONLY -- 只读运行时根收到写/创建意图
+   * @throws {AponiaError} POLICY_RUNTIME_READ_ONLY -- 只读运行时根收到写/创建意图
    */
   assertPath(hostPath: HostPath, intent: PathIntent): PathDecision["physicalCheck"] {
     if (this.trusted) return "not-applicable";
     if (this.profile.runtimeReadOnly && (intent === "write" || intent === "create") && isHostPathInside(this.snapshot.runtimeRoot, hostPath)) {
-      throw new PosixLoomError("POLICY_RUNTIME_READ_ONLY", "RuntimeRoot is read-only under workspace-guard", { hostPath, intent });
+      throw new AponiaError("POLICY_RUNTIME_READ_ONLY", "RuntimeRoot is read-only under workspace-guard", { hostPath, intent });
     }
     return physicalCheck(hostPath, this.allowedHostRoots(intent), intent);
   }

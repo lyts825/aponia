@@ -1,13 +1,13 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { EnvironmentSecretProvider, type SecretProvider } from "./secrets.js";
 import { inFileLane, readBoundedJson, writeAtomicJson } from "./state-files.js";
 
 interface Entry { reference: string; iv: string; tag: string; encrypted: string; updatedAt: string }
 interface Vault { schemaVersion: 1; entries: Entry[] }
 const MAX_BYTES = 4 * 1024 * 1024;
-function invalid(message: string): never { throw new PosixLoomError("SECRET_VAULT_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("SECRET_VAULT_INVALID", message); }
 function reference(value: string): void {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)) invalid("Secret reference is invalid");
 }
@@ -15,13 +15,13 @@ function reference(value: string): void {
 /** The encryption key belongs to the host environment and is never saved with the vault. */
 export class SecretStore implements SecretProvider {
   readonly path: string;
-  constructor(dataRoot: string, private readonly keySource = () => process.env.POSIXLOOM_VAULT_KEY) {
+  constructor(dataRoot: string, private readonly keySource = () => process.env.APONIA_VAULT_KEY) {
     this.path = join(dataRoot, "secrets", "vault.json");
   }
   private key(): Buffer {
     const text = this.keySource();
     const key = Buffer.from(text ?? "", "base64");
-    if (!text || key.length !== 32 || key.toString("base64") !== text) throw new PosixLoomError("SECRET_VAULT_LOCKED", "Set POSIXLOOM_VAULT_KEY to a Base64-encoded 32-byte key in the server environment");
+    if (!text || key.length !== 32 || key.toString("base64") !== text) throw new AponiaError("SECRET_VAULT_LOCKED", "Set APONIA_VAULT_KEY to a Base64-encoded 32-byte key in the server environment");
     return key;
   }
   get unlocked(): boolean { try { this.key(); return true; } catch { return false; } }

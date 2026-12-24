@@ -33,7 +33,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isSafeRuntimeId, selectRuntime } from "./config.js";
 import { readJsonSafe, REQUIRED_RUNTIME_COMPONENTS, RuntimeManager, validateRuntimeManifest } from "./runtime.js";
 import type { RuntimeManifest } from "./types.js";
@@ -88,7 +88,7 @@ export class RuntimeUpdater {
    * @returns 有可用更新时携带 release；否则返回对应的非安装状态。
    * @throws UPDATE_SIGNATURE_REQUIRED / UPDATE_FEED_INVALID / UPDATE_CHANNEL_MISMATCH /
    *         UPDATE_SIGNATURE_INVALID / UPDATE_RESOURCE_TOO_LARGE / UPDATE_HTTP_FAILED /
-   *         UPDATE_STATE_INVALID 等来自各环节的 PosixLoomError。
+   *         UPDATE_STATE_INVALID 等来自各环节的 AponiaError。
    */
   async check(options: { force?: boolean } = {}): Promise<UpdateCheckResult> {
     const config = this.runtime.config.runtime.updates;
@@ -96,7 +96,7 @@ export class RuntimeUpdater {
     if (!config.feedUrl) return { status: "not-configured" };
     // 签名不可关闭：release 模式（或非 development 源）下关闭签名验证直接拒绝。
     if ((this.runtime.snapshot.source !== "development" || this.runtime.snapshot.manifest.mode === "release") && !config.requireSignature) {
-      throw new PosixLoomError("UPDATE_SIGNATURE_REQUIRED", "Release Runtime updates cannot disable feed signature verification");
+      throw new AponiaError("UPDATE_SIGNATURE_REQUIRED", "Release Runtime updates cannot disable feed signature verification");
     }
     const state = await this.withMetadataLock(() => readState(this.statePath));
     // 间隔门控：距上次检查不足 checkIntervalMs 则跳过本次拉取（force 可强制）。
@@ -109,7 +109,7 @@ export class RuntimeUpdater {
       try {
         feed = JSON.parse(bytes.toString("utf8")) as RuntimeUpdateFeed;
       } catch (error) {
-        throw new PosixLoomError("UPDATE_FEED_INVALID", "Update feed is not valid JSON", { cause: String(error) });
+        throw new AponiaError("UPDATE_FEED_INVALID", "Update feed is not valid JSON", { cause: String(error) });
       }
       verifyUpdateFeed(feed, config.channel, config.requireSignature, config.trustedKeys);
       // 按本机平台过滤候选并降序排序（semver 主序、updateSequence 次序），
@@ -133,7 +133,7 @@ export class RuntimeUpdater {
       try {
         await this.recordStatus({ lastError: String(error) });
       } catch (recordError) {
-        if (error instanceof PosixLoomError) error.details.stateRecordError = String(recordError);
+        if (error instanceof AponiaError) error.details.stateRecordError = String(recordError);
       }
       throw error;
     }
@@ -158,7 +158,7 @@ export class RuntimeUpdater {
       try {
         await this.recordStatus({ lastCheckedAt: undefined, lastError: String(error) });
       } catch (recordError) {
-        if (error instanceof PosixLoomError) error.details.stateRecordError = String(recordError);
+        if (error instanceof AponiaError) error.details.stateRecordError = String(recordError);
       }
       throw error;
     }
@@ -171,7 +171,7 @@ export class RuntimeUpdater {
     for (;;) {
       try { lock = await this.acquireLock(join(this.updateRoot, "update.lock")); break; }
       catch (error) {
-        if (!(error instanceof PosixLoomError) || error.code !== "UPDATE_ALREADY_RUNNING" || performance.now() >= deadline) throw error;
+        if (!(error instanceof AponiaError) || error.code !== "UPDATE_ALREADY_RUNNING" || performance.now() >= deadline) throw error;
         await delay(25);
       }
     }
@@ -214,7 +214,7 @@ export class RuntimeUpdater {
     // A broken selection may be repaired with an older release. Once a healthy
     // replacement is selected, the stale recovery flag must not allow downgrades.
     if (this.runtime.recoveryRequired) return { selection };
-    throw new PosixLoomError("UPDATE_CURRENT_INVALID", "The selected Runtime is missing or invalid; use recovery mode to repair it", { runtimeId: selected.id, source: selected.source });
+    throw new AponiaError("UPDATE_CURRENT_INVALID", "The selected Runtime is missing or invalid; use recovery mode to repair it", { runtimeId: selected.id, source: selected.source });
   }
 
   /**
@@ -251,19 +251,19 @@ export class RuntimeUpdater {
         return { status: "up-to-date", runtimeId: current.selection.runtimeId };
       }
       // 阶段 1 入参复核：runtimeId 将成为 versions/ 子目录名，再次确保安全字符集。
-      if (!isSafeRuntimeId(release.runtimeId)) throw new PosixLoomError("UPDATE_RUNTIME_ID_INVALID", "Update Runtime id is invalid", { runtimeId: release.runtimeId });
+      if (!isSafeRuntimeId(release.runtimeId)) throw new AponiaError("UPDATE_RUNTIME_ID_INVALID", "Update Runtime id is invalid", { runtimeId: release.runtimeId });
       // 阶段 2 下载：归档格式仅支持 zip；下载地址相对 feedUrl 解析，
       // 流式落盘并同步计算 SHA-256（requestTimeoutMs 超时、maxDownloadBytes 上限、"wx" 独占创建）。
-      if (release.archiveFormat && release.archiveFormat !== "zip") throw new PosixLoomError("UPDATE_ARCHIVE_FORMAT_UNSUPPORTED", "Only ZIP Runtime update archives are supported", { archiveFormat: release.archiveFormat });
+      if (release.archiveFormat && release.archiveFormat !== "zip") throw new AponiaError("UPDATE_ARCHIVE_FORMAT_UNSUPPORTED", "Only ZIP Runtime update archives are supported", { archiveFormat: release.archiveFormat });
       const resource = resolveUpdateResource(this.runtime.config.runtime.updates.feedUrl ?? "", release.archiveUrl);
       const downloaded = await downloadAndHash(resource, archive, this.runtime.config.runtime.updates.requestTimeoutMs, this.runtime.config.runtime.updates.maxDownloadBytes);
       // 阶段 3 完整性比对：SHA-256 必须与签名 feed 声明一致（哈希是归档可信的最终裁判）；
       // feed 声明 archiveBytes 时字节数也必须一致，与哈希形成双重防篡改/防截断。
       if (downloaded.sha256.toLowerCase() !== release.archiveSha256.toLowerCase()) {
-        throw new PosixLoomError("UPDATE_ARCHIVE_HASH_MISMATCH", "Downloaded Runtime archive hash does not match the signed feed", { expected: release.archiveSha256, actual: downloaded.sha256 });
+        throw new AponiaError("UPDATE_ARCHIVE_HASH_MISMATCH", "Downloaded Runtime archive hash does not match the signed feed", { expected: release.archiveSha256, actual: downloaded.sha256 });
       }
       if (release.archiveBytes !== undefined && downloaded.bytes !== release.archiveBytes) {
-        throw new PosixLoomError("UPDATE_ARCHIVE_SIZE_MISMATCH", "Downloaded Runtime archive size does not match the signed feed", { expected: release.archiveBytes, actual: downloaded.bytes });
+        throw new AponiaError("UPDATE_ARCHIVE_SIZE_MISMATCH", "Downloaded Runtime archive size does not match the signed feed", { expected: release.archiveBytes, actual: downloaded.bytes });
       }
       // 阶段 4 解压：解压到全新的 staging 目录（先建目录，ExtractToDirectory 需要目标存在）；
       // 内嵌脚本自带 Zip Slip、重复条目、条目数与展开大小防护，见 extractZip。
@@ -273,32 +273,32 @@ export class RuntimeUpdater {
       // 阶段 5 候选定位：符号链接一律禁止（可指向归档外，绕过整树校验）；
       // archiveRoot 必须是安全相对路径且不得越出 staging 目录。
       const archiveRoot = release.archiveRoot ?? ".";
-      if (!safeRelativePath(archiveRoot) && archiveRoot !== ".") throw new PosixLoomError("UPDATE_ARCHIVE_ROOT_INVALID", "archiveRoot must be a safe relative path", { archiveRoot });
+      if (!safeRelativePath(archiveRoot) && archiveRoot !== ".") throw new AponiaError("UPDATE_ARCHIVE_ROOT_INVALID", "archiveRoot must be a safe relative path", { archiveRoot });
       const candidate = resolve(staging, archiveRoot);
-      if (!pathIsInside(staging, candidate)) throw new PosixLoomError("UPDATE_ARCHIVE_ROOT_INVALID", "archiveRoot escapes the staging directory", { archiveRoot });
+      if (!pathIsInside(staging, candidate)) throw new AponiaError("UPDATE_ARCHIVE_ROOT_INVALID", "archiveRoot escapes the staging directory", { archiveRoot });
       // 阶段 6 manifest 身份：runtimeId/semver/updateSequence 与 mode=release 必须
       // 与签名 feed 完全一致，防止「张冠李戴」的归档冒充目标版本。
       const manifestPath = join(candidate, "manifest.json");
       const manifest = readJsonSafe<RuntimeManifest>(manifestPath);
-      if (!manifest) throw new PosixLoomError("UPDATE_MANIFEST_MISSING", "Runtime update has no manifest.json");
+      if (!manifest) throw new AponiaError("UPDATE_MANIFEST_MISSING", "Runtime update has no manifest.json");
       if (manifest.runtimeId !== release.runtimeId || manifest.runtimeSemver !== release.runtimeSemver || (manifest.updateSequence ?? 0) !== (release.updateSequence ?? 0) || manifest.mode !== "release") {
-        throw new PosixLoomError("UPDATE_MANIFEST_IDENTITY_MISMATCH", "Runtime update manifest does not match the signed feed", { release, manifestRuntimeId: manifest.runtimeId, manifestRuntimeSemver: manifest.runtimeSemver, mode: manifest.mode });
+        throw new AponiaError("UPDATE_MANIFEST_IDENTITY_MISMATCH", "Runtime update manifest does not match the signed feed", { release, manifestRuntimeId: manifest.runtimeId, manifestRuntimeSemver: manifest.runtimeSemver, mode: manifest.mode });
       }
       // 阶段 7 manifest 哈希与整树校验：feed 声明 manifestSha256 时必须逐位一致
       // （用于识别「同 id 但内容不同」的版本）；validateRuntimeManifest 对候选目录
       // 全量校验（文件存在、哈希一致等），任何 FAIL 即拒绝安装。
       const candidateManifestHash = await hashFile(manifestPath);
       if (release.manifestSha256 && candidateManifestHash.toLowerCase() !== release.manifestSha256.toLowerCase()) {
-        throw new PosixLoomError("UPDATE_MANIFEST_HASH_MISMATCH", "Runtime update manifest hash does not match the signed feed");
+        throw new AponiaError("UPDATE_MANIFEST_HASH_MISMATCH", "Runtime update manifest hash does not match the signed feed");
       }
       const checks = validateRuntimeManifest(manifest, candidate);
       const failures = checks.filter((check) => check.level === "FAIL");
-      if (failures.length) throw new PosixLoomError("UPDATE_RUNTIME_VALIDATION_FAILED", "Downloaded Runtime failed validation", { failures });
+      if (failures.length) throw new AponiaError("UPDATE_RUNTIME_VALIDATION_FAILED", "Downloaded Runtime failed validation", { failures });
       // 阶段 8 基础组件：必须包含全部 REQUIRED_RUNTIME_COMPONENTS，
       // 保证更新后的环境仍能自举（缺基础命令会让 shell 环境不可用）。
       const required = new Set((manifest.required ?? []).map((entry) => typeof entry === "string" ? entry : entry.id));
       const missingBasics = REQUIRED_RUNTIME_COMPONENTS.filter((id) => !required.has(id));
-      if (missingBasics.length) throw new PosixLoomError("UPDATE_COMPONENTS_MISSING", "Runtime update does not contain all basic environment components", { missingBasics });
+      if (missingBasics.length) throw new AponiaError("UPDATE_COMPONENTS_MISSING", "Runtime update does not contain all basic environment components", { missingBasics });
       // 阶段 9 移入正式目录：目标不存在则 rename（同卷原子生效）；已存在则仅在
       // 「身份一致 + 校验通过 + manifest 哈希相同」时复用，否则视为冲突，绝不覆盖既有目录。
       const destination = join(this.runtime.config.dataRoot, "runtime", "versions", release.runtimeId);
@@ -310,7 +310,7 @@ export class RuntimeUpdater {
         const existingFailures = existing ? validateRuntimeManifest(existing, destination).filter((check) => check.level === "FAIL") : [{ id: "manifest", level: "FAIL", message: "missing" }];
         const existingManifestHash = existing ? await hashFile(existingManifestPath) : undefined;
         if (!existing || existing.runtimeId !== release.runtimeId || existing.runtimeSemver !== release.runtimeSemver || (existing.updateSequence ?? 0) !== (release.updateSequence ?? 0) || existing.mode !== "release" || existingFailures.length || existingManifestHash !== candidateManifestHash) {
-          throw new PosixLoomError("UPDATE_DESTINATION_CONFLICT", "A different or invalid Runtime directory already exists for the target id", {
+          throw new AponiaError("UPDATE_DESTINATION_CONFLICT", "A different or invalid Runtime directory already exists for the target id", {
             destination,
             candidateManifestHash,
             existingManifestHash,
@@ -340,8 +340,8 @@ export class RuntimeUpdater {
         try { await cleanup(); } catch (error) { cleanupErrors.push(String(error)); }
       }
       if (cleanupErrors.length > 0) {
-        if (operationError instanceof PosixLoomError) operationError.details.cleanupErrors = cleanupErrors;
-        else if (!operationError) throw new PosixLoomError("UPDATE_CLEANUP_FAILED", "Runtime update completed but cleanup failed", { cleanupErrors });
+        if (operationError instanceof AponiaError) operationError.details.cleanupErrors = cleanupErrors;
+        else if (!operationError) throw new AponiaError("UPDATE_CLEANUP_FAILED", "Runtime update completed but cleanup failed", { cleanupErrors });
       }
     }
   }
@@ -367,27 +367,27 @@ export class RuntimeUpdater {
     try {
       const state = await readState(this.statePath);
       const previous = state.history.shift();
-      if (!previous) throw new PosixLoomError("UPDATE_ROLLBACK_UNAVAILABLE", "No previous Runtime is available for rollback");
+      if (!previous) throw new AponiaError("UPDATE_ROLLBACK_UNAVAILABLE", "No previous Runtime is available for rollback");
       // data 源：回滚目标必须仍在 versions/ 目录且校验通过（防止回滚到已被删除/篡改的版本）。
       if (previous.source === "data") {
         const root = join(this.runtime.config.dataRoot, "runtime", "versions", previous.runtimeId);
         const manifest = readJsonSafe<RuntimeManifest>(join(root, "manifest.json"));
         const failures = manifest ? validateRuntimeManifest(manifest, root).filter((check) => check.level === "FAIL") : [{ id: "manifest", level: "FAIL", message: "missing" }];
-        if (!manifest || manifest.runtimeId !== previous.runtimeId || manifest.mode !== "release" || failures.length) throw new PosixLoomError("UPDATE_ROLLBACK_INVALID", "Previous Runtime is missing or invalid", { runtimeId: previous.runtimeId, failures });
+        if (!manifest || manifest.runtimeId !== previous.runtimeId || manifest.mode !== "release" || failures.length) throw new AponiaError("UPDATE_ROLLBACK_INVALID", "Previous Runtime is missing or invalid", { runtimeId: previous.runtimeId, failures });
       } else {
         // bundled/development 源：以发行包自带的 current 指针为基准校验，
         // 指针 id 必须与目标一致，manifest 的 mode 也须与来源匹配。
         const pointer = join(this.runtime.config.runRoot, "runtime", "current");
         let bundledId: string;
         try { bundledId = (await readFile(pointer, "utf8")).trim(); } catch (error) {
-          throw new PosixLoomError("UPDATE_ROLLBACK_INVALID", "Bundled Runtime pointer is missing or unreadable", { pointer, cause: String(error) });
+          throw new AponiaError("UPDATE_ROLLBACK_INVALID", "Bundled Runtime pointer is missing or unreadable", { pointer, cause: String(error) });
         }
         const expectedMode = previous.source === "development" ? "development" : "release";
         const root = join(this.runtime.config.runRoot, "runtime", "versions", previous.runtimeId);
         const manifest = readJsonSafe<RuntimeManifest>(join(root, "manifest.json"));
         const failures = manifest ? validateRuntimeManifest(manifest, root).filter((check) => check.level === "FAIL") : [{ id: "manifest", level: "FAIL", message: "missing" }];
         if (bundledId !== previous.runtimeId || !isSafeRuntimeId(bundledId) || !manifest || manifest.runtimeId !== previous.runtimeId || manifest.mode !== expectedMode || failures.length) {
-          throw new PosixLoomError("UPDATE_ROLLBACK_INVALID", "Bundled/development rollback target is missing or invalid", { runtimeId: previous.runtimeId, source: previous.source, bundledId, failures });
+          throw new AponiaError("UPDATE_ROLLBACK_INVALID", "Bundled/development rollback target is missing or invalid", { runtimeId: previous.runtimeId, source: previous.source, bundledId, failures });
         }
       }
       // 当前选择压回历史栈（支持连续回滚）；bundled/development 源传 undefined，
@@ -403,8 +403,8 @@ export class RuntimeUpdater {
       const cleanupErrors: string[] = [];
       try { await lock.release(); } catch (error) { cleanupErrors.push(String(error)); }
       if (cleanupErrors.length > 0) {
-        if (operationError instanceof PosixLoomError) operationError.details.cleanupErrors = cleanupErrors;
-        else if (!operationError) throw new PosixLoomError("UPDATE_CLEANUP_FAILED", "Runtime rollback completed but cleanup failed", { cleanupErrors });
+        if (operationError instanceof AponiaError) operationError.details.cleanupErrors = cleanupErrors;
+        else if (!operationError) throw new AponiaError("UPDATE_CLEANUP_FAILED", "Runtime rollback completed but cleanup failed", { cleanupErrors });
       }
     }
   }
@@ -452,13 +452,13 @@ export class RuntimeUpdater {
         }
         else await atomicWrite(pointer, previousPointer, runtimeRoot);
       } catch (rollbackError) {
-        throw new PosixLoomError("UPDATE_TRANSACTION_ROLLBACK_FAILED", "Update state commit failed and the Runtime pointer could not be restored", {
+        throw new AponiaError("UPDATE_TRANSACTION_ROLLBACK_FAILED", "Update state commit failed and the Runtime pointer could not be restored", {
           cause: String(error),
           rollbackCause: String(rollbackError),
           pointer,
         });
       }
-      throw new PosixLoomError("UPDATE_STATE_COMMIT_FAILED", "Update state commit failed; the Runtime pointer was restored", { cause: String(error) });
+      throw new AponiaError("UPDATE_STATE_COMMIT_FAILED", "Update state commit failed; the Runtime pointer was restored", { cause: String(error) });
     }
   }
 

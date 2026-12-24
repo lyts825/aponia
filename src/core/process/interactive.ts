@@ -1,4 +1,4 @@
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import { MAX_STREAM_CHUNK_BYTES } from "./output.js";
 import type { TerminalSize } from "../types.js";
 
@@ -65,7 +65,7 @@ export class InteractiveProcessController {
   private enqueue(event: InteractiveControlEvent, bytes = 0): Promise<void> {
     if (this.terminalError) return Promise.reject(this.terminalError);
     if (this.pendingBytes + bytes > MAX_PENDING_INTERACTIVE_BYTES || this.pendingEvents >= MAX_PENDING_INTERACTIVE_EVENTS) {
-      return Promise.reject(new PosixLoomError(
+      return Promise.reject(new AponiaError(
         "TERMINAL_INPUT_BUFFER_FULL",
         "Interactive input exceeded the pending delivery limit",
         { pendingBytes: this.pendingBytes, pendingEvents: this.pendingEvents },
@@ -106,11 +106,11 @@ export class InteractiveProcessController {
   /** 写入一段原始终端输入（单次上限 64 KiB）。 */
   write(data: Buffer | string): Promise<void> {
     if (this.terminalError) return Promise.reject(this.terminalError);
-    if (this.inputEnded) return Promise.reject(new PosixLoomError("TERMINAL_INPUT_CLOSED", "Interactive input is already closed"));
+    if (this.inputEnded) return Promise.reject(new AponiaError("TERMINAL_INPUT_CLOSED", "Interactive input is already closed"));
     const bytes = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data);
     if (!bytes) return Promise.resolve();
     if (bytes > MAX_STREAM_CHUNK_BYTES) {
-      return Promise.reject(new PosixLoomError("TERMINAL_INPUT_TOO_LARGE", "A terminal input event cannot exceed 64 KiB", { bytes }));
+      return Promise.reject(new AponiaError("TERMINAL_INPUT_TOO_LARGE", "A terminal input event cannot exceed 64 KiB", { bytes }));
     }
     const chunk = Buffer.from(data);
     return this.enqueue({ type: "input", data: chunk }, chunk.length);
@@ -140,14 +140,14 @@ export class InteractiveProcessController {
 
   /** @internal 由进程后端附加唯一 sink，并冲刷启动前队列。 */
   attach(sink: InteractiveSink): void {
-    if (this.sink) throw new PosixLoomError("TERMINAL_ALREADY_ATTACHED", "Interactive controller is already attached");
+    if (this.sink) throw new AponiaError("TERMINAL_ALREADY_ATTACHED", "Interactive controller is already attached");
     if (this.terminalError) throw this.terminalError;
     this.sink = sink;
     this.pump();
   }
 
   /** @internal 终止控制器并拒绝所有尚未送达的输入。 */
-  terminate(error: Error = new PosixLoomError("TERMINAL_CLOSED", "Interactive process has ended")): void {
+  terminate(error: Error = new AponiaError("TERMINAL_CLOSED", "Interactive process has ended")): void {
     if (this.terminalError) return;
     this.terminalError = error;
     this.sink = undefined;
@@ -168,6 +168,6 @@ export class InteractiveProcessController {
 /** 校验 ConPTY 支持的正整数字符视口。 */
 export function validateTerminalSize(size: TerminalSize): void {
   if (!Number.isSafeInteger(size.columns) || !Number.isSafeInteger(size.rows) || size.columns <= 0 || size.rows <= 0 || size.columns > 32767 || size.rows > 32767) {
-    throw new PosixLoomError("TERMINAL_SIZE_INVALID", "Terminal columns and rows must be integers between 1 and 32767", { ...size });
+    throw new AponiaError("TERMINAL_SIZE_INVALID", "Terminal columns and rows must be integers between 1 and 32767", { ...size });
   }
 }

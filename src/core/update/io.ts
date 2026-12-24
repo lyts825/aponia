@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import { isHistoryEntry, type UpdateState } from "./contracts.js";
 import { assertPathChainNoLinks } from "./paths.js";
 
@@ -32,18 +32,18 @@ export async function readResource(resource: string, timeoutMs: number, maxBytes
   if (!/^https?:\/\//i.test(resource)) {
     const path = resource.startsWith("file:") ? new URL(resource) : resource;
     const details = await stat(path);
-    if (details.size > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: details.size, maxBytes });
+    if (details.size > maxBytes) throw new AponiaError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: details.size, maxBytes });
     const contents = await readFile(path);
-    if (contents.length > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: contents.length, maxBytes });
+    if (contents.length > maxBytes) throw new AponiaError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: contents.length, maxBytes });
     return contents;
   }
   const controller = new AbortController();
   try {
     const response = await fetch(resource, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]), redirect: "follow" });
-    if (!response.ok) throw new PosixLoomError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
+    if (!response.ok) throw new AponiaError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
     const declared = Number(response.headers.get("content-length") ?? 0);
-    if (declared > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: declared, maxBytes });
-    if (!response.body) throw new PosixLoomError("UPDATE_HTTP_FAILED", "Update server returned an empty response body", { resource });
+    if (declared > maxBytes) throw new AponiaError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes: declared, maxBytes });
+    if (!response.body) throw new AponiaError("UPDATE_HTTP_FAILED", "Update server returned an empty response body", { resource });
     const stream = Readable.fromWeb(response.body as any);
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -51,7 +51,7 @@ export async function readResource(resource: string, timeoutMs: number, maxBytes
       for await (const chunk of stream) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         bytes += buffer.length;
-        if (bytes > maxBytes) throw new PosixLoomError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes, maxBytes });
+        if (bytes > maxBytes) throw new AponiaError("UPDATE_RESOURCE_TOO_LARGE", "Update resource exceeds the configured size limit", { resource, bytes, maxBytes });
         chunks.push(buffer);
       }
     } finally {
@@ -77,7 +77,7 @@ export async function downloadAndHash(resource: string, target: string, timeoutM
   const meter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       bytes += chunk.length;
-      if (bytes > maxBytes) callback(new PosixLoomError("UPDATE_ARCHIVE_TOO_LARGE", "Runtime archive exceeds the configured size limit", { maxBytes }));
+      if (bytes > maxBytes) callback(new AponiaError("UPDATE_ARCHIVE_TOO_LARGE", "Runtime archive exceeds the configured size limit", { maxBytes }));
       else { hash.update(chunk); callback(null, chunk); }
     },
   });
@@ -85,9 +85,9 @@ export async function downloadAndHash(resource: string, target: string, timeoutM
     const controller = new AbortController();
     try {
       const response = await fetch(resource, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]), redirect: "follow" });
-      if (!response.ok || !response.body) throw new PosixLoomError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
+      if (!response.ok || !response.body) throw new AponiaError("UPDATE_HTTP_FAILED", `Update server returned HTTP ${response.status}`, { resource, status: response.status });
       const declared = Number(response.headers.get("content-length") ?? 0);
-      if (declared > maxBytes) throw new PosixLoomError("UPDATE_ARCHIVE_TOO_LARGE", "Runtime archive exceeds the configured size limit", { declared, maxBytes });
+      if (declared > maxBytes) throw new AponiaError("UPDATE_ARCHIVE_TOO_LARGE", "Runtime archive exceeds the configured size limit", { declared, maxBytes });
       await pipeline(Readable.fromWeb(response.body as any), meter, createWriteStream(target, { flags: "wx" }));
     } finally { controller.abort(); }
   } else {
@@ -151,6 +151,6 @@ export async function readState(path: string): Promise<UpdateState> {
     };
   } catch (error: any) {
     if (error?.code === "ENOENT") return { history: [] };
-    throw new PosixLoomError("UPDATE_STATE_INVALID", `Unable to read update state: ${path}`, { path, cause: String(error) });
+    throw new AponiaError("UPDATE_STATE_INVALID", `Unable to read update state: ${path}`, { path, cause: String(error) });
   }
 }

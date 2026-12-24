@@ -1,5 +1,5 @@
 //! MSYS mount tables belong to the installation and user, not to a Bash process.
-//! The mutex coordinates only participating PosixLoom hosts; it is not a sandbox.
+//! The mutex coordinates only participating Aponia hosts; it is not a sandbox.
 use super::*;
 use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
@@ -17,7 +17,7 @@ impl ShellNamespaceGuard {
         timeout_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<NamespaceWait, String> {
-        let name = wide(&format!("Global\\PosixLoom.Shell.{key}"));
+        let name = wide(&format!("Global\\Aponia.Shell.{key}"));
         // Default user DACL, and deliberately non-inheritable. Mutex ownership is
         // released by Windows if this host thread/process terminates unexpectedly.
         let handle = OwnedHandle(unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) });

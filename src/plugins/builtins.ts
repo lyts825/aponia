@@ -5,7 +5,7 @@ import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { classify } from "../core/classifier.js";
 import { buildNativeEnv, buildPosixEnv } from "../core/env.js";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 import { runProcess } from "../core/process.js";
 import { DEFAULT_NATIVE_ADAPTERS, DEFAULT_REGISTRY } from "../core/registry.js";
 import { buildShellScript, canonicalShellHostPath, quotePosix, toMixedPath } from "../core/shell.js";
@@ -87,7 +87,7 @@ const nativePlanner: ExecutionPlanner = {
   build(context) {
     const { template, runtime, state, envDelta, cwdHost, commandId, sessionId, timeoutMs, terminal, policy } = context;
     if (template.backend !== "native") return undefined;
-    if (!template.executable || !template.argv) throw new PosixLoomError("PLAN_INVALID", "Native template is incomplete");
+    if (!template.executable || !template.argv) throw new AponiaError("PLAN_INVALID", "Native template is incomplete");
     policy.assertExecutable(template.executable);
     const plan: NativeExecutionPlan = {
       mode: "native",
@@ -115,11 +115,11 @@ const shellPlanner: ExecutionPlanner = {
     const { template, runtime, state, envDelta, virtualCwd, commandBody, commandId, sessionId, timeoutMs, terminal, statePolicy, policy } = context;
     if (template.backend !== "msys2") return undefined;
     const bash = runtime.findBash();
-    if (!bash) throw new PosixLoomError("BASH_NOT_FOUND", "MSYS2 Bash was not found; set POSIXLOOM_BASH or install a release Runtime");
+    if (!bash) throw new AponiaError("BASH_NOT_FOUND", "MSYS2 Bash was not found; set APONIA_BASH or install a release Runtime");
     policy.assertExecutable(bash);
     const envPosix = buildPosixEnv(state, envDelta, runtime.snapshot.runtimeRoot, runtime.config.dataRoot, virtualCwd);
-    const stateReportPath = join(runtime.config.dataRoot, "tmp", `posixloom-${commandId}.report`);
-    envPosix.POSIXLOOM_STATE_REPORT_PATH = toMixedPath(stateReportPath);
+    const stateReportPath = join(runtime.config.dataRoot, "tmp", `aponia-${commandId}.report`);
+    envPosix.APONIA_STATE_REPORT_PATH = toMixedPath(stateReportPath);
     const mountBootstrap: MountBootstrap[] = runtime.mountTable.entries.map((entry) => ({
       virtualPath: entry.virtualPath,
       hostPath: entry.hostPath,
@@ -151,9 +151,9 @@ const nativeBackend: ExecutionBackend = {
   id: "core.native-process",
   mode: "native",
   async execute({ plan, runtime, hostPath, signal, interactive, onOutput }) {
-    if (plan.mode !== "native") throw new PosixLoomError("BACKEND_PLAN_MISMATCH", "Native backend received a non-native plan");
+    if (plan.mode !== "native") throw new AponiaError("BACKEND_PLAN_MISMATCH", "Native backend received a non-native plan");
     const shellNamespace = process.platform === "win32" ? nativeShellNamespaceIdentity(plan.executable) : undefined;
-    if (shellNamespace && !hostPath) throw new PosixLoomError("NATIVE_HOST_MISSING", "Native commands using MSYS helpers require the Native Host for shared mount and process-tree coordination");
+    if (shellNamespace && !hostPath) throw new AponiaError("NATIVE_HOST_MISSING", "Native commands using MSYS helpers require the Native Host for shared mount and process-tree coordination");
     return runProcess({
       program: plan.executable,
       shellNamespace,
@@ -178,8 +178,8 @@ const shellBackend: ExecutionBackend = {
   id: "core.msys2-process",
   mode: "shell",
   async execute({ plan, runtime, hostPath, signal, interactive, onOutput }) {
-    if (plan.mode !== "shell") throw new PosixLoomError("BACKEND_PLAN_MISMATCH", "MSYS2 backend received a non-shell plan");
-    if (process.platform === "win32" && !hostPath) throw new PosixLoomError("NATIVE_HOST_MISSING", "Windows Shell execution requires the Native Host for shared MSYS mounts and process-tree isolation; run npm run build:host or use a complete Runtime");
+    if (plan.mode !== "shell") throw new AponiaError("BACKEND_PLAN_MISMATCH", "MSYS2 backend received a non-shell plan");
+    if (process.platform === "win32" && !hostPath) throw new AponiaError("NATIVE_HOST_MISSING", "Windows Shell execution requires the Native Host for shared MSYS mounts and process-tree isolation; run npm run build:host or use a complete Runtime");
     const shellNamespace = process.platform === "win32" ? shellNamespaceIdentity(plan.bashExecutable) : undefined;
     const bootstrapPath = `${plan.stateReportPath}.bootstrap`;
     let bootstrapCreated = false;

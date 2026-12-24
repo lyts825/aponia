@@ -8,9 +8,9 @@
     "/home": "$DATA/home",
     "/tmp": "$DATA/tmp",
     "/cache": "$DATA/cache",
-    "/posixloom/bin": "$RUNTIME_ROOT/shims",
-    "/posixloom/tools": "$RUNTIME_ROOT/native",
-    "/posixloom/runtime": "$RUNTIME_ROOT"
+    "/aponia/bin": "$RUNTIME_ROOT/shims",
+    "/aponia/tools": "$RUNTIME_ROOT/native",
+    "/aponia/runtime": "$RUNTIME_ROOT"
   },
   "session": {
     "defaultStatePolicy": "cwd-env",
@@ -48,7 +48,7 @@
       },
       "workspace-guard": {
         "mode": "guardrail",
-        "knownReadRoots": ["/workspace", "/home", "/tmp", "/cache", "/posixloom"],
+        "knownReadRoots": ["/workspace", "/home", "/tmp", "/cache", "/aponia"],
         "knownWriteRoots": ["/workspace", "/home", "/tmp", "/cache"],
         "runtimeReadOnly": true
       }

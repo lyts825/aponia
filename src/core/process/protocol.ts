@@ -1,4 +1,4 @@
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 export const NATIVE_PROTOCOL_VERSION = 1;
 export const NATIVE_MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
@@ -6,12 +6,12 @@ export const NATIVE_MAX_FRAME_BYTES = 16 * 1024 * 1024;
  * 把任意可 JSON 序列化的值编码为一帧：4 字节小端长度头 + UTF-8 JSON payload。
  * 长度前缀让对端无需分隔符扫描即可定界，同时也是 NATIVE_MAX_FRAME_BYTES
  * 的编码侧强制点。
- * @throws {PosixLoomError} NATIVE_FRAME_TOO_LARGE - payload 超过协议单帧上限。
+ * @throws {AponiaError} NATIVE_FRAME_TOO_LARGE - payload 超过协议单帧上限。
  */
 export function encodeNativeFrame(value: unknown): Buffer {
   const payload = Buffer.from(JSON.stringify(value), "utf8");
   // 发送侧同样受限，避免构造出对端必然拒绝的帧。
-  if (payload.length > NATIVE_MAX_FRAME_BYTES) throw new PosixLoomError("NATIVE_FRAME_TOO_LARGE", "Native Host frame exceeds the protocol limit", { bytes: payload.length });
+  if (payload.length > NATIVE_MAX_FRAME_BYTES) throw new AponiaError("NATIVE_FRAME_TOO_LARGE", "Native Host frame exceeds the protocol limit", { bytes: payload.length });
   const header = Buffer.allocUnsafe(4);
   header.writeUInt32LE(payload.length, 0);
   return Buffer.concat([header, payload]);
@@ -39,7 +39,7 @@ export class NativeFrameDecoder {
         this.headerBytes += count; offset += count;
         if (this.headerBytes < 4) continue;
         const length = this.header.readUInt32LE(0);
-        if (length > NATIVE_MAX_FRAME_BYTES) throw new PosixLoomError("NATIVE_FRAME_TOO_LARGE", "Native Host sent an oversized frame", { bytes: length });
+        if (length > NATIVE_MAX_FRAME_BYTES) throw new AponiaError("NATIVE_FRAME_TOO_LARGE", "Native Host sent an oversized frame", { bytes: length });
         this.payload = Buffer.allocUnsafe(length);
         this.payloadBytes = 0;
       }
@@ -48,14 +48,14 @@ export class NativeFrameDecoder {
       this.payloadBytes += count; offset += count;
       if (this.payloadBytes === this.payload.length) {
         try { frames.push(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(this.payload))); }
-        catch { throw new PosixLoomError("NATIVE_FRAME_INVALID", "Native Host sent invalid UTF-8 JSON"); }
+        catch { throw new AponiaError("NATIVE_FRAME_INVALID", "Native Host sent invalid UTF-8 JSON"); }
         this.headerBytes = 0; this.payload = undefined; this.payloadBytes = 0;
       }
     }
     return frames;
   }
   finish(): void {
-    if (this.headerBytes || this.payload) throw new PosixLoomError("NATIVE_FRAME_TRUNCATED", "Native Host closed with a partial frame", { bytes: this.headerBytes + this.payloadBytes });
+    if (this.headerBytes || this.payload) throw new AponiaError("NATIVE_FRAME_TRUNCATED", "Native Host closed with a partial frame", { bytes: this.headerBytes + this.payloadBytes });
   }
 }
 
@@ -85,16 +85,16 @@ interface NativeEvent {
  * 从而同时验证字母表、填充位置和填充位；不使用重复分组正则，避免大帧耗尽栈。
  * @param value 事件里的 data 字段（unknown，按不可信输入对待）。
  * @returns 解码后的二进制输出。
- * @throws {PosixLoomError} NATIVE_PROTOCOL_INVALID - 非字符串 / 长度非 4 的倍数 /
+ * @throws {AponiaError} NATIVE_PROTOCOL_INVALID - 非字符串 / 长度非 4 的倍数 /
  *                   字符或填充不合规 / 重编码结果与原文不一致。
  */
 function decodeCanonicalBase64(value: unknown): Buffer {
   if (typeof value !== "string" || value.length % 4 !== 0) {
-    throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host stream data is not canonical Base64");
+    throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host stream data is not canonical Base64");
   }
   // Node's decoder is permissive, so the exact round trip is mandatory.
   const decoded = Buffer.from(value, "base64");
-  if (decoded.toString("base64") !== value) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host stream data is not canonical Base64");
+  if (decoded.toString("base64") !== value) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host stream data is not canonical Base64");
   return decoded;
 }
 
@@ -110,8 +110,8 @@ function decodeCanonicalBase64(value: unknown): Buffer {
  * - exit/error 是终止事件，其后不允许再有任何事件；
  * - 未知事件类型一律拒绝--协议演进必须显式升版本，不做前向兼容。
  *
- * @throws {PosixLoomError} NATIVE_PROTOCOL_MISMATCH - 帧内 protocolVersion 与本侧不符。
- * @throws {PosixLoomError} NATIVE_PROTOCOL_INVALID - 其余一切乱序/重复/缺字段/未知类型。
+ * @throws {AponiaError} NATIVE_PROTOCOL_MISMATCH - 帧内 protocolVersion 与本侧不符。
+ * @throws {AponiaError} NATIVE_PROTOCOL_INVALID - 其余一切乱序/重复/缺字段/未知类型。
  */
 export class NativeEventValidator {
   constructor(private readonly allowPrestartStop = false) {}
@@ -129,51 +129,51 @@ export class NativeEventValidator {
    */
   accept(value: unknown): NativeEvent {
     // 事件必须是 JSON 对象；数组、标量、null 都不接受。
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host event must be a JSON object");
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host event must be a JSON object");
     const event = value as NativeEvent;
     // 每一帧都必须携带正确版本号；版本不符单列 MISMATCH，便于定位宿主版本错配。
     if (event.protocolVersion !== NATIVE_PROTOCOL_VERSION) {
-      throw new PosixLoomError("NATIVE_PROTOCOL_MISMATCH", `Native Host protocol mismatch: expected ${NATIVE_PROTOCOL_VERSION}, received ${event.protocolVersion ?? "missing"}`);
+      throw new AponiaError("NATIVE_PROTOCOL_MISMATCH", `Native Host protocol mismatch: expected ${NATIVE_PROTOCOL_VERSION}, received ${event.protocolVersion ?? "missing"}`);
     }
-    if (typeof event.type !== "string") throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host event type is required");
+    if (typeof event.type !== "string") throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host event type is required");
     if (event.type === "hello") {
       // hello 必须是第一帧：此前出现过任何事件（包括重复 hello）都算乱序。
-      if (this.hello || this.started || this.terminal) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host hello event is duplicated or out of order");
+      if (this.hello || this.started || this.terminal) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host hello event is duplicated or out of order");
       // 双方帧上限必须一致，否则本侧的 16MB 防线形同虚设。
-      if (event.maxFrameBytes !== NATIVE_MAX_FRAME_BYTES) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host frame limit does not match protocol v1");
+      if (event.maxFrameBytes !== NATIVE_MAX_FRAME_BYTES) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host frame limit does not match protocol v1");
       this.hello = true;
       return event;
     }
     // hello 之前不允许任何其他事件；终止事件之后也不允许任何事件。
-    if (!this.hello) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host sent data before protocol hello");
-    if (this.terminal) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host sent data after a terminal event");
+    if (!this.hello) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host sent data before protocol hello");
+    if (this.terminal) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host sent data after a terminal event");
     if (event.type === "started") {
       // pid 必须是正的安全整数；重复 started 视为违规。
-      if (this.started || !Number.isSafeInteger(event.pid) || (event.pid ?? 0) <= 0) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host started event is invalid or duplicated");
+      if (this.started || !Number.isSafeInteger(event.pid) || (event.pid ?? 0) <= 0) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host started event is invalid or duplicated");
       this.started = true;
       return event;
     }
     if (event.type === "stdout" || event.type === "stderr") {
       // 输出事件必须在 started 之后；data 在此同步做规范 Base64 验证并解码。
-      if (!this.started) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host emitted process output before started");
+      if (!this.started) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host emitted process output before started");
       return { ...event, decodedData: decodeCanonicalBase64(event.data) };
     }
     if (event.type === "exit") {
       // Namespace wait can stop without creating a child. Never accept a pre-start success.
       const waitingStop = this.allowPrestartStop && ((event.outcome === "cancelled" && event.code === 130) || (event.outcome === "timed-out" && event.code === 124));
       if ((!this.started && !waitingStop) || !["exited", "timed-out", "cancelled", "crashed"].includes(event.outcome ?? "") || !Number.isSafeInteger(event.code)) {
-        throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host exit event is invalid");
+        throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host exit event is invalid");
       }
       this.terminal = true;
       return event;
     }
     if (event.type === "error") {
       // error 是另一类终止事件：宿主侧执行失败，必须有非空 message。
-      if (typeof event.message !== "string" || !event.message) throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", "Native Host error event has no message");
+      if (typeof event.message !== "string" || !event.message) throw new AponiaError("NATIVE_PROTOCOL_INVALID", "Native Host error event has no message");
       this.terminal = true;
       return event;
     }
     // 未知类型：协议没有「忽略未知事件」的宽容度，直接拒绝。
-    throw new PosixLoomError("NATIVE_PROTOCOL_INVALID", `Unknown Native Host event type: ${event.type}`);
+    throw new AponiaError("NATIVE_PROTOCOL_INVALID", `Unknown Native Host event type: ${event.type}`);
   }
 }

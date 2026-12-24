@@ -63,7 +63,7 @@ const execution = (execute: boolean) => ({
   },
 });
 export const openApiDocument = {
-  openapi: "3.1.0", info: { title: "PosixLoom HTTP API", version: "1.0.0" },
+  openapi: "3.1.0", info: { title: "Aponia HTTP API", version: "1.0.0" },
   security: [{ bearerAuth: [] }],
   components: {
     securitySchemes: { bearerAuth: { type: "http", scheme: "bearer" } },

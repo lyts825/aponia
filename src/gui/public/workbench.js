@@ -5,7 +5,7 @@ export const activeJob = (job) => job?.status === "queued" || job?.status === "r
 export const jobStatus = (status) => ({ queued: "排队中", running: "运行中", completed: "已完成", failed: "失败", cancelled: "已取消", interrupted: "服务重启中断", skipped: "已跳过", pending: "待执行" })[status] || status || "—";
 
 export function storageKey(apiBaseUrl, kind = "sessions") {
-  return `posixloom:${new URL(apiBaseUrl).origin}:${kind}`;
+  return `aponia:${new URL(apiBaseUrl).origin}:${kind}`;
 }
 
 export function readSessionState(storage, apiBaseUrl) {

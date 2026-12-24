@@ -1,6 +1,6 @@
 /**
  * =============================================================================
- * PosixLoom 核心类型字典（纯类型契约，本文件不含任何运行时逻辑）
+ * Aponia 核心类型字典（纯类型契约，本文件不含任何运行时逻辑）
  * =============================================================================
  *
  * 【职责】
@@ -51,7 +51,7 @@
 
 /** 虚拟路径：POSIX 风格路径（以 "/" 开头，如 "/workspace/src"），是面向用户命令与策略的命名空间。 */
 export type VirtualPath = string;
-/** 宿主路径：真实 Windows 文件系统路径（如 "D:\posixloom\runtime\node\node.exe"），仅出现在路径翻译与进程执行层。 */
+/** 宿主路径：真实 Windows 文件系统路径（如 "D:\aponia\runtime\node\node.exe"），仅出现在路径翻译与进程执行层。 */
 export type HostPath = string;
 
 /**
@@ -97,7 +97,7 @@ export interface MountSpec {
 }
 
 /**
- * PosixLoom 运行时配置：config/defaults.json 与用户配置深度合并后的规范化形态，
+ * Aponia 运行时配置：config/defaults.json 与用户配置深度合并后的规范化形态，
  * 由 config.ts 加载并校验。共六大配置块：runtime/mounts（运行时与挂载）、
  * session（会话）、process（进程）、policy（策略）、observability（可观测
  * 性）、updates（更新）。
@@ -105,7 +105,7 @@ export interface MountSpec {
 export interface RuntimeConfig {
   /** 配置结构版本号，供将来配置演进时做兼容性判定。 */
   version: number;
-  /** 工作区块：workspace 为默认挂载到 /workspace 的宿主目录（可被 POSIXLOOM_WORKSPACE 覆盖）。 */
+  /** 工作区块：workspace 为默认挂载到 /workspace 的宿主目录（可被 APONIA_WORKSPACE 覆盖）。 */
   runtime: { workspace: string };
   /** 挂载表：虚拟挂载点 -> 宿主目录；值支持 $RUNTIME_ROOT / $DATA / $RUN 等变量替换。 */
   mounts: Record<string, string>;
@@ -194,7 +194,7 @@ export interface PolicyProfile {
 }
 
 /**
- * 运行时内单个组件（node / msys2 / mingit / ripgrep / posixloom / shims）的清单
+ * 运行时内单个组件（node / msys2 / mingit / ripgrep / aponia / shims）的清单
  * 条目，供 runtime.ts 做结构校验与 release 模式下的完整性比对。
  */
 export interface RuntimeComponentManifest {
@@ -507,7 +507,7 @@ export interface MountBootstrap {
 /**
  * shell 执行计划（判别字段 mode 为 "shell"）：经 MSYS2 Bash 解释执行。
  * 命令体作为脚本从 stdin 注入（bash --noprofile --norc -s），会话状态回写
- * 依赖 StateReport v1 临时文件协议（见 docs/protocols/state-report-v1.md）。
+ * 依赖 StateReport v1 临时文件协议。
  */
 export interface ShellExecutionPlan extends BaseExecutionPlan {
   mode: "shell";
@@ -517,7 +517,7 @@ export interface ShellExecutionPlan extends BaseExecutionPlan {
   commandBody: string;
   /** 虚拟 cwd，以 POSIX 形态进入 shell 环境。 */
   cwdVirtual: VirtualPath;
-  /** POSIX 风格环境变量（含 POSIXLOOM_STATE_REPORT_PATH、POSIXLOOM_SESSION_ID 等注入变量）。 */
+  /** POSIX 风格环境变量（含 APONIA_STATE_REPORT_PATH、APONIA_SESSION_ID 等注入变量）。 */
   envPosix: Record<string, string>;
   /** 计划生成时绑定的状态版本：StateReport 提交时比对，过期即 STATE_CONFLICT。 */
   baseStateVersion: bigint;

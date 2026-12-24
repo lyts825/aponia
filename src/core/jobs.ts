@@ -6,7 +6,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { TextDecoder } from "node:util";
 import { JobLogWriter, jobLines } from "./job-storage.js";
 import { FileFingerprinter, FingerprintScan } from "./file-fingerprints.js";
-import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { AponiaError, asAponiaError } from "./errors.js";
 import { acquireFileLock } from "./file-lock.js";
 import { isRecord, parseExecutionRequest } from "./execution-request.js";
 import { resolveSecretRefs, type SecretProvider } from "./secrets.js";
@@ -19,7 +19,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isHostPathInside, normalizeVirtual, physicalCheck } from "./path.js";
 import { PolicyGate } from "./policy.js";
 import { InteractiveProcessController, validateTerminalSize } from "./process.js";
-import type { PosixLoomService } from "./service.js";
+import type { AponiaService } from "./service.js";
 import type { CommandOutcome, ExecutionPreview, StatePolicy, TerminalSize } from "./types.js";
 
 export interface JobStep {
@@ -160,9 +160,9 @@ const activeStores = new Set<string>();
 const terminal = (status: JobStatus) => status !== "queued" && status !== "running";
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const now = () => new Date().toISOString();
-function fail(code: string, message: string): never { throw new PosixLoomError(code, message); }
+function fail(code: string, message: string): never { throw new AponiaError(code, message); }
 function jobError(error: unknown): JobError {
-  const parsed = asPosixLoomError(error, "JOB_FAILED");
+  const parsed = asAponiaError(error, "JOB_FAILED");
   return { code: parsed.code.slice(0, 128), message: parsed.message.slice(0, 1024) };
 }
 function safeInteger(value: number, minimum: number, maximum: number, field: string): void {
@@ -207,7 +207,7 @@ export class JobManager {
   private readonly ioMetrics = { appends: 0, writeMs: 0, maxWriteMs: 0, maxPendingBytes: 0, restoreMs: 0 };
   storageMetrics(): Readonly<typeof this.ioMetrics> { return { ...this.ioMetrics }; }
 
-  private constructor(private readonly service: PosixLoomService, options: JobManagerOptions) {
+  private constructor(private readonly service: AponiaService, options: JobManagerOptions) {
     const configured = (service.runtime.config.runtime as typeof service.runtime.config.runtime & { jobs?: JobManagerOptions }).jobs;
     this.options = { ...DEFAULTS, ...configured };
     for (const key of Object.keys(DEFAULTS) as Array<keyof typeof DEFAULTS>) {
@@ -224,7 +224,7 @@ export class JobManager {
     this.secretProvider = options.secretProvider ?? new RuntimeSecretProvider(service.runtime.config.dataRoot);
   }
 
-  static async create(service: PosixLoomService, options: JobManagerOptions = {}): Promise<JobManager> {
+  static async create(service: AponiaService, options: JobManagerOptions = {}): Promise<JobManager> {
     const manager = new JobManager(service, options);
     manager.acquireLock();
     try {
@@ -251,8 +251,8 @@ export class JobManager {
         try { process.kill(pid, 0); return false; }
         catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
       },
-      busyError: () => new PosixLoomError("JOB_STORE_LOCKED", "Another process owns this job store"),
-      unsafeError: () => new PosixLoomError("JOB_STORE_LOCKED", "Job store lock is invalid"),
+      busyError: () => new AponiaError("JOB_STORE_LOCKED", "Another process owns this job store"),
+      unsafeError: () => new AponiaError("JOB_STORE_LOCKED", "Job store lock is invalid"),
     });
     activeStores.add(this.storeKey);
   }
@@ -895,7 +895,7 @@ export class JobManager {
     const includedSet = new Set(included);
     if (!isRecord(options) || Object.keys(options).some((key) => !["sessionId", "acceptChanges"].includes(key)) || (options.acceptChanges !== undefined && typeof options.acceptChanges !== "boolean") || (options.sessionId !== undefined && typeof options.sessionId !== "string")) fail("JOB_REQUEST_INVALID", "Invalid resume options");
     const recovery = this.recovery(id);
-    if (recovery.changes.length && !options.acceptChanges) throw new PosixLoomError("JOB_RECOVERY_CHANGED", "Review recovery changes and resubmit with acceptChanges: true", { changes: recovery.changes });
+    if (recovery.changes.length && !options.acceptChanges) throw new AponiaError("JOB_RECOVERY_CHANGED", "Review recovery changes and resubmit with acceptChanges: true", { changes: recovery.changes });
     const steps: JobStep[] = source.record.steps.filter((step) => includedSet.has(step.id)).map((step) => ({
       id: step.id,
       input: step.input,

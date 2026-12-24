@@ -1,8 +1,8 @@
 /**
- * sync-components.mjs —— PosixLoom 环境组件供应链同步脚本。
+ * sync-components.mjs —— Aponia 环境组件供应链同步脚本。
  *
  * 用途：从受信任的上游发布轨道（Node.js LTS、GitHub Releases）解析、下载、
- * 校验并物化 PosixLoom 所需的四个第三方环境组件（node / msys2 / mingit / ripgrep），
+ * 校验并物化 Aponia 所需的四个第三方环境组件（node / msys2 / mingit / ripgrep），
  * 产出完整的组件输出目录，并维护可复现的组件锁文件 components.lock.json。
  *
  * 运行方式（三选一的模式参数）：
@@ -41,7 +41,7 @@ const buildTimestamp = () => {
   const epoch = Number.parseInt(process.env.SOURCE_DATE_EPOCH ?? "", 10);
   return Number.isSafeInteger(epoch) && epoch >= 0 ? new Date(epoch * 1000).toISOString() : new Date().toISOString();
 };
-// PosixLoom 唯一允许的四个第三方环境组件；核心代码（posixloom 宿主、shim 等）不属于环境组件供应链
+// Aponia 唯一允许的四个第三方环境组件；核心代码（aponia 宿主、shim 等）不属于环境组件供应链
 const COMPONENT_IDS = ["node", "msys2", "mingit", "ripgrep"];
 // 下载与解包的资源安全上限：单归档 1 GiB、条目数 20 万、解压后总大小 8 GiB
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
@@ -205,7 +205,7 @@ function githubToken() {
 
 /** 构造 GitHub API 请求头（Accept / User-Agent，有令牌时附带 Bearer 授权）。 */
 function githubHeaders() {
-  const headers = { Accept: "application/vnd.github+json", "User-Agent": "posixloom-component-sync" };
+  const headers = { Accept: "application/vnd.github+json", "User-Agent": "aponia-component-sync" };
   const token = githubToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
@@ -618,7 +618,7 @@ async function copyLicensePath(componentRoot, licenseRoot, relativePath) {
  * 树哈希与文件数，任何偏差立即失败——锁定组件必须能按锁文件原样重建，
  * 树的任何变更都被拒绝。
  * 之后：收集策略声明的许可证（至少一个，否则失败）、生成第三方组件清单
- * THIRD_PARTY_COMPONENTS.json、输出标记 .posixloom-components-output.json
+ * THIRD_PARTY_COMPONENTS.json、输出标记 .aponia-components-output.json
  * （swapOutput 用它识别受管理目录）以及 resolved-components.json
  * （描述各组件在输出目录中的最终位置）。
  * 失败时清理暂存目录，绝不留下半成品输出。
@@ -634,7 +634,7 @@ async function materialize(policy, releases, expectedLock, outputRoot, cacheRoot
   // 暂存目录带随机后缀，与现有输出目录隔离；全部成功后才由 swapOutput 原子换入
   const next = join(parent, `.components-next-${randomUUID()}`);
   // 解包在系统临时目录进行，输出目录中不会出现归档中间产物
-  const extractionRoot = await mkdtemp(join(tmpdir(), "posixloom-components-"));
+  const extractionRoot = await mkdtemp(join(tmpdir(), "aponia-components-"));
   await mkdir(parent, { recursive: true });
   await mkdir(next, { recursive: false });
   const records = {};
@@ -688,7 +688,7 @@ async function materialize(policy, releases, expectedLock, outputRoot, cacheRoot
     };
     await writeFile(join(next, "licenses", "THIRD_PARTY_COMPONENTS.json"), `${JSON.stringify(notice, null, 2)}\n`, "utf8");
     // 输出标记：swapOutput 依赖它确认旧输出确由本脚本管理，避免误删无关目录
-    await writeFile(join(next, ".posixloom-components-output.json"), `${JSON.stringify({ schemaVersion: 1, platform: "win32-x64" }, null, 2)}\n`, "utf8");
+    await writeFile(join(next, ".aponia-components-output.json"), `${JSON.stringify({ schemaVersion: 1, platform: "win32-x64" }, null, 2)}\n`, "utf8");
     // 组件位置描述：把每个组件根 / 入口的最终路径交给后续打包流程
     const descriptor = {
       schemaVersion: 1,
@@ -712,7 +712,7 @@ async function materialize(policy, releases, expectedLock, outputRoot, cacheRoot
 
 /**
  * 把物化完成的暂存目录原子换入为正式输出目录。
- * 行为：现有输出目录只有在携带 .posixloom-components-output.json 标记时才允许替换
+ * 行为：现有输出目录只有在携带 .aponia-components-output.json 标记时才允许替换
  * （防止误删用户自定义目录）；先 rename 为备份，再换入新目录，随后执行
  * afterSwap 回调（--refresh 模式在此原子写新锁文件，保证输出与锁一起生效）。
  * 若换入或回调失败，删除半成品并回滚备份，恢复原有输出。
@@ -724,7 +724,7 @@ async function swapOutput(next, outputRoot, afterSwap) {
   const backup = `${outputRoot}.previous-${randomUUID()}`;
   const hadOutput = await exists(outputRoot);
   if (hadOutput) {
-    const marker = join(outputRoot, ".posixloom-components-output.json");
+    const marker = join(outputRoot, ".aponia-components-output.json");
     if (!await exists(marker)) throw new Error(`refusing to replace an unmanaged component output directory: ${outputRoot}`);
     await rename(outputRoot, backup);
   }

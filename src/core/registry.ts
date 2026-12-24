@@ -23,7 +23,7 @@
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { findOnPath } from "./executable.js";
 import { MountTable, translatePathToken } from "./path.js";
 import { PolicyGate } from "./policy.js";
@@ -47,7 +47,7 @@ export interface NativeCommandAdapter {
  * 解析规则：
  * - node 优先使用运行时自带的 node 可执行文件（runtimeRoot/node）；release 模式下
  *   缺失即返回 undefined（fail-closed），development 模式回退到当前宿主进程自身
- *   （process.execPath，即运行 PosixLoom 的那个 node）；
+ *   （process.execPath，即运行 Aponia 的那个 node）；
  * - 其他命令把 "$RUNTIME_ROOT/" 前缀展开为 snapshot.runtimeRoot 下的实际路径；
  * - release 模式下任何未命中都返回 undefined（绝不回退 PATH 查找，避免执行未经
  *   供应链校验的外部二进制）；development 模式允许回退到 PATH。
@@ -549,7 +549,7 @@ export class NativeRegistry {
    *          - adapter：适配器翻译结果（改写后的 argv 与 pathDecisions）。
    *          命令不在注册表、或可执行文件不可用（release 模式 fail-closed 不回退
    *          PATH）时返回 undefined，即 miss，调用方回退 MSYS2 后端。
-   * @throws 策略校验失败时抛 PosixLoomError（POLICY_PATH_DENIED /
+   * @throws 策略校验失败时抛 AponiaError（POLICY_PATH_DENIED /
    *         POLICY_EXECUTABLE_DENIED / POLICY_EXECUTABLE_MISSING 等）。
    *         注意：抛错表示"策略拒绝"，与返回 undefined 的"miss"语义不同。
    */
@@ -567,14 +567,14 @@ export class NativeRegistry {
     // 3) 按 adapterId 前缀选择适配器，完成参数级路径翻译（只改写 argv，不执行命令）。
     const adapterPlugin = this.adapters.find((candidate) => candidate.id === descriptor.adapterId);
     if (!adapterPlugin) {
-      throw new PosixLoomError("REGISTRY_ADAPTER_MISSING", `Native command ${descriptor.name} references an unavailable adapter: ${descriptor.adapterId}`, {
+      throw new AponiaError("REGISTRY_ADAPTER_MISSING", `Native command ${descriptor.name} references an unavailable adapter: ${descriptor.adapterId}`, {
         command: descriptor.name,
         adapterId: descriptor.adapterId,
       });
     }
     const adapter = adapterPlugin.adapt([...argv], table, gate);
     if (!adapter || !Array.isArray(adapter.argv) || adapter.argv.some((argument) => typeof argument !== "string") || !Array.isArray(adapter.decisions)) {
-      throw new PosixLoomError("REGISTRY_ADAPTER_INVALID", `Native adapter returned an invalid result: ${adapterPlugin.id}`, { adapterId: adapterPlugin.id, command });
+      throw new AponiaError("REGISTRY_ADAPTER_INVALID", `Native adapter returned an invalid result: ${adapterPlugin.id}`, { adapterId: adapterPlugin.id, command });
     }
     // 4) 策略断言：守卫模式下校验可执行文件必须位于 runtimeRoot 内（release）且确实存在；失败抛错而非回退。
     gate.assertExecutable(executable);
@@ -594,41 +594,41 @@ export class NativeRegistry {
    * 规则二：executable 不得包含 "runtime/current/" -- 该目录指向运行时切换用的
    * "当前"目标，其内容未经过清单与哈希校验，注册表引用它会绕过供应链验证。
    *
-   * @throws PosixLoomError 错误码固定为 REGISTRY_INVALID。
+   * @throws AponiaError 错误码固定为 REGISTRY_INVALID。
    */
   validate(): void {
     const commandNames = new Set<string>();
     const adapterIds = new Set<string>();
     for (const adapter of this.adapters) {
       if (typeof adapter.id !== "string" || !NATIVE_ADAPTER_ID.test(adapter.id) || typeof adapter.adapt !== "function" || adapterIds.has(adapter.id)) {
-        throw new PosixLoomError("REGISTRY_INVALID", `Invalid or duplicate Native adapter: ${adapter.id}`);
+        throw new AponiaError("REGISTRY_INVALID", `Invalid or duplicate Native adapter: ${adapter.id}`);
       }
       adapterIds.add(adapter.id);
     }
     for (const descriptor of this.descriptors) {
       // 字段完整性检查。
       if (typeof descriptor.name !== "string" || !NATIVE_COMMAND_NAME.test(descriptor.name) || typeof descriptor.executable !== "string" || !descriptor.executable || typeof descriptor.adapterId !== "string" || !NATIVE_ADAPTER_ID.test(descriptor.adapterId) || typeof descriptor.shellEquivalent !== "boolean") {
-        throw new PosixLoomError("REGISTRY_INVALID", `Invalid Native registry entry: ${JSON.stringify(descriptor)}`);
+        throw new AponiaError("REGISTRY_INVALID", `Invalid Native registry entry: ${JSON.stringify(descriptor)}`);
       }
       if (commandNames.has(descriptor.name)) {
-        throw new PosixLoomError("REGISTRY_INVALID", `Duplicate Native registry command: ${descriptor.name}`);
+        throw new AponiaError("REGISTRY_INVALID", `Duplicate Native registry command: ${descriptor.name}`);
       }
       commandNames.add(descriptor.name);
       if (!adapterIds.has(descriptor.adapterId)) {
-        throw new PosixLoomError("REGISTRY_INVALID", `Native registry entry references an unavailable adapter: ${descriptor.name}/${descriptor.adapterId}`);
+        throw new AponiaError("REGISTRY_INVALID", `Native registry entry references an unavailable adapter: ${descriptor.name}/${descriptor.adapterId}`);
       }
       if (descriptor.executable.includes("\0") || (descriptor.executable.includes("$RUNTIME_ROOT") && !descriptor.executable.startsWith("$RUNTIME_ROOT/"))) {
-        throw new PosixLoomError("REGISTRY_INVALID", `Native registry entry has an invalid executable reference: ${descriptor.name}`);
+        throw new AponiaError("REGISTRY_INVALID", `Native registry entry has an invalid executable reference: ${descriptor.name}`);
       }
       if (descriptor.executable.startsWith("$RUNTIME_ROOT/")) {
         const relative = descriptor.executable.slice("$RUNTIME_ROOT/".length);
         if (!relative || relative.split(/[\\/]+/).some((segment) => segment === "..")) {
-          throw new PosixLoomError("REGISTRY_INVALID", `Native registry entry escapes RuntimeRoot: ${descriptor.name}`);
+          throw new AponiaError("REGISTRY_INVALID", `Native registry entry escapes RuntimeRoot: ${descriptor.name}`);
         }
       }
       // 禁止引用未经验证的 runtime/current/ 路径。
       if (descriptor.executable.includes("runtime/current/")) {
-        throw new PosixLoomError("REGISTRY_INVALID", `Registry entry uses forbidden runtime/current path: ${descriptor.name}`);
+        throw new AponiaError("REGISTRY_INVALID", `Registry entry uses forbidden runtime/current path: ${descriptor.name}`);
       }
     }
   }

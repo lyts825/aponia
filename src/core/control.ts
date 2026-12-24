@@ -1,6 +1,6 @@
 /**
- * PosixLoom Harness 控制平面：让 AI Harness 以子进程方式
- * （`posixloom serve --stdio`）驱动 PosixLoom。
+ * Aponia Harness 控制平面：让 AI Harness 以子进程方式
+ * （`aponia serve --stdio`）驱动 Aponia。
  *
  * 本模块在一对字节流（通常是子进程的 stdin/stdout）上实现请求-响应式控制
  * 协议，覆盖会话管理（session.create / session.snapshot / session.close）、
@@ -31,11 +31,11 @@ import { randomUUID } from "node:crypto";
 import { ReplayWindow } from "./replay-window.js";
 import { summarizeTraces } from "./trace-summary.js";
 import { parseExecutionRequest } from "./execution-request.js";
-import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { AponiaError, asAponiaError } from "./errors.js";
 import { redactEnvForTransport } from "./env.js";
 import { InteractiveProcessController, NATIVE_MAX_FRAME_BYTES, NativeFrameDecoder, encodeNativeFrame, validateTerminalSize } from "./process.js";
 import { RuntimeManager } from "./runtime.js";
-import { PosixLoomService, type ExecuteOptions } from "./service.js";
+import { AponiaService, type ExecuteOptions } from "./service.js";
 import type { CommandCompletion, StateOutcome } from "./types.js";
 
 /** 控制平面协议版本。hello 帧与每个请求都会声明协议版本，与本常量不一致即拒绝（fail closed）。 */
@@ -118,7 +118,7 @@ function jsonCompletion(completion: CommandCompletion, id: string): Record<strin
   const encodeOutput = (output: Buffer, maximum: number): string => {
     if (output.length <= maximum) return output.toString("base64");
     result.truncated = true;
-    const marker = Buffer.from("\n[PosixLoom OUTPUT TRUNCATED]\n");
+    const marker = Buffer.from("\n[Aponia OUTPUT TRUNCATED]\n");
     if (maximum < marker.length) return output.subarray(0, maximum).toString("base64");
     const retained = maximum - marker.length;
     return Buffer.concat([
@@ -158,7 +158,7 @@ function encodeControlFrame(value: Record<string, unknown>): Buffer {
 
 /** 抛出 CONTROL_REQUEST_INVALID 的快捷方式；返回类型 never 便于在守卫中直接调用以收窄类型。 */
 function invalidRequest(message: string, details: Record<string, unknown> = {}): never {
-  throw new PosixLoomError("CONTROL_REQUEST_INVALID", message, details);
+  throw new AponiaError("CONTROL_REQUEST_INVALID", message, details);
 }
 
 /** 通过 validateExecuteRequest 校验后的 execute 请求视图：sessionId 必填，input 必为合法的判别联合。 */
@@ -170,7 +170,7 @@ type ValidExecuteRequest = ControlRequest & {
 /**
  * 全字段校验 execute 请求（fail closed：任何可疑字段立即抛 CONTROL_REQUEST_INVALID）。
  * 校验通过后通过 asserts 把请求收窄为 ValidExecuteRequest，后续分发即可安全取用字段。
- * @throws {PosixLoomError} CONTROL_REQUEST_INVALID - sessionId/input 缺失或任一可选字段类型不合法。
+ * @throws {AponiaError} CONTROL_REQUEST_INVALID - sessionId/input 缺失或任一可选字段类型不合法。
  */
 function validateExecuteRequest(request: ControlRequest): asserts request is ValidExecuteRequest {
   if (!validId(request.sessionId)) invalidRequest("execute requires sessionId");
@@ -197,8 +197,8 @@ function decodeTerminalInput(value: unknown): Buffer {
  * 关闭、收到 shutdown 或输出侧失效。
  *
  * @param runtime 已就绪的运行时管理器（控制平面自身不做运行时恢复，恢复逻辑在 CLI 入口）。
- * @param input   Harness -> PosixLoom 的请求流（通常为子进程 stdin）。
- * @param output  PosixLoom -> Harness 的响应流（通常为子进程 stdout）。
+ * @param input   Harness -> Aponia 的请求流（通常为子进程 stdin）。
+ * @param output  Aponia -> Harness 的响应流（通常为子进程 stdout）。
  * @returns 连接正常结束（输入 EOF 或 shutdown）时 resolve；读循环或输出侧
  *          出现致命错误时 reject（如 CONTROL_OUTPUT_CLOSED），由 CLI 入口
  *          兜底并映射为进程退出码。
@@ -208,7 +208,7 @@ function decodeTerminalInput(value: unknown): Buffer {
  * 最后向调用方抛出读 / 写两侧记录到的致命错误。
  */
 export async function serveControlPlane(runtime: RuntimeManager, input: Readable, output: Writable): Promise<void> {
-  const service = new PosixLoomService(runtime);
+  const service = new AponiaService(runtime);
   const decoder = new NativeFrameDecoder();
   // 写通道串行化：writeLane 永远指向「最后一个已排队的写入」，所有响应帧按
   // 到达顺序依次写出，保证帧与帧之间不交错。
@@ -244,7 +244,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
     failWrite?.(outputFailure);
   };
   // 输出流关闭（Harness 主动断开）同样视作输出失效。
-  const outputClosed = (): void => failOutput(new PosixLoomError("CONTROL_OUTPUT_CLOSED", "Harness control output closed"));
+  const outputClosed = (): void => failOutput(new AponiaError("CONTROL_OUTPUT_CLOSED", "Harness control output closed"));
   output.on("error", failOutput);
   output.on("close", outputClosed);
   /**
@@ -254,12 +254,12 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
    */
   const send = (value: Record<string, unknown>): Promise<void> => {
     const write = writeLane.then(async () => {
-      if (outputFailure || output.destroyed) throw outputFailure ?? new PosixLoomError("CONTROL_OUTPUT_CLOSED", "Harness control output is unavailable");
+      if (outputFailure || output.destroyed) throw outputFailure ?? new AponiaError("CONTROL_OUTPUT_CLOSED", "Harness control output is unavailable");
       const frame = encodeControlFrame(value);
       await new Promise<void>((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
-          const error = new PosixLoomError("CONTROL_OUTPUT_TIMEOUT", "Harness output did not drain before the configured deadline");
+          const error = new AponiaError("CONTROL_OUTPUT_TIMEOUT", "Harness output did not drain before the configured deadline");
           done(error);
           output.destroy();
         }, runtime.config.runtime.process.outputDrainTimeoutMs);
@@ -365,7 +365,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
       if (request.type === "terminal.input") {
         if (!validId(request.targetId)) invalidRequest("terminal.input requires targetId");
         const terminal = terminals.get(request.targetId);
-        if (!terminal) throw new PosixLoomError("TERMINAL_NOT_FOUND", `No interactive terminal for request: ${request.targetId}`);
+        if (!terminal) throw new AponiaError("TERMINAL_NOT_FOUND", `No interactive terminal for request: ${request.targetId}`);
         const data = decodeTerminalInput(request.dataBase64);
         await terminal.write(data);
         await send({ type: "result", id, result: { targetId: request.targetId, acceptedBytes: data.length } });
@@ -374,7 +374,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
       if (request.type === "terminal.resize") {
         if (!validId(request.targetId)) invalidRequest("terminal.resize requires targetId");
         const terminal = terminals.get(request.targetId);
-        if (!terminal) throw new PosixLoomError("TERMINAL_NOT_FOUND", `No interactive terminal for request: ${request.targetId}`);
+        if (!terminal) throw new AponiaError("TERMINAL_NOT_FOUND", `No interactive terminal for request: ${request.targetId}`);
         try {
           validateTerminalSize({ columns: request.columns as number, rows: request.rows as number });
         } catch (error) {
@@ -387,7 +387,7 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
       if (request.type === "terminal.eof") {
         if (!validId(request.targetId)) invalidRequest("terminal.eof requires targetId");
         const terminal = terminals.get(request.targetId);
-        if (!terminal) throw new PosixLoomError("TERMINAL_NOT_FOUND", `No interactive terminal for request: ${request.targetId}`);
+        if (!terminal) throw new AponiaError("TERMINAL_NOT_FOUND", `No interactive terminal for request: ${request.targetId}`);
         await terminal.end();
         await send({ type: "result", id, result: { targetId: request.targetId, closed: true } });
         return;
@@ -457,9 +457,9 @@ export async function serveControlPlane(runtime: RuntimeManager, input: Readable
       // 未知请求类型 fail closed，回 CONTROL_REQUEST_UNKNOWN。
       await send({ type: "error", id, code: "CONTROL_REQUEST_UNKNOWN", message: `Unknown request type: ${request.type}` });
     } catch (error) {
-      // 统一异常出口：包装为 PosixLoomError 后回 error 帧（默认码 CONTROL_REQUEST_FAILED）。
-      const posixloomError = asPosixLoomError(error, "CONTROL_REQUEST_FAILED");
-      await send({ type: "error", id, code: posixloomError.code, message: posixloomError.message, details: posixloomError.details });
+      // 统一异常出口：包装为 AponiaError 后回 error 帧（默认码 CONTROL_REQUEST_FAILED）。
+      const aponiaError = asAponiaError(error, "CONTROL_REQUEST_FAILED");
+      await send({ type: "error", id, code: aponiaError.code, message: aponiaError.message, details: aponiaError.details });
     }
   };
 

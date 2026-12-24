@@ -1,4 +1,4 @@
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 
 export interface AdmissionOptions {
   maxConcurrent: number;
@@ -27,7 +27,7 @@ export class ExecutionAdmission {
     for (const key of ["maxConcurrent", "maxConcurrentPerClient", "maxQueued", "maxQueuedPerClient", "queueTimeoutMs"] as const) {
       const value = options[key];
       const minimum = key === "maxQueued" || key === "maxQueuedPerClient" ? 0 : 1;
-      if (!Number.isSafeInteger(value) || value < minimum || (key === "queueTimeoutMs" && value > 2147483647)) throw new PosixLoomError("ADMISSION_OPTIONS_INVALID", `Invalid ${key}`);
+      if (!Number.isSafeInteger(value) || value < minimum || (key === "queueTimeoutMs" && value > 2147483647)) throw new AponiaError("ADMISSION_OPTIONS_INVALID", `Invalid ${key}`);
     }
   }
 
@@ -42,7 +42,7 @@ export class ExecutionAdmission {
   }
 
   run<T>(client: string, lane: string | undefined, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
-    if (signal?.aborted) return Promise.reject(new PosixLoomError("EXECUTION_CANCELLED", "Execution was cancelled before admission"));
+    if (signal?.aborted) return Promise.reject(new AponiaError("EXECUTION_CANCELLED", "Execution was cancelled before admission"));
     return new Promise<T>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
       const remove = (error: Error): void => {
@@ -54,7 +54,7 @@ export class ExecutionAdmission {
         reject(error);
         this.pump();
       };
-      const abort = (): void => remove(new PosixLoomError("EXECUTION_CANCELLED", "Queued execution was cancelled"));
+      const abort = (): void => remove(new AponiaError("EXECUTION_CANCELLED", "Queued execution was cancelled"));
       const item: Waiting = {
         client, lane,
         cleanup: () => { if (timer) clearTimeout(timer); signal?.removeEventListener("abort", abort); },
@@ -72,7 +72,7 @@ export class ExecutionAdmission {
             this.pump();
           };
           void Promise.resolve().then(() => {
-            if (signal?.aborted) throw new PosixLoomError("EXECUTION_CANCELLED", "Execution was cancelled before start");
+            if (signal?.aborted) throw new AponiaError("EXECUTION_CANCELLED", "Execution was cancelled before start");
             return operation();
           }).then((value) => { finish(); resolve(value); }, (error) => { finish(); reject(error); });
         },
@@ -80,12 +80,12 @@ export class ExecutionAdmission {
       if (this.eligible(client, lane) && !this.waiting.some((pending) => pending.client === client || (lane !== undefined && pending.lane === lane))) { item.start(); return; }
       if (this.waiting.length >= this.options.maxQueued || this.waiting.filter((pending) => pending.client === client).length >= this.options.maxQueuedPerClient) {
         this.rejected += 1;
-        reject(new PosixLoomError("SERVER_BUSY", "Execution queue is full", { retryAfterMs: 1000 }));
+        reject(new AponiaError("SERVER_BUSY", "Execution queue is full", { retryAfterMs: 1000 }));
         return;
       }
       this.waiting.push(item);
       signal?.addEventListener("abort", abort, { once: true });
-      timer = setTimeout(() => remove(new PosixLoomError("QUEUE_TIMEOUT", "Execution expired while waiting for capacity", { retryAfterMs: 1000 })), this.options.queueTimeoutMs);
+      timer = setTimeout(() => remove(new AponiaError("QUEUE_TIMEOUT", "Execution expired while waiting for capacity", { retryAfterMs: 1000 })), this.options.queueTimeoutMs);
       this.pump();
     });
   }

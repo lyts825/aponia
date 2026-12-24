@@ -1,9 +1,9 @@
 /**
- * PosixLoom 虚拟/宿主路径双向翻译层。
+ * Aponia 虚拟/宿主路径双向翻译层。
  *
- * PosixLoom 采用"路径双轨制"：命令行参数、cwd、策略根一律以 POSIX 风格的虚拟路径
+ * Aponia 采用"路径双轨制"：命令行参数、cwd、策略根一律以 POSIX 风格的虚拟路径
  * （如 /workspace/src）表达，仅在启动子进程前才翻译成 Windows 宿主路径
- * （如 D:\posixloom\data\home\src）。这样做的原因：
+ * （如 D:\aponia\data\home\src）。这样做的原因：
  *   - POSIX 工具链（tar/cp/bash 等）对反斜杠与盘符语义不兼容，必须先统一到
  *     正斜杠的虚拟空间，再在边界处一次性转换；
  *   - 策略（policy）在虚拟空间声明读写根，与用户宿主机的目录布局解耦，
@@ -21,7 +21,7 @@
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, win32 } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import type { HostPath, MountSpec, PathDecision, PathIntent, VirtualPath } from "./types.js";
 
 /**
@@ -46,7 +46,7 @@ export function normalizeVirtual(input: string): VirtualPath {
     if (!part || part === ".") continue; // 空段（连续斜杠）与当前目录段直接丢弃
     if (part === "..") {
       // 栈已空仍要回退 => 试图越过虚拟根，拒绝而非静默截断
-      if (!parts.length) throw new PosixLoomError("PATH_BOUNDARY_DENIED", `Path escapes virtual root: ${input}`);
+      if (!parts.length) throw new AponiaError("PATH_BOUNDARY_DENIED", `Path escapes virtual root: ${input}`);
       parts.pop();
     } else {
       parts.push(part);
@@ -133,7 +133,7 @@ export class MountTable {
     // 兜底：/c/foo -> C:\foo，即使未配置挂载也能访问各盘符
     const drive = normalized.match(/^\/([A-Za-z])(?:\/(.*))?$/);
     if (drive) return `${drive[1].toUpperCase()}:\\${(drive[2] ?? "").replaceAll("/", "\\")}`;
-    throw new PosixLoomError("PATH_UNMOUNTED", `No mount for virtual path: ${input}`, { input });
+    throw new AponiaError("PATH_UNMOUNTED", `No mount for virtual path: ${input}`, { input });
   }
 
   /**
@@ -158,7 +158,7 @@ export class MountTable {
     // 未挂载：盘符路径还原为小写 /c/... 形式
     const drive = normalizedHost.match(/^([A-Za-z]):[\\/]?(.*)$/);
     if (drive) return normalizeVirtual(`/${drive[1].toLowerCase()}/${drive[2].replaceAll("\\", "/")}`);
-    throw new PosixLoomError("PATH_NOT_REPRESENTABLE", `Host path cannot be represented: ${input}`, { input });
+    throw new AponiaError("PATH_NOT_REPRESENTABLE", `Host path cannot be represented: ${input}`, { input });
   }
 
   /** 虚拟 -> 宿主 -> 虚拟 往返一次，得到与当前挂载表一致的规范虚拟路径
@@ -211,7 +211,7 @@ export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], inte
     try {
       physical = realpathSync.native(existing);
     } catch (error) {
-      throw new PosixLoomError("POLICY_PATH_DENIED", `Physical path cannot be resolved: ${hostPath}`, {
+      throw new AponiaError("POLICY_PATH_DENIED", `Physical path cannot be resolved: ${hostPath}`, {
         hostPath,
         physical: existing,
         intent,
@@ -229,7 +229,7 @@ export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], inte
       return realpathSync.native(root);
     } catch (error) {
       if (!isLstatPresent(root)) return win32.normalize(root);
-      throw new PosixLoomError("POLICY_PATH_DENIED", `Allowed root cannot be resolved: ${root}`, {
+      throw new AponiaError("POLICY_PATH_DENIED", `Allowed root cannot be resolved: ${root}`, {
         hostPath,
         root,
         intent,
@@ -238,7 +238,7 @@ export function physicalCheck(hostPath: HostPath, allowedRoots: HostPath[], inte
     }
   });
   if (!normalizedRoots.some((root) => isHostPathInside(root, physical))) {
-    throw new PosixLoomError("POLICY_PATH_DENIED", `Physical path is outside allowed roots: ${hostPath}`, {
+    throw new AponiaError("POLICY_PATH_DENIED", `Physical path is outside allowed roots: ${hostPath}`, {
       hostPath,
       physical,
       intent,
@@ -273,14 +273,14 @@ function isLstatPresent(path: string): boolean {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw new PosixLoomError("POLICY_PATH_DENIED", `Cannot inspect physical path: ${path}`, {
+    throw new AponiaError("POLICY_PATH_DENIED", `Cannot inspect physical path: ${path}`, {
       path,
       cause: String(error),
     });
   }
 }
 
-/** 判定命令行参数是否按"虚拟路径"处理：PosixLoom 约定仅以 / 开头的参数才是绝对路径，
+/** 判定命令行参数是否按"虚拟路径"处理：Aponia 约定仅以 / 开头的参数才是绝对路径，
  *  其余（相对路径、选项、URL 等）原样透传给子进程。 */
 export function isPathLikeToken(token: string): boolean {
   return token.startsWith("/");

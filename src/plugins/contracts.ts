@@ -1,4 +1,4 @@
-/** Typed extension points that make up the PosixLoom command pipeline. */
+/** Typed extension points that make up the Aponia command pipeline. */
 import { createExtensionPoint } from "./kernel.js";
 import type { InteractiveProcessController, ProcessOutputEvent, ProcessRunResult } from "../core/process.js";
 import type { PolicyGate } from "../core/policy.js";

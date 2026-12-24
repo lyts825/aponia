@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 
 export interface FileFingerprint { hash: string; size: number }
 /** Shared only within one scan, never across ticks or policy decisions. */
@@ -20,9 +20,9 @@ export class FileFingerprinter {
   private readonly pending = new Map<number, Pending>();
   private closed = false;
   hash(path: string, signal?: AbortSignal): Promise<FileFingerprint> {
-    if (this.closed) return Promise.reject(new PosixLoomError("JOB_MANAGER_CLOSED", "File fingerprint worker is closed"));
+    if (this.closed) return Promise.reject(new AponiaError("JOB_MANAGER_CLOSED", "File fingerprint worker is closed"));
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.pending.size >= 32) return Promise.reject(new PosixLoomError("WORKFLOW_INPUT_LIMIT", "Too many pending file fingerprints"));
+    if (this.pending.size >= 32) return Promise.reject(new AponiaError("WORKFLOW_INPUT_LIMIT", "Too many pending file fingerprints"));
     if (!this.worker) {
       const worker = new Worker(new URL("./file-fingerprints-worker.js", import.meta.url), { execArgv: [] });
       this.worker = worker;
@@ -31,12 +31,12 @@ export class FileFingerprinter {
         const pending = this.pending.get(message.id);
         if (!pending) return;
         this.pending.delete(message.id); pending.cleanup();
-        if (message.error) pending.reject(new PosixLoomError(message.error.code, message.error.message));
+        if (message.error) pending.reject(new AponiaError(message.error.code, message.error.message));
         else pending.resolve(message.value!);
         if (!this.pending.size) worker.unref();
       });
       worker.on("error", (error) => { if (this.worker === worker) this.failed(error); });
-      worker.on("exit", () => { if (this.worker === worker) this.failed(new PosixLoomError("WORKFLOW_INPUT_FAILED", "File fingerprint worker exited")); });
+      worker.on("exit", () => { if (this.worker === worker) this.failed(new AponiaError("WORKFLOW_INPUT_FAILED", "File fingerprint worker exited")); });
     }
     const worker = this.worker;
     worker.ref();
@@ -45,7 +45,7 @@ export class FileFingerprinter {
       const aborted = (): void => reject(signal!.reason);
       // Aborted work retains its capacity slot until the bounded read finishes.
       const timer = setTimeout(() => {
-        if (this.worker === worker) this.failed(new PosixLoomError("WORKFLOW_INPUT_TIMEOUT", "File fingerprint exceeded 30 seconds"));
+        if (this.worker === worker) this.failed(new AponiaError("WORKFLOW_INPUT_TIMEOUT", "File fingerprint exceeded 30 seconds"));
       }, 30_000);
       this.pending.set(id, { resolve, reject, cleanup: () => { clearTimeout(timer); signal?.removeEventListener("abort", aborted); } });
       signal?.addEventListener("abort", aborted, { once: true });
@@ -61,7 +61,7 @@ export class FileFingerprinter {
   async close(): Promise<void> {
     this.closed = true;
     const worker = this.worker;
-    this.failed(new PosixLoomError("JOB_MANAGER_CLOSED", "File fingerprint worker is closing"));
+    this.failed(new AponiaError("JOB_MANAGER_CLOSED", "File fingerprint worker is closing"));
     if (worker) await worker.terminate();
   }
 }

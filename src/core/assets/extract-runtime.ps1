@@ -1,10 +1,10 @@
 # Auditable Runtime extraction helper. Paths and limits are supplied as environment data.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [IO.Path]::GetFullPath($env:POSIXLOOM_UPDATE_ARCHIVE)
-$destination = [IO.Path]::GetFullPath($env:POSIXLOOM_UPDATE_DEST)
+$archive = [IO.Path]::GetFullPath($env:APONIA_UPDATE_ARCHIVE)
+$destination = [IO.Path]::GetFullPath($env:APONIA_UPDATE_DEST)
 $prefix = $destination.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-$maximum = [Int64]$env:POSIXLOOM_UPDATE_EXPANDED_MAX
+$maximum = [Int64]$env:APONIA_UPDATE_EXPANDED_MAX
 $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 $count = 0
 $expanded = [Int64]0

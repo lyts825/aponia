@@ -1,11 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
   在隔离 DataRoot 中端到端复验本地更新与回滚（更新冒烟测试）。
 
 .DESCRIPTION
   面向 publish-environment.ps1 产出的签名 Feed，验证完整更新链路：
   在仓库 artifacts 下的专用 DataRoot 中写入仅信任该 Feed 公钥的配置，
-  然后用真实 posixloom CLI（node dist/src/cli/main.js）依次执行：
+  然后用真实 aponia CLI（node dist/src/cli/main.js）依次执行：
   1. runtime update --force：从本地 Feed 下载归档、校验 Ed25519 签名、
      安装新的完整 Runtime（不做任何 mock）；
   2. runtime doctor：新 Runtime 自检必须全部通过；
@@ -56,10 +56,10 @@ $DataRoot = [IO.Path]::GetFullPath($DataRoot).TrimEnd('\')
 if (!$DataRoot.StartsWith($artifactsRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "Update smoke DataRoot must be inside repository artifacts: $DataRoot" }
 if ($KeyId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { throw "Invalid KeyId: $KeyId" }
 # ---- 准备受管理的冒烟 DataRoot ----
-# 读取组件锁版本供后续断言；只允许清理带管理标记（.posixloom-update-smoke）的目录，
+# 读取组件锁版本供后续断言；只允许清理带管理标记（.aponia-update-smoke）的目录，
 # 然后重建标记文件、Workspace（名称含空格与中文，顺带覆盖路径翻译）与配置。
 $componentVersions = (Get-Content -LiteralPath $ComponentLock -Raw | ConvertFrom-Json).components
-$marker = Join-Path $DataRoot '.posixloom-update-smoke'
+$marker = Join-Path $DataRoot '.aponia-update-smoke'
 if (Test-Path -LiteralPath $DataRoot) {
   if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { throw "Refusing to replace an unmanaged update smoke directory: $DataRoot" }
   Remove-Item -LiteralPath $DataRoot -Recurse -Force
@@ -87,12 +87,12 @@ $config = [ordered]@{
 # ---- 执行真实更新/回滚链路 ----
 # 临时替换进程环境变量与输出编码（UTF-8 无 BOM），
 # 无论成败都在 finally 中恢复环境并删除冒烟 DataRoot。
-$previousDataRoot = $env:POSIXLOOM_DATA_ROOT
-$previousWorkspace = $env:POSIXLOOM_WORKSPACE
+$previousDataRoot = $env:APONIA_DATA_ROOT
+$previousWorkspace = $env:APONIA_WORKSPACE
 $previousOutputEncoding = $OutputEncoding
 try {
-  $env:POSIXLOOM_DATA_ROOT = $DataRoot
-  $env:POSIXLOOM_WORKSPACE = $workspace
+  $env:APONIA_DATA_ROOT = $DataRoot
+  $env:APONIA_WORKSPACE = $workspace
   $OutputEncoding = [Text.UTF8Encoding]::new($false)
   $cli = Join-Path $root 'dist\src\cli\main.js'
   # 1) 强制执行签名更新：必须报告已安装（installed）且要求重启，
@@ -134,7 +134,7 @@ try {
   Write-Host "Real signed update smoke passed: $($update.runtimeId) -> runtime-dev"
 } finally {
   $OutputEncoding = $previousOutputEncoding
-  if ($null -eq $previousDataRoot) { Remove-Item Env:POSIXLOOM_DATA_ROOT -ErrorAction SilentlyContinue } else { $env:POSIXLOOM_DATA_ROOT = $previousDataRoot }
-  if ($null -eq $previousWorkspace) { Remove-Item Env:POSIXLOOM_WORKSPACE -ErrorAction SilentlyContinue } else { $env:POSIXLOOM_WORKSPACE = $previousWorkspace }
+  if ($null -eq $previousDataRoot) { Remove-Item Env:APONIA_DATA_ROOT -ErrorAction SilentlyContinue } else { $env:APONIA_DATA_ROOT = $previousDataRoot }
+  if ($null -eq $previousWorkspace) { Remove-Item Env:APONIA_WORKSPACE -ErrorAction SilentlyContinue } else { $env:APONIA_WORKSPACE = $previousWorkspace }
   if (Test-Path -LiteralPath $marker -PathType Leaf) { Remove-Item -LiteralPath $DataRoot -Recurse -Force }
 }

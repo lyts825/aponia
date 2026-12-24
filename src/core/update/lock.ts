@@ -1,11 +1,11 @@
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import { acquireFileLock } from "../file-lock.js";
 import type { UpdateLock } from "./contracts.js";
 
 /** Ownership directories serialize both normal acquisition and stale recovery. */
 export async function acquireUpdateLock(path: string): Promise<UpdateLock> {
   const lock = acquireFileLock(path, {
-    busyError: () => new PosixLoomError("UPDATE_ALREADY_RUNNING", "Another Runtime update is already running", { path }),
+    busyError: () => new AponiaError("UPDATE_ALREADY_RUNNING", "Another Runtime update is already running", { path }),
     isStale: (owner) => {
       try { process.kill(owner.pid, 0); return false; }
       catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import type { CommandOutcome } from "../types.js";
 import type { ProcessRunOptions, ProcessRunResult } from "./contracts.js";
 import { OutputCollector, ProcessOutputForwarder, DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS, DEFAULT_MAX_REPORT_BYTES } from "./output.js";

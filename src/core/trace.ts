@@ -3,7 +3,7 @@ import type { BigIntStats } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { RotatingTraceWriter, type TraceWriterOptions } from "./trace-writer.js";
 
 export interface TraceEvent extends Record<string, unknown> {
@@ -13,7 +13,7 @@ export interface TraceEvent extends Record<string, unknown> {
 
 /** 返回持久化 trace 的固定路径。 */
 export function traceFilePath(dataRoot: string): string {
-  return join(dataRoot, "logs", "posixloom-trace.jsonl");
+  return join(dataRoot, "logs", "aponia-trace.jsonl");
 }
 
 /**
@@ -22,7 +22,7 @@ export function traceFilePath(dataRoot: string): string {
  */
 export async function readTraceEvents(dataRoot: string, limit = 50): Promise<TraceEvent[]> {
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 5000) {
-    throw new PosixLoomError("TRACE_LIMIT_INVALID", "Trace limit must be an integer between 1 and 5000", { limit });
+    throw new AponiaError("TRACE_LIMIT_INVALID", "Trace limit must be an integer between 1 and 5000", { limit });
   }
   const directory = join(dataRoot, "logs");
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -30,16 +30,16 @@ export async function readTraceEvents(dataRoot: string, limit = 50): Promise<Tra
     if (events !== undefined) return events;
     if (attempt < 2) await delay(10);
   }
-  throw new PosixLoomError("TRACE_READ_BUSY", "Persisted traces changed during reading; retry after current writes finish");
+  throw new AponiaError("TRACE_READ_BUSY", "Persisted traces changed during reading; retry after current writes finish");
 }
 
 async function traceFiles(directory: string): Promise<string[]> {
   let names: string[];
   try { names = await readdir(directory); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  const rotations = names.filter((name) => /^posixloom-trace\.jsonl\.[1-9][0-9]*$/.test(name))
+  const rotations = names.filter((name) => /^aponia-trace\.jsonl\.[1-9][0-9]*$/.test(name))
     .sort((left, right) => Number(left.split(".").at(-1)) - Number(right.split(".").at(-1)));
-  return names.includes("posixloom-trace.jsonl") ? ["posixloom-trace.jsonl", ...rotations] : rotations;
+  return names.includes("aponia-trace.jsonl") ? ["aponia-trace.jsonl", ...rotations] : rotations;
 }
 
 function sameTraceFile(left: BigIntStats, right: BigIntStats): boolean {
@@ -99,7 +99,7 @@ async function readFileTail(target: string, limit: number, snapshots: Map<string
         if (!event || typeof event !== "object" || typeof event.timestamp !== "string") throw new Error("missing timestamp");
         return event;
       } catch (error) {
-        throw new PosixLoomError("TRACE_FILE_INVALID", "Persisted trace contains an invalid JSONL entry", {
+        throw new AponiaError("TRACE_FILE_INVALID", "Persisted trace contains an invalid JSONL entry", {
           path: target,
           lineFromTail: lines.length - index,
           cause: String(error),
@@ -119,7 +119,7 @@ export class TraceRecorder {
   private serializationErrors = 0;
   private readonly writer?: RotatingTraceWriter;
   constructor(private readonly capacity: number, writeTraceFile: boolean, dataRoot: string, options: Partial<TraceWriterOptions> = {}) {
-    if (!Number.isSafeInteger(capacity) || capacity < 0) throw new PosixLoomError("TRACE_OPTIONS_INVALID", "Trace capacity must be non-negative");
+    if (!Number.isSafeInteger(capacity) || capacity < 0) throw new AponiaError("TRACE_OPTIONS_INVALID", "Trace capacity must be non-negative");
     this.buffer = new Array(capacity);
     if (writeTraceFile) this.writer = new RotatingTraceWriter(traceFilePath(dataRoot), options);
   }

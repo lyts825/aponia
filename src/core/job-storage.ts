@@ -2,9 +2,9 @@
 import { constants, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 
-const denied = () => new PosixLoomError("JOB_PATH_DENIED", "Job file or an ancestor changed, or is a link");
+const denied = () => new AponiaError("JOB_PATH_DENIED", "Job file or an ancestor changed, or is a link");
 async function noLinks(path: string): Promise<void> {
   let current = resolve(path);
   for (;;) {
@@ -42,20 +42,20 @@ export async function* jobLines(path: string, length: number, start = 0): AsyncG
     const decoder = new TextDecoder("utf-8", { fatal: true });
     while (offset < length) {
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, length - offset), offset);
-      if (!bytesRead) throw new PosixLoomError("JOB_STORE_CORRUPT", "Job log is shorter than its committed length");
+      if (!bytesRead) throw new AponiaError("JOB_STORE_CORRUPT", "Job log is shorter than its committed length");
       offset += bytesRead;
       remainder = Buffer.concat([remainder, chunk.subarray(0, bytesRead)]);
       let index: number;
       while ((index = remainder.indexOf(10)) !== -1) {
-        if (index > 128 * 1024) throw new PosixLoomError("JOB_STORE_CORRUPT", "Job log record exceeds its size limit");
+        if (index > 128 * 1024) throw new AponiaError("JOB_STORE_CORRUPT", "Job log record exceeds its size limit");
         let line: string;
         try { line = decoder.decode(remainder.subarray(0, index)); }
-        catch { throw new PosixLoomError("JOB_STORE_CORRUPT", "Job log contains invalid UTF-8"); }
+        catch { throw new AponiaError("JOB_STORE_CORRUPT", "Job log contains invalid UTF-8"); }
         consumed += index + 1;
         remainder = remainder.subarray(index + 1);
         yield { line, end: consumed };
       }
-      if (remainder.length > 128 * 1024) throw new PosixLoomError("JOB_STORE_CORRUPT", "Job log record exceeds its size limit");
+      if (remainder.length > 128 * 1024) throw new AponiaError("JOB_STORE_CORRUPT", "Job log record exceeds its size limit");
     }
     await checkFile(path, handle);
   } finally { await handle.close(); }
@@ -71,12 +71,12 @@ export class JobLogWriter {
     const handle = this.handle;
     const info = await checkFile(this.path, handle);
     if (this.repair) { await handle.truncate(position); this.repair = false; }
-    else if (info.size !== position) throw new PosixLoomError("JOB_LOG_WRITE_FAILED", "Job log length changed outside the writer");
+    else if (info.size !== position) throw new AponiaError("JOB_LOG_WRITE_FAILED", "Job log length changed outside the writer");
     try {
       let offset = 0;
       while (offset < bytes.length) {
         const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, position + offset);
-        if (bytesWritten <= 0) throw new PosixLoomError("JOB_LOG_WRITE_FAILED", "Job log write made no progress");
+        if (bytesWritten <= 0) throw new AponiaError("JOB_LOG_WRITE_FAILED", "Job log write made no progress");
         offset += bytesWritten;
       }
       await checkFile(this.path, handle);

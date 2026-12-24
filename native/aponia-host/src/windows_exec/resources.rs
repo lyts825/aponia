@@ -48,7 +48,7 @@ impl Job {
         timeout_ms: u64,
         cancelled: &AtomicBool,
     ) -> Result<Option<Self>, String> {
-        let name = namespace.map(|key| wide(&format!("Global\\PosixLoom.Shell.Job.{key}")));
+        let name = namespace.map(|key| wide(&format!("Global\\Aponia.Shell.Job.{key}")));
         let recovery_started = Instant::now();
         let job = loop {
             if namespace_stopped(namespace.is_some(), started, timeout_ms, cancelled) {

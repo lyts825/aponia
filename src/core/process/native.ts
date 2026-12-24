@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import type { CommandOutcome } from "../types.js";
 import type { ProcessRunOptions, ProcessRunResult } from "./contracts.js";
 import { OutputCollector, ProcessOutputForwarder, DEFAULT_OUTPUT_DRAIN_TIMEOUT_MS, DEFAULT_MAX_REPORT_BYTES } from "./output.js";
@@ -9,7 +9,7 @@ import { makeResult } from "./result.js";
 import { encodeNativeFrame, NativeFrameDecoder, NativeEventValidator, NATIVE_PROTOCOL_VERSION } from "./protocol.js";
 
 /**
- * 原生执行路径：spawn Rust 宿主 `posixloom __exec-host --protocol-v1`，
+ * 原生执行路径：spawn Rust 宿主 `aponia __exec-host --protocol-v1`，
  * 通过 stdin/stdout 上的帧协议驱动一次子进程执行。
  *
  * 时序：发送 exec 帧（program/args/cwd/env/timeoutMs/inputBase64）->
@@ -28,12 +28,12 @@ import { encodeNativeFrame, NativeFrameDecoder, NativeEventValidator, NATIVE_PRO
  * - 看门狗超时（timeoutMs + 宽限期仍未收敛）-> crashed +
  *   NATIVE_HOST_TIMEOUT_WATCHDOG_<阶段>。
  *
- * @throws {PosixLoomError} NATIVE_HOST_MISSING - 未提供 hostPath（分派方应保证不触发）。
+ * @throws {AponiaError} NATIVE_HOST_MISSING - 未提供 hostPath（分派方应保证不触发）。
  */
 export async function runViaNativeHost(options: ProcessRunOptions): Promise<ProcessRunResult> {
   const started = performance.now();
   const timings: Record<string, number> = {};
-  if (!options.hostPath) throw new PosixLoomError("NATIVE_HOST_MISSING", "Native Host path is required");
+  if (!options.hostPath) throw new AponiaError("NATIVE_HOST_MISSING", "Native Host path is required");
   // exec 帧：一次性下发全部启动参数；stdin 输入序列化为 Base64（帧 payload 是 JSON，无法内嵌二进制）。
   const execFrame = encodeNativeFrame({
     protocolVersion: NATIVE_PROTOCOL_VERSION,
@@ -202,7 +202,7 @@ export async function runViaNativeHost(options: ProcessRunOptions): Promise<Proc
       const frame = encodeNativeFrame(value);
       await new Promise<void>((resolve, reject) => {
         if (host.stdin.destroyed) {
-          reject(new PosixLoomError("TERMINAL_CLOSED", "Native Host input is unavailable"));
+          reject(new AponiaError("TERMINAL_CLOSED", "Native Host input is unavailable"));
           return;
         }
         host.stdin.write(frame, (error) => error ? reject(error) : resolve());

@@ -1,11 +1,11 @@
 /**
- * PosixLoom's small in-process plugin kernel.
+ * Aponia's small in-process plugin kernel.
  *
  * The kernel deliberately knows nothing about commands, transports, or runtimes. It
  * only owns plugin identity, dependency ordering, typed extension points, lifecycle,
  * rollback, and inspection. Product capabilities live in plugins built on top of it.
  */
-import { PosixLoomError, asPosixLoomError } from "../core/errors.js";
+import { AponiaError, asAponiaError } from "../core/errors.js";
 
 const PLUGIN_ID = /^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/;
 const PLUGIN_VERSION = /^[0-9A-Za-z](?:[0-9A-Za-z.+-]{0,126}[0-9A-Za-z])?$/;
@@ -22,10 +22,10 @@ export interface ExtensionPoint<T> {
 /** Create a stable, serializable extension-point identity. */
 export function createExtensionPoint<T>(id: string, description: string): ExtensionPoint<T> {
   if (typeof id !== "string" || !EXTENSION_ID.test(id)) {
-    throw new PosixLoomError("PLUGIN_EXTENSION_INVALID", `Invalid extension point id: ${id}`, { id });
+    throw new AponiaError("PLUGIN_EXTENSION_INVALID", `Invalid extension point id: ${id}`, { id });
   }
   if (typeof description !== "string" || !description.trim()) {
-    throw new PosixLoomError("PLUGIN_EXTENSION_INVALID", `Extension point ${id} requires a description`, { id });
+    throw new AponiaError("PLUGIN_EXTENSION_INVALID", `Extension point ${id} requires a description`, { id });
   }
   return Object.freeze({ id, description });
 }
@@ -104,30 +104,30 @@ interface Contribution<T = unknown> {
 
 function normalizedManifest(manifest: RuntimePluginManifest): Readonly<RuntimePluginManifest> {
   if (!manifest || typeof manifest !== "object") {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Runtime plugin manifest must be an object");
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Runtime plugin manifest must be an object");
   }
   if (typeof manifest.id !== "string" || !PLUGIN_ID.test(manifest.id)) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Invalid runtime plugin id: ${manifest.id}`, { id: manifest.id });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Invalid runtime plugin id: ${manifest.id}`, { id: manifest.id });
   }
   if (typeof manifest.version !== "string" || !PLUGIN_VERSION.test(manifest.version)) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Invalid runtime plugin version: ${manifest.version}`, { id: manifest.id, version: manifest.version });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Invalid runtime plugin version: ${manifest.version}`, { id: manifest.id, version: manifest.version });
   }
   if (typeof manifest.description !== "string" || !manifest.description.trim()) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} requires a description`, { id: manifest.id });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} requires a description`, { id: manifest.id });
   }
   if (manifest.requires !== undefined && !Array.isArray(manifest.requires)) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} dependencies must be an array`, { id: manifest.id });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} dependencies must be an array`, { id: manifest.id });
   }
   if (!Array.isArray(manifest.provides)) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} provided capabilities must be an array`, { id: manifest.id });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} provided capabilities must be an array`, { id: manifest.id });
   }
   const requires = [...(manifest.requires ?? [])];
   const provides = [...manifest.provides];
   if (new Set(requires).size !== requires.length || requires.includes(manifest.id) || requires.some((id) => typeof id !== "string" || !PLUGIN_ID.test(id))) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} has invalid dependencies`, { id: manifest.id, requires });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} has invalid dependencies`, { id: manifest.id, requires });
   }
   if (new Set(provides).size !== provides.length || provides.some((id) => typeof id !== "string" || !EXTENSION_ID.test(id))) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} has invalid provided capabilities`, { id: manifest.id, provides });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `Runtime plugin ${manifest.id} has invalid provided capabilities`, { id: manifest.id, provides });
   }
   return Object.freeze({
     id: manifest.id,
@@ -164,14 +164,14 @@ export class PluginKernel {
   /** Register a definition before activation. Duplicate ids fail closed. */
   register(plugin: RuntimePlugin): this {
     if (this.currentState !== "idle") {
-      throw new PosixLoomError("PLUGIN_KERNEL_LOCKED", "Plugins can only be registered before the kernel starts", { state: this.currentState, pluginId: plugin?.manifest?.id });
+      throw new AponiaError("PLUGIN_KERNEL_LOCKED", "Plugins can only be registered before the kernel starts", { state: this.currentState, pluginId: plugin?.manifest?.id });
     }
     if (!plugin || typeof plugin !== "object" || typeof plugin.activate !== "function") {
-      throw new PosixLoomError("PLUGIN_DEFINITION_INVALID", "Runtime plugin must provide a manifest and activate function");
+      throw new AponiaError("PLUGIN_DEFINITION_INVALID", "Runtime plugin must provide a manifest and activate function");
     }
     const manifest = normalizedManifest(plugin.manifest);
     if (this.plugins.has(manifest.id)) {
-      throw new PosixLoomError("PLUGIN_DUPLICATE", `Runtime plugin is already registered: ${manifest.id}`, { pluginId: manifest.id });
+      throw new AponiaError("PLUGIN_DUPLICATE", `Runtime plugin is already registered: ${manifest.id}`, { pluginId: manifest.id });
     }
     this.plugins.set(manifest.id, {
       plugin,
@@ -188,7 +188,7 @@ export class PluginKernel {
     if (this.currentState === "running") return Promise.resolve();
     if (this.currentState === "starting" && this.startPromise) return this.startPromise;
     if (this.currentState !== "idle") {
-      return Promise.reject(new PosixLoomError("PLUGIN_KERNEL_STATE", `Plugin kernel cannot start from ${this.currentState}`, { state: this.currentState }));
+      return Promise.reject(new AponiaError("PLUGIN_KERNEL_STATE", `Plugin kernel cannot start from ${this.currentState}`, { state: this.currentState }));
     }
     this.currentState = "starting";
     this.startPromise = this.activateAll();
@@ -205,13 +205,13 @@ export class PluginKernel {
       const cycleAt = visiting.indexOf(entry.manifest.id);
       if (cycleAt >= 0) {
         const cycle = [...visiting.slice(cycleAt), entry.manifest.id];
-        throw new PosixLoomError("PLUGIN_DEPENDENCY_CYCLE", `Runtime plugin dependency cycle: ${cycle.join(" -> ")}`, { cycle });
+        throw new AponiaError("PLUGIN_DEPENDENCY_CYCLE", `Runtime plugin dependency cycle: ${cycle.join(" -> ")}`, { cycle });
       }
       visiting.push(entry.manifest.id);
       for (const dependencyId of entry.manifest.requires ?? []) {
         const dependency = this.plugins.get(dependencyId);
         if (!dependency) {
-          throw new PosixLoomError("PLUGIN_DEPENDENCY_MISSING", `Runtime plugin ${entry.manifest.id} requires ${dependencyId}`, { pluginId: entry.manifest.id, dependencyId });
+          throw new AponiaError("PLUGIN_DEPENDENCY_MISSING", `Runtime plugin ${entry.manifest.id} requires ${dependencyId}`, { pluginId: entry.manifest.id, dependencyId });
         }
         visit(dependency);
       }
@@ -248,8 +248,8 @@ export class PluginKernel {
       }
       const rollbackErrors = await this.rollback();
       this.currentState = "failed";
-      const failure = asPosixLoomError(error, "PLUGIN_ACTIVATION_FAILED");
-      throw new PosixLoomError(failure.code, failure.message, {
+      const failure = asAponiaError(error, "PLUGIN_ACTIVATION_FAILED");
+      throw new AponiaError(failure.code, failure.message, {
         ...failure.details,
         pluginId: current?.manifest.id,
         ...(rollbackErrors.length ? { rollbackErrors } : {}),
@@ -266,18 +266,18 @@ export class PluginKernel {
       manifest: entry.manifest,
       provide: <T>(point: ExtensionPoint<T>, value: T, options: ExtensionContributionOptions = {}): void => {
         if (!allowContributions || entry.contextToken !== token) {
-          throw new PosixLoomError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer contribute extensions`, { pluginId: entry.manifest.id });
+          throw new AponiaError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer contribute extensions`, { pluginId: entry.manifest.id });
         }
         if (!entry.manifest.provides.includes(point.id)) {
-          throw new PosixLoomError("PLUGIN_CAPABILITY_UNDECLARED", `Runtime plugin ${entry.manifest.id} did not declare ${point.id}`, { pluginId: entry.manifest.id, extensionPoint: point.id });
+          throw new AponiaError("PLUGIN_CAPABILITY_UNDECLARED", `Runtime plugin ${entry.manifest.id} did not declare ${point.id}`, { pluginId: entry.manifest.id, extensionPoint: point.id });
         }
         const priority = options.priority ?? 0;
         if (!Number.isSafeInteger(priority)) {
-          throw new PosixLoomError("PLUGIN_PRIORITY_INVALID", "Plugin contribution priority must be a safe integer", { pluginId: entry.manifest.id, extensionPoint: point.id, priority });
+          throw new AponiaError("PLUGIN_PRIORITY_INVALID", "Plugin contribution priority must be a safe integer", { pluginId: entry.manifest.id, extensionPoint: point.id, priority });
         }
         const name = options.name ?? `${entry.manifest.id}:${point.id}`;
         if (!name.trim() || name.length > 256) {
-          throw new PosixLoomError("PLUGIN_CONTRIBUTION_INVALID", "Plugin contribution name must be a non-empty string of at most 256 characters", { pluginId: entry.manifest.id, extensionPoint: point.id });
+          throw new AponiaError("PLUGIN_CONTRIBUTION_INVALID", "Plugin contribution name must be a non-empty string of at most 256 characters", { pluginId: entry.manifest.id, extensionPoint: point.id });
         }
         const contribution: Contribution<T> = {
           pointId: point.id,
@@ -295,8 +295,8 @@ export class PluginKernel {
       extensions: <T>(point: ExtensionPoint<T>): readonly T[] => this.values(point),
       extension: <T>(point: ExtensionPoint<T>): T => this.value(point),
       defer: (cleanup: PluginCleanup): void => {
-        if (entry.contextToken !== token) throw new PosixLoomError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer register cleanup callbacks`, { pluginId: entry.manifest.id });
-        if (typeof cleanup !== "function") throw new PosixLoomError("PLUGIN_CLEANUP_INVALID", "Plugin cleanup must be a function", { pluginId: entry.manifest.id });
+        if (entry.contextToken !== token) throw new AponiaError("PLUGIN_CONTEXT_CLOSED", `Runtime plugin ${entry.manifest.id} can no longer register cleanup callbacks`, { pluginId: entry.manifest.id });
+        if (typeof cleanup !== "function") throw new AponiaError("PLUGIN_CLEANUP_INVALID", "Plugin cleanup must be a function", { pluginId: entry.manifest.id });
         entry.cleanups.push(cleanup);
       },
     });
@@ -313,7 +313,7 @@ export class PluginKernel {
   /** Resolve every contribution in deterministic priority order. */
   extensions<T>(point: ExtensionPoint<T>): readonly T[] {
     if (this.currentState !== "running") {
-      throw new PosixLoomError("PLUGIN_KERNEL_NOT_READY", `Plugin kernel is ${this.currentState}`, { state: this.currentState, extensionPoint: point.id });
+      throw new AponiaError("PLUGIN_KERNEL_NOT_READY", `Plugin kernel is ${this.currentState}`, { state: this.currentState, extensionPoint: point.id });
     }
     return this.values(point);
   }
@@ -325,7 +325,7 @@ export class PluginKernel {
   /** Resolve the highest-priority contribution, failing when the capability is absent. */
   extension<T>(point: ExtensionPoint<T>): T {
     if (this.currentState !== "running") {
-      throw new PosixLoomError("PLUGIN_KERNEL_NOT_READY", `Plugin kernel is ${this.currentState}`, { state: this.currentState, extensionPoint: point.id });
+      throw new AponiaError("PLUGIN_KERNEL_NOT_READY", `Plugin kernel is ${this.currentState}`, { state: this.currentState, extensionPoint: point.id });
     }
     return this.value(point);
   }
@@ -333,7 +333,7 @@ export class PluginKernel {
   private value<T>(point: ExtensionPoint<T>): T {
     const contribution = this.orderedContributions(point)[0];
     if (!contribution) {
-      throw new PosixLoomError("PLUGIN_CAPABILITY_MISSING", `No plugin provides ${point.id}`, { extensionPoint: point.id });
+      throw new AponiaError("PLUGIN_CAPABILITY_MISSING", `No plugin provides ${point.id}`, { extensionPoint: point.id });
     }
     return contribution.value;
   }
@@ -360,7 +360,7 @@ export class PluginKernel {
       return this.startPromise.then(() => this.stop(), () => Promise.resolve());
     }
     if (this.currentState !== "running" && this.currentState !== "failed") {
-      return Promise.reject(new PosixLoomError("PLUGIN_KERNEL_STATE", `Plugin kernel cannot stop from ${this.currentState}`, { state: this.currentState }));
+      return Promise.reject(new AponiaError("PLUGIN_KERNEL_STATE", `Plugin kernel cannot stop from ${this.currentState}`, { state: this.currentState }));
     }
     this.currentState = "stopping";
     this.stopPromise = this.stopAll();
@@ -373,7 +373,7 @@ export class PluginKernel {
     this.contributions.clear();
     this.currentState = "stopped";
     if (errors.length) {
-      throw new PosixLoomError("PLUGIN_DEACTIVATION_FAILED", `${errors.length} runtime plugin cleanup operation(s) failed`, { errors });
+      throw new AponiaError("PLUGIN_DEACTIVATION_FAILED", `${errors.length} runtime plugin cleanup operation(s) failed`, { errors });
     }
   }
 

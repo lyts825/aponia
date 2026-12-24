@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Fail-closed Defender release gate for an assembled package and optional ZIP archives.
 .DESCRIPTION
@@ -39,7 +39,7 @@ $scanProcess = $null
 try {
   if ($env:OS -ne 'Windows_NT') { throw 'Defender verification requires Windows.' }
   if (!(Test-Path -LiteralPath $package -PathType Container)) { throw "Package does not exist: $package" }
-  foreach ($relative in @('posixloom.exe', 'SHA256SUMS', 'dist\src\core\assets\state-report.sh', 'dist\src\core\assets\extract-runtime.ps1')) {
+  foreach ($relative in @('aponia-host.exe', 'SHA256SUMS', 'dist\src\core\assets\state-report.sh', 'dist\src\core\assets\extract-runtime.ps1')) {
     if (!(Test-Path -LiteralPath (Join-Path $package $relative) -PathType Leaf)) { throw "Required package file missing: $relative" }
   }
   $osInfo = Get-CimInstance Win32_OperatingSystem

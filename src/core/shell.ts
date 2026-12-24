@@ -23,9 +23,10 @@ export function canonicalShellHostPath(path: string): string {
 const reportHelper = toMixedPath(fileURLToPath(new URL("./assets/state-report.sh", import.meta.url)));
 
 export function buildShellScript(plan: ShellExecutionPlan): string {
-  const cleanupFunction = `__posixloom_cleanup_${plan.commandId.replace(/[^A-Za-z0-9_]/g, "_")}`;
+  const windows = process.platform === "win32";
+  const cleanupFunction = `__aponia_cleanup_${plan.commandId.replace(/[^A-Za-z0-9_]/g, "_")}`;
   const mountFunction = [
-    "__posixloom_mount() {",
+    "__aponia_mount() {",
     "  mount -f \"$1\" \"$2\" >/dev/null 2>&1 && return 0",
     "  # The immutable usertemp mount must resolve to THIS Runtime's host directory.",
     "  if [[ \"$2\" == /tmp ]]; then",
@@ -33,10 +34,10 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     "    actual=\"$(cygpath -am /tmp 2>/dev/null)\" || return 1",
     "    expected=\"$1\"",
     "    [[ \"${actual,,}\" == \"${expected,,}\" && -d /tmp ]] && return 0",
-    "    printf '[PosixLoom] MSYS /tmp belongs to another runtime (expected: %s; actual: %s); close other shells using this installation or use a dedicated Runtime.\\n' \"$expected\" \"$actual\" >&2",
+    "    printf '[Aponia] MSYS /tmp belongs to another runtime (expected: %s; actual: %s); close other shells using this installation or use a dedicated Runtime.\\n' \"$expected\" \"$actual\" >&2",
     "    return 1",
     "  fi",
-    "  printf '[PosixLoom] Failed to mount %s\\n' \"$2\" >&2",
+    "  printf '[Aponia] Failed to mount %s\\n' \"$2\" >&2",
     "  return 1",
     "}",
   ].join("\n");
@@ -45,7 +46,7 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     // an 8.3 path (as used by hosted runners' TEMP) or a junction alias cannot
     // reverse-map that cwd, so pwd -P escapes the declared virtual namespace.
     const hostPath = canonicalShellHostPath(mount.hostPath);
-    return `__posixloom_mount ${quotePosix(toMixedPath(hostPath))} ${quotePosix(mount.virtualPath)} || exit 242`;
+    return `__aponia_mount ${quotePosix(toMixedPath(hostPath))} ${quotePosix(mount.virtualPath)} || exit 242`;
   }).join("\n");
   const exports = Object.entries(plan.envPosix)
     // Bash imports its readonly option variables before reading the script.
@@ -59,20 +60,19 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     // SHELLOPTS can enable tracing before the first script line. Save flags in
     // an array (never exported by allexport) and hide bootstrap environment
     // assignments without changing the options seen by the user's commands.
-    '__posixloom_startup_options=("$-")',
+    '__aponia_startup_options=("$-")',
     "builtin set +e +x +v",
-    mountFunction,
-    mounts,
+    ...(windows ? [mountFunction, mounts] : []),
     // TEMP is injected for MSYS startup but, unlike TMP/TMPDIR, is user-owned.
     // Restore its absence as well as any explicit value in the planned exports.
     ...(!Object.hasOwn(plan.envPosix, "TEMP") ? ["builtin unset TEMP"] : []),
     exports,
-    `cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`,
+    ...(windows ? [`cd -- ${quotePosix(plan.cwdVirtual)} || exit 243`] : []),
     // The command body is temporarily materialized so Bash can source it in the
     // current shell. Register cleanup before writing it: this covers early exits,
     // startup failures, and signal-driven termination in addition to the backend's
     // normal finally cleanup. Remove it as soon as sourcing completes below.
-    `${cleanupFunction}() { builtin local __posixloom_status=$?; command rm -f -- ${cleanupPaths}; return "$__posixloom_status"; }`,
+    `${cleanupFunction}() { builtin local __aponia_status=$?; command rm -f -- ${cleanupPaths}; return "$__aponia_status"; }`,
     `trap ${cleanupFunction} EXIT HUP INT TERM`,
     // Write the body while both trace modes are disabled. Otherwise Bash logs
     // the entire script, including secrets whose commands turn tracing off.
@@ -81,16 +81,16 @@ export function buildShellScript(plan: ShellExecutionPlan): string {
     // command is sourced. The command file is parsed incrementally after this
     // bootstrap, preserving options such as extglob and expand_aliases that the
     // command itself enables.
-    'if [[ ${__posixloom_startup_options[0]} == *v* ]]; then builtin set -v; fi',
-    'if [[ ${__posixloom_startup_options[0]} == *e* ]]; then builtin set -e; fi',
-    'if [[ ${__posixloom_startup_options[0]} == *x* ]]; then builtin set -x; fi',
+    'if [[ ${__aponia_startup_options[0]} == *v* ]]; then builtin set -v; fi',
+    'if [[ ${__aponia_startup_options[0]} == *e* ]]; then builtin set -e; fi',
+    'if [[ ${__aponia_startup_options[0]} == *x* ]]; then builtin set -x; fi',
     // Keep the command in the current shell so cwd, exports and declarations
     // remain available to StateReport. A regular sourced file makes Bash parse
     // one command at a time, while redirecting source keeps batch stdin private.
     `builtin source ${quotePosix(commandScriptPath)}${plan.terminal ? "" : " </dev/null"}`,
     cleanupFunction,
-    "__posixloom_command_code=$?",
-    `builtin source ${quotePosix(reportHelper)} "$__posixloom_command_code" ${quotePosix(plan.statePolicy)}`,
+    "__aponia_command_code=$?",
+    `builtin source ${quotePosix(reportHelper)} "$__aponia_command_code" ${quotePosix(plan.statePolicy)}`,
     "",
   ].join("\n");
 }

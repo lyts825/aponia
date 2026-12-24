@@ -8,37 +8,38 @@
  *
  * 设计意图：
  * - 环境变量按“归属权”分级（EnvMutationClass）而非一视同仁地透传：
- *   runtime-immutable（POSIXLOOM_* 协议变量，运行时的身份标识与状态管道）、
+ *   runtime-immutable（APONIA_* 协议变量，运行时的身份标识与状态管道）、
  *   backend-controlled（MSYS 路径转换开关，由后端行为决定）、
  *   runtime-derived（HOME/TMP/PWD/SHELL 等由运行时按视图派生）、
  *   user-mutable（用户可自由增删改）。分级的意义在于：状态回写
  *   （diffExportedEnv / validateStatePatch）只接受用户层改动，防止 shell
- *   进程把 HOME、POSIXLOOM_* 等运行时赖以工作的变量改写进持久化状态。
+ *   进程把 HOME、APONIA_* 等运行时赖以工作的变量改写进持久化状态。
  * - PATH 单列为 special-policy：它既不是纯用户变量，也不允许整体替换，
- *   只能在完整保留 /posixloom/bin:/usr/bin 前缀的前提下扩展（validateSessionPath），
+ *   只能在完整保留 /aponia/bin:/usr/bin 前缀的前提下扩展（validateSessionPath），
  *   否则命令解析会退化为宿主 PATH 语义，运行时自带的命令将不可达。
  * - msys2 后端强制 MSYS2_ARG_CONV_EXCL=* / MSYS2_ENV_CONV_EXCL=*：
  *   MSYS 会把 POSIX 风格的参数与环境值自动改写成 Windows 路径，破坏以
- *   虚拟路径为输入的命令语义，因此整体禁用，路径翻译交由 PosixLoom 自己的
+ *   虚拟路径为输入的命令语义，因此整体禁用，路径翻译交由 Aponia 自己的
  *   路径决策层完成。
  */
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
+import { join } from "node:path";
 import type { SessionState, StatePatch, StatePolicy } from "./types.js";
 
-/** 运行时不可变：POSIXLOOM_* 协议变量（运行时根、命令体、状态/报告管道等），任何来源都不得改写。 */
+/** 运行时不可变：APONIA_* 协议变量（运行时根、命令体、状态/报告管道等），任何来源都不得改写。 */
 const RUNTIME_IMMUTABLE = new Set([
-  "POSIXLOOM_RUNTIME_ROOT",
-  "POSIXLOOM_COMMAND_BODY",
-  "POSIXLOOM_COMMAND_ID",
-  "POSIXLOOM_SESSION_ID",
-  "POSIXLOOM_STATE_FD",
-  "POSIXLOOM_REPORT_FD",
-  "POSIXLOOM_STATE_REPORT_PATH",
+  "APONIA_RUNTIME_ROOT",
+  "APONIA_COMMAND_BODY",
+  "APONIA_COMMAND_ID",
+  "APONIA_SESSION_ID",
+  "APONIA_STATE_FD",
+  "APONIA_REPORT_FD",
+  "APONIA_STATE_REPORT_PATH",
 ]);
 /** 后端受控：MSYS 路径/环境转换开关，取值由运行时按后端统一决定，不接受用户覆盖。 */
 const BACKEND_CONTROLLED = new Set(["MSYS2_ARG_CONV_EXCL", "MSYS2_ENV_CONV_EXCL", "MSYS_NO_PATHCONV"]);
 /** 运行时派生：HOME/TMP/PWD/SHELL 等随会话视图（native/posix）变化的变量，不进入持久化状态。 */
-const RUNTIME_DERIVED = new Set(["HOME", "TMP", "TMPDIR", "PWD", "SHELL", "POSIXLOOM_RUNTIME", "HOST_PLATFORM", "RUNTIME_PLATFORM"]);
+const RUNTIME_DERIVED = new Set(["HOME", "TMP", "TMPDIR", "PWD", "SHELL", "APONIA_RUNTIME", "HOST_PLATFORM", "RUNTIME_PLATFORM"]);
 
 /**
  * Environment names that conventionally contain credentials or bearer
@@ -83,11 +84,11 @@ export type EnvMutationClass = "user-mutable" | "runtime-derived" | "runtime-imm
  * @param key 原始键名
  * @param allowHostName 是否放宽键名规则（接受宿主键名）
  * @returns 全大写规范化后的键名
- * @throws {PosixLoomError} ENV_KEY_INVALID -- 键名不符合对应规则
+ * @throws {AponiaError} ENV_KEY_INVALID -- 键名不符合对应规则
  */
 export function canonicalEnvKey(key: string, allowHostName = false): string {
   const valid = allowHostName ? /^[^=\0]+$/.test(key) : /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
-  if (!valid) throw new PosixLoomError("ENV_KEY_INVALID", `Invalid environment key: ${key}`);
+  if (!valid) throw new AponiaError("ENV_KEY_INVALID", `Invalid environment key: ${key}`);
   return key.toUpperCase();
 }
 
@@ -119,7 +120,7 @@ export function envMutationClass(key: string): EnvMutationClass {
  * @param input 原始环境表（值为 undefined 的条目视为不存在）
  * @param allowHostNames 是否放宽键名规则（见 canonicalEnvKey）
  * @returns 键名全大写的干净环境表
- * @throws {PosixLoomError} ENV_KEY_INVALID / ENV_KEY_COLLISION
+ * @throws {AponiaError} ENV_KEY_INVALID / ENV_KEY_COLLISION
  */
 export function normalizeEnv(input: Record<string, string | undefined>, allowHostNames = false): Record<string, string> {
   const output: Record<string, string> = {};
@@ -129,7 +130,7 @@ export function normalizeEnv(input: Record<string, string | undefined>, allowHos
     const canonical = canonicalEnvKey(key, allowHostNames);
     // 碰撞检测：同一规范键此前以不同拼写出现过即拒绝
     const prior = seen.get(canonical);
-    if (prior && prior !== key) throw new PosixLoomError("ENV_KEY_COLLISION", `Environment keys collide on Windows: ${prior} / ${key}`);
+    if (prior && prior !== key) throw new AponiaError("ENV_KEY_COLLISION", `Environment keys collide on Windows: ${prior} / ${key}`);
     seen.set(canonical, key);
     output[canonical] = value;
   }
@@ -143,7 +144,7 @@ export function normalizeEnv(input: Record<string, string | undefined>, allowHos
  * @param base 基础环境表
  * @param delta 环境增量（值为 null 表示删除）
  * @returns 合并后的规范化环境表
- * @throws {PosixLoomError} ENV_KEY_INVALID -- delta 含非法键名
+ * @throws {AponiaError} ENV_KEY_INVALID -- delta 含非法键名
  */
 export function applyEnvDelta(base: Record<string, string>, delta: Record<string, string | null> = {}): Record<string, string> {
   const output = { ...normalizeEnv(base) };
@@ -161,7 +162,7 @@ export function applyEnvDelta(base: Record<string, string>, delta: Record<string
  * 流程：校验 delta 不得删除 PATH -> 合并导出环境与 delta -> 校验合并后
  * PATH 保留必需前缀 -> 仅补充会话无法表示的非 POSIX 宿主键名；其余变量
  * 以会话合并结果为准，避免恢复已删除的键 -> 强制注入运行时派生变量（HOME 指向 DataRoot\home、TMP/
- * TMPDIR 指向 DataRoot\tmp、PWD 为宿主 cwd、POSIXLOOM_* 标识）-> PATH 由
+ * TMPDIR 指向 DataRoot\tmp、PWD 为宿主 cwd、APONIA_* 标识）-> PATH 由
  * runtimeRoot 下各组件目录重合成（组件优先，见 nativePath）。
  * 用户侧 PATH 会被丢弃（delete merged.PATH），不会透传给 native 子进程，
  * 避免宿主 PATH 遮蔽运行时自带组件。
@@ -172,8 +173,8 @@ export function applyEnvDelta(base: Record<string, string>, delta: Record<string
  * @param dataRoot DataRoot 宿主路径（派生 HOME/TMP 的基点）
  * @param cwdHost 命令的宿主工作目录（作为 PWD）
  * @returns 传给 native 子进程的环境表
- * @throws {PosixLoomError} STATE_PATCH_REJECTED -- PATH 被删除或前缀被破坏
- * @throws {PosixLoomError} ENV_KEY_INVALID / ENV_KEY_COLLISION -- 键名非法或碰撞
+ * @throws {AponiaError} STATE_PATCH_REJECTED -- PATH 被删除或前缀被破坏
+ * @throws {AponiaError} ENV_KEY_INVALID / ENV_KEY_COLLISION -- 键名非法或碰撞
  */
 export function buildNativeEnv(
   state: SessionState,
@@ -194,8 +195,8 @@ export function buildNativeEnv(
   native.TMP = `${dataRoot}\\tmp`;
   native.TMPDIR = native.TMP;
   native.PWD = cwdHost;
-  native.POSIXLOOM_RUNTIME_ROOT = runtimeRoot;
-  native.POSIXLOOM_RUNTIME = "portable-posix";
+  native.APONIA_RUNTIME_ROOT = runtimeRoot;
+  native.APONIA_RUNTIME = "portable-posix";
   native.HOST_PLATFORM = "win32";
   native.RUNTIME_PLATFORM = "posix-win32";
   native.PATH = nativePath(runtimeRoot);
@@ -206,20 +207,20 @@ export function buildNativeEnv(
  * 构建 msys2（POSIX）后端的子进程环境。
  *
  * 与 native 视图的关键差异：HOME/TMP 使用 POSIX 根（/home、/tmp）、PWD 取
- * 虚拟 cwd、SHELL 固定为 /posixloom/bin/bash、PATH 以 /posixloom/bin:/usr/bin 为默认值
+ * 虚拟 cwd、SHELL 固定为 /aponia/bin/bash、PATH 以 /aponia/bin:/usr/bin 为默认值
  * （允许在保留前缀的前提下扩展）。核心约束是强制
  * MSYS2_ARG_CONV_EXCL=* 与 MSYS2_ENV_CONV_EXCL=*：禁用 MSYS 对参数与
  * 环境值的自动路径改写（POSIX -> Windows），因为改写会破坏虚拟路径语义，
- * 路径翻译必须由 PosixLoom 的路径决策层统一完成。
+ * 路径翻译必须由 Aponia 的路径决策层统一完成。
  *
  * @param state 会话状态（提供 exportedEnv 基线）
  * @param delta 本次命令的环境增量
- * @param runtimeRoot RuntimeRoot 宿主路径（以 POSIXLOOM_RUNTIME_ROOT 透传供脚本自寻位）
+ * @param runtimeRoot RuntimeRoot 宿主路径（以 APONIA_RUNTIME_ROOT 透传供脚本自寻位）
  * @param dataRoot DataRoot 宿主路径（POSIX 视图不使用，仅为保持与 buildNativeEnv 对称的签名）
  * @param cwdVirtual 命令的虚拟工作目录（作为 PWD）
  * @returns 传给 msys2 子进程的环境表
- * @throws {PosixLoomError} STATE_PATCH_REJECTED -- PATH 被删除或前缀被破坏
- * @throws {PosixLoomError} ENV_KEY_INVALID / ENV_KEY_COLLISION -- 键名非法或碰撞
+ * @throws {AponiaError} STATE_PATCH_REJECTED -- PATH 被删除或前缀被破坏
+ * @throws {AponiaError} ENV_KEY_INVALID / ENV_KEY_COLLISION -- 键名非法或碰撞
  */
 export function buildPosixEnv(
   state: SessionState,
@@ -232,20 +233,20 @@ export function buildPosixEnv(
   const merged = applyEnvDelta(state.exportedEnv, delta);
   validateSessionPath(merged.PATH);
   const posix = { ...merged };
-  posix.HOME = "/home";
-  posix.TMP = "/tmp";
-  posix.TMPDIR = "/tmp";
+  const windows = process.platform === "win32";
+  posix.HOME = windows ? "/home" : join(dataRoot, "home");
+  posix.TMP = windows ? "/tmp" : join(dataRoot, "tmp");
+  posix.TMPDIR = posix.TMP;
   posix.PWD = cwdVirtual;
-  posix.PATH = merged.PATH ?? "/posixloom/bin:/usr/bin";
-  posix.SHELL = "/posixloom/bin/bash";
-  posix.POSIXLOOM_RUNTIME_ROOT = runtimeRoot;
-  posix.POSIXLOOM_RUNTIME = "portable-posix";
-  posix.HOST_PLATFORM = "win32";
-  posix.RUNTIME_PLATFORM = "posix-win32";
-  // 禁用 MSYS 的参数/环境自动路径改写，路径翻译由 PosixLoom 路径决策层负责
+  posix.PATH = merged.PATH ?? "/aponia/bin:/usr/bin";
+  posix.SHELL = "/aponia/bin/bash";
+  posix.APONIA_RUNTIME_ROOT = runtimeRoot;
+  posix.APONIA_RUNTIME = "portable-posix";
+  posix.HOST_PLATFORM = process.platform;
+  posix.RUNTIME_PLATFORM = `posix-${process.platform}`;
+  // 禁用 MSYS 的参数/环境自动路径改写，路径翻译由 Aponia 路径决策层负责
   posix.MSYS2_ARG_CONV_EXCL = "*";
   posix.MSYS2_ENV_CONV_EXCL = "*";
-  void dataRoot;
   return posix;
 }
 
@@ -292,26 +293,26 @@ export function diffExportedEnv(before: Record<string, string>, after: Record<st
  * @param patch 待提交的状态补丁
  * @param state 当前会话状态
  * @param policy 会话状态策略（isolated | cwd-env）
- * @throws {PosixLoomError} STATE_CONFLICT -- 补丁基于过期的状态版本
- * @throws {PosixLoomError} STATE_PATCH_REJECTED -- 触及受限键、删除 PATH 或 PATH 前缀不合法
+ * @throws {AponiaError} STATE_CONFLICT -- 补丁基于过期的状态版本
+ * @throws {AponiaError} STATE_PATCH_REJECTED -- 触及受限键、删除 PATH 或 PATH 前缀不合法
  */
 export function validateStatePatch(patch: StatePatch, state: SessionState, policy: StatePolicy): void {
   if (policy === "isolated") return;
-  if (patch.baseStateVersion !== state.version) throw new PosixLoomError("STATE_CONFLICT", "StatePatch base version is stale", { expected: state.version.toString(), actual: patch.baseStateVersion.toString() });
+  if (patch.baseStateVersion !== state.version) throw new AponiaError("STATE_CONFLICT", "StatePatch base version is stale", { expected: state.version.toString(), actual: patch.baseStateVersion.toString() });
   const normalized = normalizeEnv(patch.setEnv);
   for (const key of [...Object.keys(patch.setEnv), ...patch.removeEnv]) {
     const mutation = envMutationClass(key);
     if (mutation === "runtime-immutable" || mutation === "backend-controlled" || mutation === "runtime-derived") {
-      throw new PosixLoomError("STATE_PATCH_REJECTED", `Environment key cannot be committed: ${key}`, { key, mutation });
+      throw new AponiaError("STATE_PATCH_REJECTED", `Environment key cannot be committed: ${key}`, { key, mutation });
     }
   }
-  if (patch.removeEnv.some((key) => canonicalEnvKey(key) === "PATH")) throw new PosixLoomError("STATE_PATCH_REJECTED", "PATH cannot be removed");
+  if (patch.removeEnv.some((key) => canonicalEnvKey(key) === "PATH")) throw new AponiaError("STATE_PATCH_REJECTED", "PATH cannot be removed");
   validateSessionPath(normalized.PATH);
 }
 
 /**
  * 构建会话初始 exportedEnv：继承宿主进程环境（剔除 PATH、敏感变量与非 POSIX
- * 键名），并把 PATH 重置为最小 POSIX 前缀 /posixloom/bin:/usr/bin，保证新会话
+ * 键名），并把 PATH 重置为最小 POSIX 前缀 /aponia/bin:/usr/bin，保证新会话
  * 的命令解析不依赖宿主 PATH。
  */
 export function initialSessionEnv(): Record<string, string> {
@@ -319,22 +320,22 @@ export function initialSessionEnv(): Record<string, string> {
   for (const [key, value] of Object.entries(process.env)) {
     if (key.toUpperCase() !== "PATH" && !isSensitiveEnvKey(key) && value !== undefined && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) posixEnv[key] = value;
   }
-  return { ...normalizeEnv(posixEnv), PATH: "/posixloom/bin:/usr/bin" };
+  return { ...normalizeEnv(posixEnv), PATH: "/aponia/bin:/usr/bin" };
 }
 
 /**
- * 校验会话 PATH 的形状：必须恰好等于或以 "/posixloom/bin:/usr/bin" 开头
+ * 校验会话 PATH 的形状：必须恰好等于或以 "/aponia/bin:/usr/bin" 开头
  * （两个条目必须完整保留、顺序固定），且按 ":" 切分后不含空段
  * （空段意味着出现 "::" 或首尾多余的 ":"，会被 shell 展开为当前目录）。
  *
  * @param value 待校验的 PATH；undefined 表示未提供，直接放行
- * @throws {PosixLoomError} STATE_PATCH_REJECTED -- 前缀被破坏或存在空段
+ * @throws {AponiaError} STATE_PATCH_REJECTED -- 前缀被破坏或存在空段
  */
 function validateSessionPath(value: string | undefined): void {
   if (value === undefined) return;
-  const required = "/posixloom/bin:/usr/bin";
+  const required = "/aponia/bin:/usr/bin";
   if ((value !== required && !value.startsWith(`${required}:`)) || value.split(":").some((entry) => entry.length === 0)) {
-    throw new PosixLoomError("STATE_PATCH_REJECTED", "PATH must preserve complete /posixloom/bin and /usr/bin entries and cannot contain an empty segment");
+    throw new AponiaError("STATE_PATCH_REJECTED", "PATH must preserve complete /aponia/bin and /usr/bin entries and cannot contain an empty segment");
   }
 }
 
@@ -343,12 +344,12 @@ function validateSessionPath(value: string | undefined): void {
  * 因为删除 PATH 等价于破坏运行时命令解析的前缀前提。
  *
  * @param delta 命令的环境增量
- * @throws {PosixLoomError} STATE_PATCH_REJECTED -- delta 试图删除 PATH
+ * @throws {AponiaError} STATE_PATCH_REJECTED -- delta 试图删除 PATH
  */
 function validatePathDelta(delta: Record<string, string | null> | undefined): void {
   if (!delta) return;
   for (const [key, value] of Object.entries(delta)) {
-    if (canonicalEnvKey(key) === "PATH" && value === null) throw new PosixLoomError("STATE_PATCH_REJECTED", "PATH cannot be removed");
+    if (canonicalEnvKey(key) === "PATH" && value === null) throw new AponiaError("STATE_PATCH_REJECTED", "PATH cannot be removed");
   }
 }
 

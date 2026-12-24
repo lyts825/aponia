@@ -4,7 +4,7 @@ import { constants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { acquireFileLock, type FileLock } from "./file-lock.js";
 
 const lanes = new Map<string, Promise<unknown>>();
@@ -43,7 +43,7 @@ async function withStateLock<T>(path: string, key: string, operation: () => Prom
   // Workspace aliases are allowed, but a linked state directory or target is not.
   if (!await plainDirectory(dirname(path), !readOnly)) return readOnly!.ifMissing();
   try {
-    if ((await lstat(path)).isSymbolicLink()) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State storage must not be a link");
+    if ((await lstat(path)).isSymbolicLink()) throw new AponiaError("STATE_STORAGE_UNSAFE", "State storage must not be a link");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     if (readOnly) return readOnly.ifMissing();
@@ -59,8 +59,8 @@ async function withStateLock<T>(path: string, key: string, operation: () => Prom
           catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
         },
         readLegacy: JSON.parse,
-        busyError: () => new PosixLoomError("STATE_STORAGE_BUSY", "State storage is busy in another process"),
-        unsafeError: () => new PosixLoomError("STATE_STORAGE_UNSAFE", "State lock storage must not contain links"),
+        busyError: () => new AponiaError("STATE_STORAGE_BUSY", "State storage is busy in another process"),
+        unsafeError: () => new AponiaError("STATE_STORAGE_UNSAFE", "State lock storage must not contain links"),
       });
       break;
     } catch (error) {
@@ -68,12 +68,12 @@ async function withStateLock<T>(path: string, key: string, operation: () => Prom
       // Never bypass an occupied/unsafe lock or an error opening its owner.
       if (readOnly && lockCreationDenied(error, lockPath)) {
         try {
-          if ((await lstat(lockPath)).isSymbolicLink()) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State lock storage must not contain links");
+          if ((await lstat(lockPath)).isSymbolicLink()) throw new AponiaError("STATE_STORAGE_UNSAFE", "State lock storage must not contain links");
         } catch (inspectionError) {
           if ((inspectionError as NodeJS.ErrnoException).code === "ENOENT") return operation();
           throw inspectionError;
         }
-        error = new PosixLoomError("STATE_STORAGE_BUSY", "State storage is busy in another process");
+        error = new AponiaError("STATE_STORAGE_BUSY", "State storage is busy in another process");
       }
       if ((error as NodeJS.ErrnoException).code !== "STATE_STORAGE_BUSY" || performance.now() >= deadline) throw error;
       await delay(25);
@@ -98,7 +98,7 @@ export async function plainDirectory(path: string, create = false): Promise<bool
   if (create) await mkdir(path, { recursive: true, mode: 0o700 });
   try {
     const info = await lstat(path);
-    if (!info.isDirectory() || info.isSymbolicLink()) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State storage must be a plain directory");
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new AponiaError("STATE_STORAGE_UNSAFE", "State storage must be a plain directory");
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && !create) return false;
@@ -109,13 +109,13 @@ export async function plainDirectory(path: string, create = false): Promise<bool
 export async function readBoundedJson(path: string, maximum: number): Promise<unknown | undefined> {
   try {
     const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State storage must be a regular file without links");
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new AponiaError("STATE_STORAGE_UNSAFE", "State storage must be a regular file without links");
     const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const opened = await handle.stat();
       const current = await lstat(path);
-      if (!opened.isFile() || opened.nlink !== 1 || current.isSymbolicLink() || opened.dev !== info.dev || opened.ino !== info.ino || opened.dev !== current.dev || opened.ino !== current.ino) throw new PosixLoomError("STATE_STORAGE_UNSAFE", "State file changed while opening");
-      if (!opened.isFile() || opened.size > maximum) throw new PosixLoomError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
+      if (!opened.isFile() || opened.nlink !== 1 || current.isSymbolicLink() || opened.dev !== info.dev || opened.ino !== info.ino || opened.dev !== current.dev || opened.ino !== current.ino) throw new AponiaError("STATE_STORAGE_UNSAFE", "State file changed while opening");
+      if (!opened.isFile() || opened.size > maximum) throw new AponiaError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
       // Reserve for the observed file, not its quota. Keep one detection byte
       // and grow geometrically if a writer appends after the size check.
       let buffer = Buffer.allocUnsafe(Math.min(opened.size + 1, maximum + 1));
@@ -129,10 +129,10 @@ export async function readBoundedJson(path: string, maximum: number): Promise<un
         const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used);
         if (!bytesRead) break;
         used += bytesRead;
-        if (used > maximum) throw new PosixLoomError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
+        if (used > maximum) throw new AponiaError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
       }
       try { return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, used))); }
-      catch { throw new PosixLoomError("STATE_FILE_INVALID", "State file contains invalid JSON"); }
+      catch { throw new AponiaError("STATE_FILE_INVALID", "State file contains invalid JSON"); }
     } finally { await handle.close(); }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -142,7 +142,7 @@ export async function readBoundedJson(path: string, maximum: number): Promise<un
 
 export async function writeAtomicJson(path: string, value: unknown, maximum: number): Promise<void> {
   const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
-  if (bytes.length > maximum) throw new PosixLoomError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
+  if (bytes.length > maximum) throw new AponiaError("STATE_FILE_TOO_LARGE", "State file exceeds its size limit");
   await plainDirectory(dirname(path), true);
   const temporary = join(dirname(path), `.state-${randomUUID()}.tmp`);
   try {

@@ -14,4 +14,4 @@
 *.ts text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
-/native/posixloom-host/Cargo.lock text eol=lf
+/native/aponia-host/Cargo.lock text eol=lf

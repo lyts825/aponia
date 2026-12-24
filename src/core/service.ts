@@ -1,5 +1,5 @@
 /**
- * service.ts -- PosixLoomService：整个 PosixLoom 的命令执行编排核心。
+ * service.ts -- AponiaService：整个 Aponia 的命令执行编排核心。
  *
  * 职责：
  * - 把 RuntimeManager 的插件能力图与 PolicyGate、SessionStateStore、TraceRecorder
@@ -13,11 +13,11 @@
  *   提交回会话。
  *
  * 设计意图：
- * - 状态回报走临时文件（DataRoot/tmp/posixloom-<commandId>.report）而不是 stdout 或专用 fd
- *   （见 docs/protocols/state-report-v1.md）：MSYS 进程对高编号 Windows fd
+ * - 状态回报走临时文件（DataRoot/tmp/aponia-<commandId>.report）而不是 stdout 或专用 fd
+ *   （StateReport v1）：MSYS 进程对高编号 Windows fd
  *   的继承不可靠，无法稳定借用一条回传管道；而在 stdout 上打 magic delimiter 会与
  *   用户自身输出混淆，还要求全量缓冲才能切分。临时文件 + 固定协议
- *   （__POSIXLOOM_REPORT_V1 头 / __POSIXLOOM_REPORT_END 尾）使用户 stdout 保持原样，
+ *   （__APONIA_REPORT_V1 头 / __APONIA_REPORT_END 尾）使用户 stdout 保持原样，
  *   报告边界完全由文件内容决定。
  * - 包装脚本用固定退出码区分失败阶段：240=StateReport 写入失败、242=挂载失败、
  *   243=cd 失败；脚本其余部分 set +e，用户命令自身的退出码在报告成功后原样透传，
@@ -29,7 +29,7 @@ import { ExecutionTelemetry } from "./telemetry.js";
 import { parseExecutionRequest } from "./execution-request.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { AponiaError, asAponiaError } from "./errors.js";
 import { diffExportedEnv } from "./env.js";
 import { PolicyGate } from "./policy.js";
 import { NativeRegistry } from "./registry.js";
@@ -128,7 +128,7 @@ interface PreparedExecution {
 }
 
 /**
- * PosixLoomService -- PosixLoom 命令执行编排核心，把各模块串成完整执行管道。
+ * AponiaService -- Aponia 命令执行编排核心，把各模块串成完整执行管道。
  *
  * 持有并连接插件微内核与状态/安全组件：
  * - RuntimeManager：运行时完整性校验、bash / Native Host 查找、挂载表、配置与快照；
@@ -142,7 +142,7 @@ interface PreparedExecution {
  * -> 插件分类 -> 插件解析 -> 插件计划 -> 插件后端
  * -> StateReport 解析与会话提交 -> 完整性复检。
  */
-export class PosixLoomService {
+export class AponiaService {
   /** 会话状态存储；公开暴露供上层创建会话、取快照、关闭会话。 */
   readonly sessions: SessionStateStore;
   /** native 命令注册表（与 RuntimeManager 共享同一实例）。 */
@@ -173,10 +173,10 @@ export class PosixLoomService {
     try {
       normalizedCwd = normalizeVirtual(cwd);
     } catch (error) {
-      throw new PosixLoomError("SESSION_CWD_INVALID", "Session cwd must be a normalized absolute virtual path", { cwd, cause: String(error) });
+      throw new AponiaError("SESSION_CWD_INVALID", "Session cwd must be a normalized absolute virtual path", { cwd, cause: String(error) });
     }
     if (!normalizedCwd.startsWith("/") || normalizedCwd !== cwd) {
-      throw new PosixLoomError("SESSION_CWD_INVALID", "Session cwd must be a normalized absolute virtual path", { cwd });
+      throw new AponiaError("SESSION_CWD_INVALID", "Session cwd must be a normalized absolute virtual path", { cwd });
     }
     let cwdHost: string;
     try {
@@ -184,7 +184,7 @@ export class PosixLoomService {
       this.policy.assertCwd(normalizedCwd, cwdHost);
       if (!isSafeExistingDirectory(cwdHost)) throw new Error("not an existing directory");
     } catch (error) {
-      throw new PosixLoomError("SESSION_CWD_INVALID", "Session cwd does not resolve to an allowed existing directory", { cwd: normalizedCwd, cause: String(error) });
+      throw new AponiaError("SESSION_CWD_INVALID", "Session cwd does not resolve to an allowed existing directory", { cwd: normalizedCwd, cause: String(error) });
     }
     return this.sessions.create(normalizedCwd, exportedEnv);
   }
@@ -232,7 +232,7 @@ export class PosixLoomService {
       });
       return completion;
     } catch (error) {
-      errorCode = asPosixLoomError(error, "EXECUTION_FAILED").code;
+      errorCode = asAponiaError(error, "EXECUTION_FAILED").code;
       if (errorCode === "EXECUTION_CANCELLED") {
         errorCode = undefined;
         timing.metadata.cancelledBeforeStart = true;
@@ -250,7 +250,7 @@ export class PosixLoomService {
   }
 
   private normalizeOptions(options: ExecuteOptions): ExecuteOptions {
-    if (!options || typeof options !== "object" || typeof options.sessionId !== "string") throw new PosixLoomError("EXECUTE_REQUEST_INVALID", "Execution requires a sessionId");
+    if (!options || typeof options !== "object" || typeof options.sessionId !== "string") throw new AponiaError("EXECUTE_REQUEST_INVALID", "Execution requires a sessionId");
     const request = parseExecutionRequest({
       ...options,
       input: options.kind === "argv" ? { kind: "argv", argv: options.argv } : { kind: "text", raw: options.raw },
@@ -289,7 +289,7 @@ export class PosixLoomService {
       const statePolicy = options.statePolicy ?? this.runtime.config.runtime.session.defaultStatePolicy;
       return await this.admitted(options, statePolicy, timing, async () =>
         this.preview(await timing.measure("prepare", () => this.prepareExecution(options, statePolicy, timing))));
-    } catch (error) { errorCode = asPosixLoomError(error, "EXECUTION_FAILED").code; throw error; }
+    } catch (error) { errorCode = asAponiaError(error, "EXECUTION_FAILED").code; throw error; }
     finally {
       options?.interactive?.terminate();
       await this.traceRecorder.record(timing.finish(options?.sessionId ?? "invalid", "explain", undefined, errorCode));
@@ -329,11 +329,11 @@ export class PosixLoomService {
     const started = Date.now();
     const prepared = await timing.measure("prepare", () => this.prepareExecution(options, statePolicy, timing));
     await timing.measure("observerStart", () => observer.onStarted?.(this.preview(prepared)));
-    if (options.signal?.aborted) throw new PosixLoomError("EXECUTION_CANCELLED", "Execution was cancelled before process start");
+    if (options.signal?.aborted) throw new AponiaError("EXECUTION_CANCELLED", "Execution was cancelled before process start");
     const { plan } = prepared;
     const backend = this.runtime.plugins.extensions(EXECUTION_BACKENDS).find((candidate) => candidate.mode === plan.mode);
     if (!backend) {
-      throw new PosixLoomError("PLUGIN_CAPABILITY_MISSING", `No execution backend accepts ${plan.mode} plans`, { extensionPoint: EXECUTION_BACKENDS.id, mode: plan.mode });
+      throw new AponiaError("PLUGIN_CAPABILITY_MISSING", `No execution backend accepts ${plan.mode} plans`, { extensionPoint: EXECUTION_BACKENDS.id, mode: plan.mode });
     }
     const hookContext = { runtime: this.runtime, input: this.pluginInput(options), sessionId: options.sessionId };
     try {
@@ -372,7 +372,7 @@ export class PosixLoomService {
     const exactArgv = options.kind === "argv" ? options.argv : undefined;
     const raw = options.kind === "argv" ? undefined : options.raw;
     if ((exactArgv && exactArgv.length === 0) || (!exactArgv && /^[ \t\n]*$/.test(raw ?? ""))) {
-      throw new PosixLoomError("COMMAND_EMPTY", "Cannot explain an empty command");
+      throw new AponiaError("COMMAND_EMPTY", "Cannot explain an empty command");
     }
     const hookContext = { runtime: this.runtime, input: this.pluginInput(options), sessionId: options.sessionId };
     await timing.measure("hooksBeforePrepare", async () => {
@@ -384,7 +384,7 @@ export class PosixLoomService {
     const cwdHost = await timing.measure("policy", () => {
       const host = this.runtime.mountTable.toHost(virtualCwd);
       this.policy.assertCwd(virtualCwd, host);
-      if (!existsSync(host)) throw new PosixLoomError("CWD_NOT_FOUND", `Working directory does not exist: ${virtualCwd}`, { cwdHost: host });
+      if (!existsSync(host)) throw new AponiaError("CWD_NOT_FOUND", `Working directory does not exist: ${virtualCwd}`, { cwdHost: host });
       return host;
     });
     // 阶段 4：按优先级咨询分类器。内置 argv 插件精确保留参数边界；内置 text
@@ -396,7 +396,7 @@ export class PosixLoomService {
         if (classified) break;
       }
       if (!classified) {
-        throw new PosixLoomError("PLUGIN_CAPABILITY_MISSING", "No command classifier accepted the request", { extensionPoint: COMMAND_CLASSIFIERS.id, inputKind: hookContext.input.kind });
+        throw new AponiaError("PLUGIN_CAPABILITY_MISSING", "No command classifier accepted the request", { extensionPoint: COMMAND_CLASSIFIERS.id, inputKind: hookContext.input.kind });
       }
       this.assertClassification(classified);
       return classified;
@@ -416,9 +416,9 @@ export class PosixLoomService {
     // 阶段 6：超时参数（非法值直接抛 TIMEOUT_INVALID）；定位 Native Host，
     // release Runtime 不允许缺失（不可回落到 Node 直接 spawn）。
     const timeoutMs = options.timeoutMs ?? this.runtime.config.runtime.process.defaultTimeoutMs;
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new PosixLoomError("TIMEOUT_INVALID", "timeoutMs must be a positive integer", { timeoutMs });
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new AponiaError("TIMEOUT_INVALID", "timeoutMs must be a positive integer", { timeoutMs });
     const hostPath = this.runtime.findNativeHost();
-    if (!hostPath && this.runtime.snapshot.manifest.mode === "release") throw new PosixLoomError("NATIVE_HOST_MISSING", "Release Runtime requires its packaged Native Host");
+    if (!hostPath && this.runtime.snapshot.manifest.mode === "release") throw new AponiaError("NATIVE_HOST_MISSING", "Release Runtime requires its packaged Native Host");
 
     const plan = await timing.measure("plan", async () => {
       let plan: ExecutionPlan | undefined;
@@ -440,7 +440,7 @@ export class PosixLoomService {
         });
         if (plan) break;
       }
-      if (!plan) throw new PosixLoomError("PLUGIN_CAPABILITY_MISSING", `No execution planner accepted ${template.backend}`, { extensionPoint: EXECUTION_PLANNERS.id, backend: template.backend });
+      if (!plan) throw new AponiaError("PLUGIN_CAPABILITY_MISSING", `No execution planner accepted ${template.backend}`, { extensionPoint: EXECUTION_PLANNERS.id, backend: template.backend });
       return plan;
     });
     timing.metadata.planId = plan.planId;
@@ -478,7 +478,7 @@ export class PosixLoomService {
       || !classified.reason.trim()
       || !argvValid
       || (classified.kind === "simple" && (!classified.argv || classified.argv.length === 0))) {
-      throw new PosixLoomError("PLUGIN_CLASSIFICATION_INVALID", "Command classifier returned an invalid classification", { classified });
+      throw new AponiaError("PLUGIN_CLASSIFICATION_INVALID", "Command classifier returned an invalid classification", { classified });
     }
   }
 
@@ -500,7 +500,7 @@ export class PosixLoomService {
       && plan.detached === false
       && Boolean(plan.planId);
     if (!commonValid) {
-      throw new PosixLoomError("PLUGIN_PLAN_INVALID", "Execution planner changed a microkernel-owned plan invariant", {
+      throw new AponiaError("PLUGIN_PLAN_INVALID", "Execution planner changed a microkernel-owned plan invariant", {
         commandId: plan.commandId,
         sessionId: plan.sessionId,
         snapshotId: plan.snapshotId,
@@ -508,25 +508,25 @@ export class PosixLoomService {
     }
     if (plan.mode === "native") {
       if (plan.cwdHost !== expected.cwdHost) {
-        throw new PosixLoomError("PLUGIN_PLAN_INVALID", "Native planner changed the validated working directory", { expected: expected.cwdHost, actual: plan.cwdHost });
+        throw new AponiaError("PLUGIN_PLAN_INVALID", "Native planner changed the validated working directory", { expected: expected.cwdHost, actual: plan.cwdHost });
       }
       this.policy.assertExecutable(plan.executable);
       return;
     }
-    const expectedReport = join(this.runtime.config.dataRoot, "tmp", `posixloom-${expected.commandId}.report`);
+    const expectedReport = join(this.runtime.config.dataRoot, "tmp", `aponia-${expected.commandId}.report`);
     if (plan.cwdVirtual !== expected.virtualCwd
       || plan.baseStateVersion !== expected.state.version
       || plan.statePolicy !== expected.statePolicy
       || plan.stateReportPath !== expectedReport
-      || plan.envPosix.POSIXLOOM_STATE_REPORT_PATH !== toMixedPath(expectedReport)) {
-      throw new PosixLoomError("PLUGIN_PLAN_INVALID", "Shell planner changed a microkernel-owned state or path invariant", {
+      || plan.envPosix.APONIA_STATE_REPORT_PATH !== toMixedPath(expectedReport)) {
+      throw new AponiaError("PLUGIN_PLAN_INVALID", "Shell planner changed a microkernel-owned state or path invariant", {
         expectedCwd: expected.virtualCwd,
         actualCwd: plan.cwdVirtual,
       });
     }
     const expectedMounts = this.runtime.mountTable.entries.map((entry) => ({ virtualPath: entry.virtualPath, hostPath: entry.hostPath }));
     if (JSON.stringify(plan.mountBootstrap) !== JSON.stringify(expectedMounts)) {
-      throw new PosixLoomError("PLUGIN_PLAN_INVALID", "Shell planner changed the validated mount table");
+      throw new AponiaError("PLUGIN_PLAN_INVALID", "Shell planner changed the validated mount table");
     }
     this.policy.assertExecutable(plan.bashExecutable);
   }
@@ -593,12 +593,12 @@ export class PosixLoomService {
       });
       if (!template) continue;
       if (template.templateId !== templateId || template.runtimeId !== this.runtime.snapshot.runtimeId || template.registryHash !== this.runtime.snapshot.registryHash || template.commandKind !== classified.kind) {
-        throw new PosixLoomError("PLUGIN_RESOLUTION_INVALID", `Resolver ${resolver.id} returned a template for a different command or runtime`, { resolverId: resolver.id });
+        throw new AponiaError("PLUGIN_RESOLUTION_INVALID", `Resolver ${resolver.id} returned a template for a different command or runtime`, { resolverId: resolver.id });
       }
       this.assertResolutionTemplate(template, resolver.id);
       return template;
     }
-    throw new PosixLoomError("PLUGIN_CAPABILITY_MISSING", "No command resolver accepted the classified command", { extensionPoint: COMMAND_RESOLVERS.id, commandKind: classified.kind });
+    throw new AponiaError("PLUGIN_CAPABILITY_MISSING", "No command resolver accepted the classified command", { extensionPoint: COMMAND_RESOLVERS.id, commandKind: classified.kind });
   }
 
   private assertResolutionTemplate(template: ResolutionTemplate, resolverId: string): void {
@@ -616,7 +616,7 @@ export class PosixLoomService {
       ? typeof template.executable === "string" && Boolean(template.executable) && Array.isArray(template.argv) && template.argv.length > 0
       : template.executable === null;
     if (!commonValid || !backendValid) {
-      throw new PosixLoomError("PLUGIN_RESOLUTION_INVALID", `Resolver ${resolverId} returned a malformed template`, { resolverId, backend: template.backend });
+      throw new AponiaError("PLUGIN_RESOLUTION_INVALID", `Resolver ${resolverId} returned a malformed template`, { resolverId, backend: template.backend });
     }
   }
 
@@ -692,12 +692,12 @@ export class PosixLoomService {
             // cwd-env：报告 cwd 必须已是归一化的绝对虚拟路径
             //（归一化改变原值或非 / 开头即非法，抛 STATE_CWD_INVALID）。
             const normalizedCwd = normalizeVirtual(report.cwd);
-            if (normalizedCwd !== report.cwd || !normalizedCwd.startsWith("/")) throw new PosixLoomError("STATE_CWD_INVALID", "StateReport cwd must be a normalized absolute virtual path", { cwd: report.cwd });
+            if (normalizedCwd !== report.cwd || !normalizedCwd.startsWith("/")) throw new AponiaError("STATE_CWD_INVALID", "StateReport cwd must be a normalized absolute virtual path", { cwd: report.cwd });
             // 归一化 cwd 转回宿主路径后再走策略断言与安全存在性检查
             //（不通过会被外层 catch 转为 protocol-failed，会话状态不变）。
             const cwdHost = this.runtime.mountTable.toHost(normalizedCwd);
             this.policy.assertCwd(normalizedCwd, cwdHost);
-            if (!isSafeExistingDirectory(cwdHost)) throw new PosixLoomError("STATE_CWD_INVALID", "StateReport cwd does not resolve to an existing directory", { cwd: normalizedCwd, cwdHost });
+            if (!isSafeExistingDirectory(cwdHost)) throw new AponiaError("STATE_CWD_INVALID", "StateReport cwd does not resolve to an existing directory", { cwd: normalizedCwd, cwdHost });
             // 以提交前的最新快照为基准求环境差量（只采纳用户可变键与 PATH，
             // 运行时派生/不可变键的改动不会被提交）。
             const before = this.sessions.snapshot(plan.sessionId);
@@ -709,8 +709,8 @@ export class PosixLoomService {
               state = { kind: "committed", newVersion: committed.version };
             } catch (error) {
               // STATE_CONFLICT（版本过期）或其他补丁校验拒绝都映射为 rejected 并附原因。
-              const posixloomError = asPosixLoomError(error, "STATE_PATCH_REJECTED");
-              state = { kind: "rejected", reason: `${posixloomError.code}: ${posixloomError.message}` };
+              const aponiaError = asAponiaError(error, "STATE_PATCH_REJECTED");
+              state = { kind: "rejected", reason: `${aponiaError.code}: ${aponiaError.message}` };
             }
           }
         }
@@ -718,8 +718,8 @@ export class PosixLoomService {
     } catch (error) {
       // 状态校验异常（STATE_CWD_INVALID / STATE_PROTOCOL_FAILED / 策略拒绝等）转为
       // 协议失败结果，不向上抛出--命令本身的输出与终态仍需正常返回。
-      const posixloomError = asPosixLoomError(error, "STATE_PROTOCOL_FAILED");
-      state = { kind: "protocol-failed", reason: `${posixloomError.code}: ${posixloomError.message}` };
+      const aponiaError = asAponiaError(error, "STATE_PROTOCOL_FAILED");
+      state = { kind: "protocol-failed", reason: `${aponiaError.code}: ${aponiaError.message}` };
     }
     return this.completedShellResult(plan, result, reason, started, command, state);
   }

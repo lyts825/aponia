@@ -1,15 +1,15 @@
 /**
- * Declarative plugin marketplace for PosixLoom.
+ * Declarative plugin marketplace for Aponia.
  *
  * Plugins are intentionally data-only command packs. Installing a plugin writes a
  * validated manifest to DataRoot; it never evaluates JavaScript or runs a command.
  * A command is only executed after an explicit CLI/API/UI action and still travels
- * through PosixLoomService, so the normal mount, policy, timeout and trace checks apply.
+ * through AponiaService, so the normal mount, policy, timeout and trace checks apply.
  */
 import { randomUUID } from "node:crypto";
 import { access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 
 export type PluginCommandInput =
   | { kind: "text"; raw: string }
@@ -69,7 +69,7 @@ const BUILTIN_PLUGINS: PluginManifest[] = [
     name: "Workspace Inspector",
     version: "1.0.0",
     description: "Read-only recipes for understanding a workspace before making changes.",
-    author: "PosixLoom",
+    author: "Aponia",
     category: "Development",
     tags: ["workspace", "git", "search"],
     commands: [
@@ -99,7 +99,7 @@ const BUILTIN_PLUGINS: PluginManifest[] = [
     name: "Git Review Kit",
     version: "1.0.0",
     description: "Focused, non-mutating checks for reviewing a change set.",
-    author: "PosixLoom",
+    author: "Aponia",
     category: "Quality",
     tags: ["git", "review", "diff"],
     commands: [
@@ -129,7 +129,7 @@ const BUILTIN_PLUGINS: PluginManifest[] = [
     name: "Node Project Health",
     version: "1.0.0",
     description: "Quick recipes for checking a Node.js project and its toolchain.",
-    author: "PosixLoom",
+    author: "Aponia",
     category: "Development",
     tags: ["node", "npm", "health"],
     commands: [
@@ -164,7 +164,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function stringField(value: unknown, name: string, maximum = 4096): string {
   if (typeof value !== "string" || !value.trim() || value.length > maximum) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `${name} must be a non-empty string of at most ${maximum} characters`, { name });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `${name} must be a non-empty string of at most ${maximum} characters`, { name });
   }
   return value;
 }
@@ -176,10 +176,10 @@ function optionalUrl(value: unknown, name: string): string | undefined {
   try {
     url = new URL(text);
   } catch {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `${name} must be an absolute HTTP(S) URL`, { name });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `${name} must be an absolute HTTP(S) URL`, { name });
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", `${name} must use HTTP or HTTPS`, { name });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", `${name} must use HTTP or HTTPS`, { name });
   }
   return url.toString();
 }
@@ -199,45 +199,45 @@ function cloneManifest(manifest: PluginManifest): PluginManifest {
 /** Validate and normalize an untrusted marketplace or disk manifest. */
 export function validatePluginManifest(value: unknown): PluginManifest {
   if (!isRecord(value) || value.manifestVersion !== 1) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin manifestVersion must be 1");
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin manifestVersion must be 1");
   }
   const id = stringField(value.id, "plugin.id", 64);
   const version = stringField(value.version, "plugin.version", 64);
-  if (!PLUGIN_ID.test(id)) throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin id contains unsupported characters", { id });
-  if (!VERSION.test(version)) throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin version contains unsupported characters", { id, version });
+  if (!PLUGIN_ID.test(id)) throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin id contains unsupported characters", { id });
+  if (!VERSION.test(version)) throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin version contains unsupported characters", { id, version });
   if (!Array.isArray(value.tags) || value.tags.length > 16 || value.tags.some((tag) => typeof tag !== "string" || tag.length > 64)) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin tags must be an array of at most 16 short strings", { id });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin tags must be an array of at most 16 short strings", { id });
   }
   if (!Array.isArray(value.commands) || value.commands.length === 0 || value.commands.length > 64) {
-    throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin commands must contain between 1 and 64 entries", { id });
+    throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin commands must contain between 1 and 64 entries", { id });
   }
   const commandIds = new Set<string>();
   const commands = value.commands.map((candidate, index): PluginCommand => {
-    if (!isRecord(candidate)) throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin command must be an object", { id, index });
+    if (!isRecord(candidate)) throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin command must be an object", { id, index });
     const commandId = stringField(candidate.id, `plugin.commands[${index}].id`, 64);
     if (!COMMAND_ID.test(commandId) || commandIds.has(commandId)) {
-      throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin command ids must be safe and unique", { id, commandId });
+      throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin command ids must be safe and unique", { id, commandId });
     }
     commandIds.add(commandId);
-    if (!isRecord(candidate.input)) throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin command input must be an object", { id, commandId });
+    if (!isRecord(candidate.input)) throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin command input must be an object", { id, commandId });
     let input: PluginCommandInput;
     if (candidate.input.kind === "text") {
       if (typeof candidate.input.raw !== "string" || !candidate.input.raw.trim() || candidate.input.raw.length > 65_536) {
-        throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin text command must be non-empty and at most 64 KiB", { id, commandId });
+        throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin text command must be non-empty and at most 64 KiB", { id, commandId });
       }
       input = { kind: "text", raw: candidate.input.raw };
     } else if (candidate.input.kind === "argv") {
       const argv = candidate.input.argv;
       if (!Array.isArray(argv) || argv.length === 0 || argv.length > 256 || argv.some((argument) => typeof argument !== "string" || argument.length > 32_768)) {
-        throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin argv command must contain 1 to 256 string arguments", { id, commandId });
+        throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin argv command must contain 1 to 256 string arguments", { id, commandId });
       }
       input = { kind: "argv", argv: [...argv] };
     } else {
-      throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin command input kind must be text or argv", { id, commandId });
+      throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin command input kind must be text or argv", { id, commandId });
     }
     const timeoutMs = candidate.timeoutMs;
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || (timeoutMs as number) <= 0 || (timeoutMs as number) > 86_400_000)) {
-      throw new PosixLoomError("PLUGIN_MANIFEST_INVALID", "Plugin command timeoutMs must be a positive integer up to one day", { id, commandId });
+      throw new AponiaError("PLUGIN_MANIFEST_INVALID", "Plugin command timeoutMs must be a positive integer up to one day", { id, commandId });
     }
     const cwd = candidate.cwd === undefined ? undefined : stringField(candidate.cwd, `plugin.commands[${index}].cwd`, 4096);
     return {
@@ -300,14 +300,14 @@ function validateMarketplaceUrl(value: string): URL {
   try {
     url = new URL(value);
   } catch {
-    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must be an absolute URL", { url: redactMarketplaceUrl(value) });
+    throw new AponiaError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must be an absolute URL", { url: redactMarketplaceUrl(value) });
   }
   if (url.username || url.password) {
-    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must not contain embedded credentials", { url: redactMarketplaceUrl(url) });
+    throw new AponiaError("PLUGIN_MARKETPLACE_URL_INVALID", "Marketplace URL must not contain embedded credentials", { url: redactMarketplaceUrl(url) });
   }
   const localHttp = url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
   if (url.protocol !== "https:" && !localHttp) {
-    throw new PosixLoomError("PLUGIN_MARKETPLACE_URL_INVALID", "Remote marketplaces must use HTTPS (plain HTTP is only allowed on loopback)", { url: redactMarketplaceUrl(url) });
+    throw new AponiaError("PLUGIN_MARKETPLACE_URL_INVALID", "Remote marketplaces must use HTTPS (plain HTTP is only allowed on loopback)", { url: redactMarketplaceUrl(url) });
   }
   return url;
 }
@@ -326,8 +326,8 @@ export class PluginMarketplace {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
     this.maxCatalogBytes = options.maxCatalogBytes ?? 2 * 1024 * 1024;
     this.fetcher = options.fetch ?? globalThis.fetch;
-    if (!Number.isSafeInteger(this.requestTimeoutMs) || this.requestTimeoutMs <= 0) throw new PosixLoomError("PLUGIN_OPTIONS_INVALID", "requestTimeoutMs must be a positive integer");
-    if (!Number.isSafeInteger(this.maxCatalogBytes) || this.maxCatalogBytes <= 0) throw new PosixLoomError("PLUGIN_OPTIONS_INVALID", "maxCatalogBytes must be a positive integer");
+    if (!Number.isSafeInteger(this.requestTimeoutMs) || this.requestTimeoutMs <= 0) throw new AponiaError("PLUGIN_OPTIONS_INVALID", "requestTimeoutMs must be a positive integer");
+    if (!Number.isSafeInteger(this.maxCatalogBytes) || this.maxCatalogBytes <= 0) throw new AponiaError("PLUGIN_OPTIONS_INVALID", "maxCatalogBytes must be a positive integer");
   }
 
   private async remoteCatalog(): Promise<Array<{ manifest: PluginManifest; source: string }>> {
@@ -338,13 +338,13 @@ export class PluginMarketplace {
     let bodyConsumed = false;
     try {
       response = await this.fetcher(this.marketplaceUrl, {
-        headers: { accept: "application/json", "user-agent": "PosixLoom-Plugin-Marketplace/1" },
+        headers: { accept: "application/json", "user-agent": "Aponia-Plugin-Marketplace/1" },
         redirect: "error",
         signal: controller.signal,
       });
-      if (!response.ok) throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", `Marketplace returned HTTP ${response.status}`, { url: redactMarketplaceUrl(this.marketplaceUrl), status: response.status });
+      if (!response.ok) throw new AponiaError("PLUGIN_MARKETPLACE_FAILED", `Marketplace returned HTTP ${response.status}`, { url: redactMarketplaceUrl(this.marketplaceUrl), status: response.status });
       const declaredLength = Number(response.headers.get("content-length") ?? "0");
-      if (declaredLength > this.maxCatalogBytes) throw new PosixLoomError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { declaredLength, maximum: this.maxCatalogBytes });
+      if (declaredLength > this.maxCatalogBytes) throw new AponiaError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { declaredLength, maximum: this.maxCatalogBytes });
       const chunks: Buffer[] = [];
       let receivedBytes = 0;
       const reader = response.body?.getReader();
@@ -355,7 +355,7 @@ export class PluginMarketplace {
             if (done) break;
             receivedBytes += value.byteLength;
             if (receivedBytes > this.maxCatalogBytes) {
-              throw new PosixLoomError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { bytes: receivedBytes, maximum: this.maxCatalogBytes });
+              throw new AponiaError("PLUGIN_MARKETPLACE_TOO_LARGE", "Marketplace catalog exceeds the configured byte limit", { bytes: receivedBytes, maximum: this.maxCatalogBytes });
             }
             chunks.push(Buffer.from(value));
           }
@@ -369,27 +369,27 @@ export class PluginMarketplace {
       try {
         parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
       } catch (error) {
-        throw new PosixLoomError("PLUGIN_MARKETPLACE_INVALID", "Marketplace catalog is not valid UTF-8 JSON", { cause: String(error) });
+        throw new AponiaError("PLUGIN_MARKETPLACE_INVALID", "Marketplace catalog is not valid UTF-8 JSON", { cause: String(error) });
       }
       if (!isRecord(parsed) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.plugins) || parsed.plugins.length > 500) {
-        throw new PosixLoomError("PLUGIN_MARKETPLACE_INVALID", "Marketplace catalog must use schemaVersion 1 and contain at most 500 plugins");
+        throw new AponiaError("PLUGIN_MARKETPLACE_INVALID", "Marketplace catalog must use schemaVersion 1 and contain at most 500 plugins");
       }
       const seen = new Set<string>();
       return parsed.plugins.map((plugin) => {
         const manifest = validatePluginManifest(plugin);
         if (BUILTIN_BY_ID.has(manifest.id)) {
-          throw new PosixLoomError("PLUGIN_MARKETPLACE_INVALID", "Remote marketplace cannot redefine a built-in plugin id", { id: manifest.id });
+          throw new AponiaError("PLUGIN_MARKETPLACE_INVALID", "Remote marketplace cannot redefine a built-in plugin id", { id: manifest.id });
         }
-        if (seen.has(manifest.id)) throw new PosixLoomError("PLUGIN_MARKETPLACE_INVALID", "Remote marketplace plugin ids must be unique", { id: manifest.id });
+        if (seen.has(manifest.id)) throw new AponiaError("PLUGIN_MARKETPLACE_INVALID", "Remote marketplace plugin ids must be unique", { id: manifest.id });
         seen.add(manifest.id);
         return { manifest, source: redactMarketplaceUrl(this.marketplaceUrl!) };
       });
     } catch (error) {
-      if (error instanceof PosixLoomError) throw error;
-      if (controller.signal.aborted) throw new PosixLoomError("PLUGIN_MARKETPLACE_TIMEOUT", "Marketplace request timed out", { url: redactMarketplaceUrl(this.marketplaceUrl), timeoutMs: this.requestTimeoutMs });
+      if (error instanceof AponiaError) throw error;
+      if (controller.signal.aborted) throw new AponiaError("PLUGIN_MARKETPLACE_TIMEOUT", "Marketplace request timed out", { url: redactMarketplaceUrl(this.marketplaceUrl), timeoutMs: this.requestTimeoutMs });
       // Do not expose the underlying fetch exception: implementations may include
       // the request URL (including query credentials) or local transport details.
-      throw new PosixLoomError("PLUGIN_MARKETPLACE_FAILED", "Marketplace request failed", { url: redactMarketplaceUrl(this.marketplaceUrl) });
+      throw new AponiaError("PLUGIN_MARKETPLACE_FAILED", "Marketplace request failed", { url: redactMarketplaceUrl(this.marketplaceUrl) });
     } finally {
       clearTimeout(timer);
       if (!bodyConsumed) {
@@ -412,16 +412,16 @@ export class PluginMarketplace {
         value = JSON.parse(await readFile(path, "utf8"));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw new PosixLoomError("PLUGIN_RECORD_INVALID", `Installed plugin record is unreadable: ${entry.name}`, { path, cause: String(error) });
+        throw new AponiaError("PLUGIN_RECORD_INVALID", `Installed plugin record is unreadable: ${entry.name}`, { path, cause: String(error) });
       }
       if (!isRecord(value) || value.recordVersion !== 1 || typeof value.installedAt !== "string" || typeof value.source !== "string") {
-        throw new PosixLoomError("PLUGIN_RECORD_INVALID", `Installed plugin record is invalid: ${entry.name}`, { path });
+        throw new AponiaError("PLUGIN_RECORD_INVALID", `Installed plugin record is invalid: ${entry.name}`, { path });
       }
       const manifest = validatePluginManifest(value.manifest);
-      if (`${manifest.id}.json` !== entry.name) throw new PosixLoomError("PLUGIN_RECORD_INVALID", "Installed plugin filename does not match its id", { path, id: manifest.id });
+      if (`${manifest.id}.json` !== entry.name) throw new AponiaError("PLUGIN_RECORD_INVALID", "Installed plugin filename does not match its id", { path, id: manifest.id });
       const builtin = BUILTIN_BY_ID.get(manifest.id);
       if (builtin) {
-        if (value.source !== "builtin") throw new PosixLoomError("PLUGIN_RECORD_INVALID", "A built-in plugin id cannot be supplied by another source", { path, id: manifest.id, source: safeMarketplaceSource(value.source) });
+        if (value.source !== "builtin") throw new AponiaError("PLUGIN_RECORD_INVALID", "A built-in plugin id cannot be supplied by another source", { path, id: manifest.id, source: safeMarketplaceSource(value.source) });
         records.set(manifest.id, { recordVersion: 1, installedAt: value.installedAt, source: "builtin", manifest: cloneManifest(builtin) });
       } else records.set(manifest.id, { recordVersion: 1, installedAt: value.installedAt, source: safeMarketplaceSource(value.source), manifest });
     }
@@ -465,9 +465,9 @@ export class PluginMarketplace {
 
   /** Install or update a catalog plugin atomically. No plugin command is run. */
   async install(pluginId: string): Promise<InstalledPlugin> {
-    if (!PLUGIN_ID.test(pluginId)) throw new PosixLoomError("PLUGIN_ID_INVALID", "Plugin id is invalid", { pluginId });
+    if (!PLUGIN_ID.test(pluginId)) throw new AponiaError("PLUGIN_ID_INVALID", "Plugin id is invalid", { pluginId });
     const item = (await this.catalog()).find((candidate) => candidate.manifest.id === pluginId);
-    if (!item) throw new PosixLoomError("PLUGIN_NOT_FOUND", `Plugin is not present in the configured marketplace: ${pluginId}`, { pluginId });
+    if (!item) throw new AponiaError("PLUGIN_NOT_FOUND", `Plugin is not present in the configured marketplace: ${pluginId}`, { pluginId });
     await mkdir(this.installedRoot, { recursive: true });
     const record: InstalledPlugin = {
       recordVersion: 1,
@@ -482,7 +482,7 @@ export class PluginMarketplace {
       try {
         await rename(temporary, target);
       } catch (error) {
-        throw new PosixLoomError("PLUGIN_INSTALL_ATOMIC_REPLACE_FAILED", "Plugin record could not be replaced atomically; the existing installation was preserved", {
+        throw new AponiaError("PLUGIN_INSTALL_ATOMIC_REPLACE_FAILED", "Plugin record could not be replaced atomically; the existing installation was preserved", {
           pluginId,
           code: (error as NodeJS.ErrnoException).code,
           cause: String(error),
@@ -496,22 +496,22 @@ export class PluginMarketplace {
 
   /** Remove an installed plugin. Built-in catalog availability is unaffected. */
   async uninstall(pluginId: string): Promise<void> {
-    if (!PLUGIN_ID.test(pluginId)) throw new PosixLoomError("PLUGIN_ID_INVALID", "Plugin id is invalid", { pluginId });
+    if (!PLUGIN_ID.test(pluginId)) throw new AponiaError("PLUGIN_ID_INVALID", "Plugin id is invalid", { pluginId });
     const target = join(this.installedRoot, `${pluginId}.json`);
     try {
       await access(target);
     } catch {
-      throw new PosixLoomError("PLUGIN_NOT_INSTALLED", `Plugin is not installed: ${pluginId}`, { pluginId });
+      throw new AponiaError("PLUGIN_NOT_INSTALLED", `Plugin is not installed: ${pluginId}`, { pluginId });
     }
     await rm(target, { force: true });
   }
 
-  /** Resolve an installed command for explicit execution through PosixLoomService. */
+  /** Resolve an installed command for explicit execution through AponiaService. */
   async command(pluginId: string, commandId: string): Promise<PluginCommand> {
     const record = (await this.records()).get(pluginId);
-    if (!record) throw new PosixLoomError("PLUGIN_NOT_INSTALLED", `Plugin is not installed: ${pluginId}`, { pluginId });
+    if (!record) throw new AponiaError("PLUGIN_NOT_INSTALLED", `Plugin is not installed: ${pluginId}`, { pluginId });
     const command = record.manifest.commands.find((candidate) => candidate.id === commandId);
-    if (!command) throw new PosixLoomError("PLUGIN_COMMAND_NOT_FOUND", `Plugin command is not installed: ${pluginId}/${commandId}`, { pluginId, commandId });
+    if (!command) throw new AponiaError("PLUGIN_COMMAND_NOT_FOUND", `Plugin command is not installed: ${pluginId}/${commandId}`, { pluginId, commandId });
     return { ...command, input: cloneInput(command.input) };
   }
 }

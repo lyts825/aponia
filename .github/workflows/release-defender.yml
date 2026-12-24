@@ -30,32 +30,32 @@ jobs:
     runs-on: [self-hosted, Windows, X64, "${{ matrix.label }}"]
     timeout-minutes: 40
     env:
-      POSIXLOOM_RELEASE_PACKAGE: ${{ inputs.package_root }}
-      POSIXLOOM_EXPECTED_WINDOWS: ${{ matrix.family }}
-      POSIXLOOM_EXPECTED_MANIFEST: ${{ inputs.package_manifest_sha256 }}
+      APONIA_RELEASE_PACKAGE: ${{ inputs.package_root }}
+      APONIA_EXPECTED_WINDOWS: ${{ matrix.family }}
+      APONIA_EXPECTED_MANIFEST: ${{ inputs.package_manifest_sha256 }}
     steps:
       - name: Check out verification scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify immutable package and compatibility corpus
         shell: powershell
         run: |
-          if ($env:POSIXLOOM_EXPECTED_MANIFEST -notmatch '^[a-fA-F0-9]{64}$') { throw 'Expected package manifest SHA-256 is invalid' }
-          $manifest = Join-Path $env:POSIXLOOM_RELEASE_PACKAGE 'SHA256SUMS'
-          if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne $env:POSIXLOOM_EXPECTED_MANIFEST) { throw 'The staged package is not the selected release candidate' }
-          ./packaging/verify-runtime.ps1 -PackageRoot $env:POSIXLOOM_RELEASE_PACKAGE -RunCorpus
+          if ($env:APONIA_EXPECTED_MANIFEST -notmatch '^[a-fA-F0-9]{64}$') { throw 'Expected package manifest SHA-256 is invalid' }
+          $manifest = Join-Path $env:APONIA_RELEASE_PACKAGE 'SHA256SUMS'
+          if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne $env:APONIA_EXPECTED_MANIFEST) { throw 'The staged package is not the selected release candidate' }
+          ./packaging/verify-runtime.ps1 -PackageRoot $env:APONIA_RELEASE_PACKAGE -RunCorpus
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Defender scan without remediation or protection changes
         shell: powershell
         run: |
-          $report = Join-Path $env:RUNNER_TEMP "posixloom-defender-win$env:POSIXLOOM_EXPECTED_WINDOWS.json"
-          ./packaging/verify-defender.ps1 -PackageRoot $env:POSIXLOOM_RELEASE_PACKAGE -RequireClientWindows -ExpectedWindows $env:POSIXLOOM_EXPECTED_WINDOWS -ReportPath $report
+          $report = Join-Path $env:RUNNER_TEMP "aponia-defender-win$env:APONIA_EXPECTED_WINDOWS.json"
+          ./packaging/verify-defender.ps1 -PackageRoot $env:APONIA_RELEASE_PACKAGE -RequireClientWindows -ExpectedWindows $env:APONIA_EXPECTED_WINDOWS -ReportPath $report
       - name: Preserve scan evidence in job log and summary
         if: always()
         shell: powershell
         run: |
-          $report = Join-Path $env:RUNNER_TEMP "posixloom-defender-win$env:POSIXLOOM_EXPECTED_WINDOWS.json"
+          $report = Join-Path $env:RUNNER_TEMP "aponia-defender-win$env:APONIA_EXPECTED_WINDOWS.json"
           if (Test-Path -LiteralPath $report) {
             Get-Content -LiteralPath $report
             Get-Content -LiteralPath $report | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-            Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter "posixloom-defender-win$env:POSIXLOOM_EXPECTED_WINDOWS.json.scan-*.log" | ForEach-Object { Get-Content -LiteralPath $_.FullName }
+            Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter "aponia-defender-win$env:APONIA_EXPECTED_WINDOWS.json.scan-*.log" | ForEach-Object { Get-Content -LiteralPath $_.FullName }
           }

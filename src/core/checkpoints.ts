@@ -2,11 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { canonicalEnvKey, envMutationClass, normalizeEnv, validateStatePatch } from "./env.js";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isRecord } from "./execution-request.js";
 import { normalizeVirtual } from "./path.js";
 import { inFileLane, plainDirectory, readBoundedJson, writeAtomicJson } from "./state-files.js";
-import type { PosixLoomService } from "./service.js";
+import type { AponiaService } from "./service.js";
 
 export const CHECKPOINT_LIMITS = Object.freeze({ maxCheckpoints: 128, maxFileBytes: 128 * 1024, maxEnvKeys: 256, maxValueBytes: 32768 });
 /** Public metadata deliberately excludes the selected environment values. */
@@ -25,7 +25,7 @@ interface StoredCheckpoint extends SessionCheckpoint { workspaceId: string; expo
 export interface SaveCheckpointOptions { name?: string; envKeys?: string[] }
 
 const checkpointIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-function invalid(message: string): never { throw new PosixLoomError("CHECKPOINT_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("CHECKPOINT_INVALID", message); }
 function safeText(value: unknown, max: number): value is string { return typeof value === "string" && !value.includes("\0") && Buffer.byteLength(value) <= max; }
 function environment(value: unknown): Record<string, string> {
   if (!isRecord(value) || Object.keys(value).length > CHECKPOINT_LIMITS.maxEnvKeys) return invalid("Checkpoint environment has too many keys or is not an object");
@@ -50,7 +50,7 @@ export class SessionCheckpointStore {
   readonly directory: string;
   private readonly root: string;
   private readonly workspaceId: string;
-  constructor(private readonly service: PosixLoomService) {
+  constructor(private readonly service: AponiaService) {
     const workspace = resolve(service.runtime.config.runtime.runtime.workspace);
     this.workspaceId = createHash("sha256").update(process.platform === "win32" ? workspace.toLowerCase() : workspace).digest("hex");
     this.root = join(service.runtime.config.dataRoot, "checkpoints");
@@ -75,15 +75,15 @@ export class SessionCheckpointStore {
   }
   private async readUnlocked(checkpointId: string): Promise<StoredCheckpoint> {
     const path = this.filename(checkpointId);
-    if (!await this.prepare()) throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
+    if (!await this.prepare()) throw new AponiaError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
     const value = await readBoundedJson(path, CHECKPOINT_LIMITS.maxFileBytes);
-    if (value === undefined) throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
+    if (value === undefined) throw new AponiaError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
     return this.validate(value, checkpointId);
   }
   private async readList(): Promise<SessionCheckpoint[]> {
     if (!await this.prepare()) return [];
     const files = (await readdir(this.directory)).filter((name) => name.endsWith(".json") && checkpointIdPattern.test(name.slice(0, -5)));
-    if (files.length > CHECKPOINT_LIMITS.maxCheckpoints) throw new PosixLoomError("CHECKPOINT_LIMIT_REACHED", "Checkpoint storage exceeds its entry limit");
+    if (files.length > CHECKPOINT_LIMITS.maxCheckpoints) throw new AponiaError("CHECKPOINT_LIMIT_REACHED", "Checkpoint storage exceeds its entry limit");
     const entries: SessionCheckpoint[] = [];
     for (const name of files) entries.push(metadata(await this.readUnlocked(name.slice(0, -5))));
     return entries.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
@@ -111,7 +111,7 @@ export class SessionCheckpointStore {
     this.validate(value, checkpointId);
     return inFileLane(this.directory, async () => {
       await this.prepare(true);
-      if ((await this.readList()).length >= CHECKPOINT_LIMITS.maxCheckpoints) throw new PosixLoomError("CHECKPOINT_LIMIT_REACHED", "Delete a checkpoint before saving another");
+      if ((await this.readList()).length >= CHECKPOINT_LIMITS.maxCheckpoints) throw new AponiaError("CHECKPOINT_LIMIT_REACHED", "Delete a checkpoint before saving another");
       await writeAtomicJson(this.filename(checkpointId), value, CHECKPOINT_LIMITS.maxFileBytes);
       return metadata(value);
     });
@@ -120,7 +120,7 @@ export class SessionCheckpointStore {
     this.filename(checkpointId);
     const checkpoint = await inFileLane(this.directory, () => this.readUnlocked(checkpointId), {
       readOnly: true,
-      ifMissing: () => { throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint"); },
+      ifMissing: () => { throw new AponiaError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint"); },
     });
     // Restore exactly the environment captured in the checkpoint.  Rebuilding
     // from initialSessionEnv() here would reintroduce whatever host variables
@@ -141,9 +141,9 @@ export class SessionCheckpointStore {
   async delete(checkpointId: string): Promise<void> {
     const path = this.filename(checkpointId);
     await inFileLane(this.directory, async () => {
-      if (!await this.prepare()) throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
+      if (!await this.prepare()) throw new AponiaError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint");
       try { await rm(path); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new PosixLoomError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint"); throw error; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new AponiaError("CHECKPOINT_NOT_FOUND", "Unknown session checkpoint"); throw error; }
     });
   }
 }

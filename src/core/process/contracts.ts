@@ -60,7 +60,7 @@ export interface ProcessRunResult {
   timings?: Record<string, number>;
   /** 终局判定：exited / timed-out / cancelled / crashed / spawn-failed。 */
   outcome: CommandOutcome;
-  /** 截断后的 stdout（若发生截断，内含 [PosixLoom OUTPUT TRUNCATED] 分隔标记）。 */
+  /** 截断后的 stdout（若发生截断，内含 [Aponia OUTPUT TRUNCATED] 分隔标记）。 */
   stdout: Buffer;
   /** 截断后的 stderr。 */
   stderr: Buffer;

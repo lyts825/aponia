@@ -1,4 +1,4 @@
-//! PosixLoom's single binary exposes a verified launcher and an internal process host.
+//! Aponia's single binary exposes a verified launcher and an internal process host.
 //! Module boundaries keep protocol decoding, platform resources and supply-chain checks separate.
 mod launcher;
 mod protocol;
@@ -16,7 +16,7 @@ fn main() {
     {
         if arguments.len() != 2 || arguments[1] != "--protocol-v1" {
             eprintln!(
-                "posixloom-host: use __exec-host --protocol-v1 for the internal process protocol"
+                "aponia-host: use __exec-host --protocol-v1 for the internal process protocol"
             );
             std::process::exit(2);
         }

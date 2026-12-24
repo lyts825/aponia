@@ -20,7 +20,7 @@ interface ParsedCommandOptions {
 }
 
 /**
- * 解析 `posixloom exec` 的参数：`--` 之前识别 --cwd / --isolated / --timeout 三个
+ * 解析 `aponia exec` 的参数：`--` 之前识别 --cwd / --isolated / --timeout 三个
  * 选项，之后的参数全部原样收集为 argv（未写 `--` 时也宽松接受裸参数）。
  * argv 不做任何 Shell 解析--这是 exec 精确模式与 shell 的本质区别。
  *
@@ -52,7 +52,7 @@ export function parseExec(args: string[]): ParsedCommandOptions & { argv: string
     if (!afterSeparator && arg === "--rows") { rows = Number(args[++index]); continue; }
     command.push(arg);
   }
-  if (!command.length) throw new Error("Missing command. Use: posixloom exec -- <command>");
+  if (!command.length) throw new Error("Missing command. Use: aponia exec -- <command>");
   if (json && !dryRun) throw new Error("--json is only valid with --dry-run");
   if ((columns !== undefined || rows !== undefined) && !pty) throw new Error("--cols/--rows require --pty");
   parseExecutionRequest({ input: { kind: "argv", argv: command }, cwd, timeoutMs, terminal: pty ? { columns: columns ?? 80, rows: rows ?? 24 } : undefined }, { code: "CLI_OPTIONS_INVALID" });
@@ -60,7 +60,7 @@ export function parseExec(args: string[]): ParsedCommandOptions & { argv: string
 }
 
 /**
- * 解析 `posixloom shell` 的参数：接受 --cwd / --isolated / --timeout 与二选一的
+ * 解析 `aponia shell` 的参数：接受 --cwd / --isolated / --timeout 与二选一的
  * 脚本来源（-c <script> 或 --stdin）。与 exec 不同，这里对未知选项直接报错，
  * 避免把脚本内容误当成选项解析。
  *
@@ -98,13 +98,13 @@ export function parseShell(args: string[]): ParsedCommandOptions & { raw?: strin
     // -c 只接受恰好一个脚本参数，防止多段拼接产生歧义。
     if (arg === "-c" || arg === "--command") {
       raw = args[++index];
-      if (index + 1 < args.length) throw new Error("posixloom shell -c accepts exactly one script argument");
+      if (index + 1 < args.length) throw new Error("aponia shell -c accepts exactly one script argument");
       break;
     }
     throw new Error(`Unknown shell option: ${arg}`);
   }
   // 脚本来源必须且只能选一个：-c 与 --stdin 互斥。
-  if (raw === undefined && !stdin) throw new Error("Missing script. Use: posixloom shell -c <script> or posixloom shell --stdin");
+  if (raw === undefined && !stdin) throw new Error("Missing script. Use: aponia shell -c <script> or aponia shell --stdin");
   if (raw !== undefined && stdin) throw new Error("Use either shell -c or shell --stdin, not both");
   if (json && !dryRun) throw new Error("--json is only valid with --dry-run");
   if (stdin && pty) throw new Error("shell --stdin cannot be combined with --pty; use -c so stdin remains attached to the terminal");

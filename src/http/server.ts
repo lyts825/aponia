@@ -1,5 +1,5 @@
 /**
- * Remote HTTP/JSON adapter for the PosixLoom core.
+ * Remote HTTP/JSON adapter for the Aponia core.
  *
  * This module knows nothing about the GUI implementation or the concrete plugin
  * marketplace. Optional capabilities are supplied through a generic extension port.
@@ -8,7 +8,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { TextDecoder } from "node:util";
 import type { AddressInfo, Socket } from "node:net";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 import { parseExecutionRequest, executionRequestSchema, type ExecutionRequest } from "../core/execution-request.js";
 import { ApprovalManager } from "../core/approvals.js";
 import { SecretRedactor, redactBytes } from "../core/redaction.js";
@@ -19,7 +19,7 @@ import { WorkbenchHttp, isWorkbenchRoute, WORKBENCH_CAPABILITIES } from "./workb
 import { summarizeTraces } from "../core/trace-summary.js";
 import type { ProcessOutputEvent } from "../core/process.js";
 import { RuntimeManager } from "../core/runtime.js";
-import { PosixLoomService, type ExecuteOptions } from "../core/service.js";
+import { AponiaService, type ExecuteOptions } from "../core/service.js";
 import { redactEnvForTransport } from "../core/env.js";
 import type { CommandCompletion, SessionState, StateOutcome } from "../core/types.js";
 
@@ -97,7 +97,7 @@ function jsonText(value: unknown): string {
   return JSON.stringify(value, (_key, candidate) => typeof candidate === "bigint" ? candidate.toString() : candidate);
 }
 
-function statusFor(error: PosixLoomError): number {
+function statusFor(error: AponiaError): number {
   if (["HTTP_INTERNAL_ERROR", "HTTP_WORKBENCH_FAILED", "HTTP_EXECUTION_FAILED"].includes(error.code)) return 500;
   if (error.code === "HTTP_UNAUTHORIZED") return 401;
   if (error.code === "HTTP_FORBIDDEN") return 403;
@@ -117,8 +117,8 @@ function statusFor(error: PosixLoomError): number {
 }
 
 /** Unknown exceptions may contain local paths, command lines, or other host details. */
-function normalizeHttpError(error: unknown, fallbackCode: string): PosixLoomError {
-  return error instanceof PosixLoomError ? error : new PosixLoomError(fallbackCode, "Internal server error");
+function normalizeHttpError(error: unknown, fallbackCode: string): AponiaError {
+  return error instanceof AponiaError ? error : new AponiaError(fallbackCode, "Internal server error");
 }
 
 function setCommonHeaders(response: ServerResponse): void {
@@ -141,13 +141,13 @@ async function writeError(response: ServerResponse, error: unknown, requestId: s
   await writeJson(response, statusFor(normalized), {
     error: { code: normalized.code, message: normalized.message, details: normalized.details },
     requestId,
-  }, timeoutMs, signal, normalized.code === "HTTP_UNAUTHORIZED" ? { "www-authenticate": "Bearer realm=\"PosixLoom\"" } : statusFor(normalized) === 429 || normalized.code === "IDEMPOTENCY_IN_PROGRESS" ? { "retry-after": "1" } : {});
+  }, timeoutMs, signal, normalized.code === "HTTP_UNAUTHORIZED" ? { "www-authenticate": "Bearer realm=\"Aponia\"" } : statusFor(normalized) === 429 || normalized.code === "IDEMPOTENCY_IN_PROGRESS" ? { "retry-after": "1" } : {});
 }
 
 function tokenMatches(expected: string, request: IncomingMessage): boolean {
   const authorization = request.headers.authorization;
   const bearer = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : undefined;
-  const alternate = request.headers["x-posixloom-token"];
+  const alternate = request.headers["x-aponia-token"];
   const presented = bearer ?? (Array.isArray(alternate) ? alternate[0] : alternate);
   if (typeof presented !== "string") return false;
   const expectedHash = createHash("sha256").update(expected).digest();
@@ -199,7 +199,7 @@ function applyCors(
   if (originAllowed(origin, serverOrigins, corsOrigins)) {
     response.setHeader("access-control-allow-origin", origin);
     response.setHeader("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
-    response.setHeader("access-control-allow-headers", "authorization, content-type, x-posixloom-token, idempotency-key");
+    response.setHeader("access-control-allow-headers", "authorization, content-type, x-aponia-token, idempotency-key");
     response.setHeader("access-control-max-age", "600");
     response.setHeader("access-control-expose-headers", "x-request-id, idempotency-replayed, retry-after");
   }
@@ -208,26 +208,26 @@ function applyCors(
 async function readJson(request: IncomingMessage, maximum: number, allowEmpty = false): Promise<Record<string, unknown>> {
   const contentType = String(request.headers["content-type"] ?? "").split(";", 1)[0].trim().toLocaleLowerCase();
   const declared = Number(request.headers["content-length"] ?? "0");
-  if (Number.isFinite(declared) && declared > maximum) throw new PosixLoomError("HTTP_BODY_TOO_LARGE", "Request body exceeds the configured byte limit", { declared, maximum });
-  if (declared > 0 && contentType !== "application/json") throw new PosixLoomError("HTTP_CONTENT_TYPE_INVALID", "Request body must use application/json");
+  if (Number.isFinite(declared) && declared > maximum) throw new AponiaError("HTTP_BODY_TOO_LARGE", "Request body exceeds the configured byte limit", { declared, maximum });
+  if (declared > 0 && contentType !== "application/json") throw new AponiaError("HTTP_CONTENT_TYPE_INVALID", "Request body must use application/json");
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += buffer.length;
-    if (bytes > maximum) throw new PosixLoomError("HTTP_BODY_TOO_LARGE", "Request body exceeds the configured byte limit", { bytes, maximum });
+    if (bytes > maximum) throw new AponiaError("HTTP_BODY_TOO_LARGE", "Request body exceeds the configured byte limit", { bytes, maximum });
     chunks.push(buffer);
   }
   if (bytes === 0 && allowEmpty) return {};
-  if (contentType !== "application/json") throw new PosixLoomError("HTTP_CONTENT_TYPE_INVALID", "Request body must use application/json");
+  if (contentType !== "application/json") throw new AponiaError("HTTP_CONTENT_TYPE_INVALID", "Request body must use application/json");
   let parsed: unknown;
   try {
     const decoder = new TextDecoder("utf-8", { fatal: true });
     parsed = JSON.parse(decoder.decode(Buffer.concat(chunks)));
   } catch {
-    throw new PosixLoomError("HTTP_JSON_INVALID", "Request body is not valid JSON");
+    throw new AponiaError("HTTP_JSON_INVALID", "Request body is not valid JSON");
   }
-  if (!isRecord(parsed)) throw new PosixLoomError("HTTP_JSON_INVALID", "Request JSON must be an object");
+  if (!isRecord(parsed)) throw new AponiaError("HTTP_JSON_INVALID", "Request JSON must be an object");
   return parsed;
 }
 
@@ -243,7 +243,7 @@ function executeOptions(sessionId: string, body: ExecuteBody, secretEnv: Record<
 }
 
 async function writeResponse(response: ServerResponse, text: string, timeoutMs: number, signal: AbortSignal, end = false): Promise<void> {
-  if (response.destroyed || response.writableEnded || signal.aborted) throw new PosixLoomError("HTTP_CLIENT_CLOSED", "HTTP client closed the response stream");
+  if (response.destroyed || response.writableEnded || signal.aborted) throw new AponiaError("HTTP_CLIENT_CLOSED", "HTTP client closed the response stream");
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
@@ -260,12 +260,12 @@ async function writeResponse(response: ServerResponse, text: string, timeoutMs: 
       if (error) reject(error); else resolve();
     };
     const onError = (error: Error): void => finish(error);
-    const onClose = (): void => finish(new PosixLoomError("HTTP_CLIENT_CLOSED", "HTTP client closed the response stream"));
+    const onClose = (): void => finish(new AponiaError("HTTP_CLIENT_CLOSED", "HTTP client closed the response stream"));
     response.once("error", onError);
     response.once("close", onClose);
     signal.addEventListener("abort", onClose, { once: true });
     try {
-      timer = setTimeout(() => finish(new PosixLoomError("HTTP_OUTPUT_TIMEOUT", "HTTP response did not drain before the configured deadline", { timeoutMs })), timeoutMs);
+      timer = setTimeout(() => finish(new AponiaError("HTTP_OUTPUT_TIMEOUT", "HTTP response did not drain before the configured deadline", { timeoutMs })), timeoutMs);
       // Await the write callback even below the high-water mark: HTTP/1 pipelining
       // can buffer a response behind another response on the same socket.
       if (end) response.end(text, () => finish());
@@ -279,9 +279,9 @@ function validSegment(value: string, name: string): string {
   try {
     decoded = decodeURIComponent(value);
   } catch {
-    throw new PosixLoomError("HTTP_PATH_INVALID", `${name} is not valid URL encoding`);
+    throw new AponiaError("HTTP_PATH_INVALID", `${name} is not valid URL encoding`);
   }
-  if (!decoded || decoded.length > 128 || decoded.includes("/") || decoded.includes("\\")) throw new PosixLoomError("HTTP_PATH_INVALID", `${name} is invalid`, { name });
+  if (!decoded || decoded.length > 128 || decoded.includes("/") || decoded.includes("\\")) throw new AponiaError("HTTP_PATH_INVALID", `${name} is invalid`, { name });
   return decoded;
 }
 
@@ -291,18 +291,18 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
   const requestedPort = options.port ?? 7331;
   const maximumBody = options.maxBodyBytes ?? 1024 * 1024;
   const token = options.token;
-  if (!host.trim()) throw new PosixLoomError("HTTP_OPTIONS_INVALID", "HTTP host must be non-empty");
-  if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) throw new PosixLoomError("HTTP_OPTIONS_INVALID", "HTTP port must be an integer between 0 and 65535");
-  if (!Number.isSafeInteger(maximumBody) || maximumBody <= 0) throw new PosixLoomError("HTTP_OPTIONS_INVALID", "maxBodyBytes must be a positive integer");
-  if (token !== undefined && Buffer.byteLength(token) < 16) throw new PosixLoomError("HTTP_OPTIONS_INVALID", "HTTP bearer token must be at least 16 bytes");
-  if (!loopbackHost(host) && !token) throw new PosixLoomError("HTTP_AUTH_REQUIRED", "A bearer token is required when binding the HTTP service beyond loopback", { host });
+  if (!host.trim()) throw new AponiaError("HTTP_OPTIONS_INVALID", "HTTP host must be non-empty");
+  if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) throw new AponiaError("HTTP_OPTIONS_INVALID", "HTTP port must be an integer between 0 and 65535");
+  if (!Number.isSafeInteger(maximumBody) || maximumBody <= 0) throw new AponiaError("HTTP_OPTIONS_INVALID", "maxBodyBytes must be a positive integer");
+  if (token !== undefined && Buffer.byteLength(token) < 16) throw new AponiaError("HTTP_OPTIONS_INVALID", "HTTP bearer token must be at least 16 bytes");
+  if (!loopbackHost(host) && !token) throw new AponiaError("HTTP_AUTH_REQUIRED", "A bearer token is required when binding the HTTP service beyond loopback", { host });
   const corsOrigins = new Set<string>();
   for (const origin of options.corsOrigins ?? []) {
     const normalized = normalizedOrigin(origin);
-    if (!normalized) throw new PosixLoomError("HTTP_OPTIONS_INVALID", "CORS origins must be absolute HTTP(S) origins", { origin });
+    if (!normalized) throw new AponiaError("HTTP_OPTIONS_INVALID", "CORS origins must be absolute HTTP(S) origins", { origin });
     corsOrigins.add(normalized);
   }
-  const service = new PosixLoomService(runtime);
+  const service = new AponiaService(runtime);
   const approvals = new ApprovalManager();
   const workbench = new WorkbenchHttp(service, approvals);
   await workbench.start();
@@ -331,7 +331,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
     if (closing || pendingRequests >= limits.maxPendingRequests) {
       rejectedRequests += 1;
       response.setHeader("connection", "close");
-      void sendError(response, new PosixLoomError("SERVER_BUSY", "HTTP request capacity exhausted"), requestId).catch(() => response.destroy());
+      void sendError(response, new AponiaError("SERVER_BUSY", "HTTP request capacity exhausted"), requestId).catch(() => response.destroy());
       return;
     }
     pendingRequests += 1;
@@ -358,17 +358,17 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
       if (!token) {
         const authority = canonicalAuthority(request.headers.host);
         if (!authority || !allowedAuthorities.has(authority)) {
-          throw new PosixLoomError("HTTP_FORBIDDEN", "Request Host is not one of the HTTP service's loopback origins", { host: request.headers.host });
+          throw new AponiaError("HTTP_FORBIDDEN", "Request Host is not one of the HTTP service's loopback origins", { host: request.headers.host });
         }
       }
       applyCors(request, response, serverOrigins, corsOrigins);
       const origin = request.headers.origin;
-      if (origin && !originAllowed(origin, serverOrigins, corsOrigins)) throw new PosixLoomError("HTTP_FORBIDDEN", "Cross-origin request is not allowed", { origin });
+      if (origin && !originAllowed(origin, serverOrigins, corsOrigins)) throw new AponiaError("HTTP_FORBIDDEN", "Cross-origin request is not allowed", { origin });
       let url: URL;
       try {
         url = new URL(request.url ?? "/", serverOrigin);
       } catch {
-        throw new PosixLoomError("HTTP_PATH_INVALID", "Request URL is invalid");
+        throw new AponiaError("HTTP_PATH_INVALID", "Request URL is invalid");
       }
       const method = request.method ?? "GET";
       if (method === "OPTIONS") {
@@ -380,8 +380,8 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         await sendJson(response, 200, { status: "ok", apiVersion: HTTP_API_VERSION, runtimeId: runtime.snapshot.runtimeId, uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), requestId });
         return;
       }
-      if (!url.pathname.startsWith("/api/v1")) throw new PosixLoomError("HTTP_NOT_FOUND", "HTTP endpoint not found", { path: url.pathname });
-      if (token && !tokenMatches(token, request)) throw new PosixLoomError("HTTP_UNAUTHORIZED", "A valid bearer token is required");
+      if (!url.pathname.startsWith("/api/v1")) throw new AponiaError("HTTP_NOT_FOUND", "HTTP endpoint not found", { path: url.pathname });
+      if (token && !tokenMatches(token, request)) throw new AponiaError("HTTP_UNAUTHORIZED", "A valid bearer token is required");
 
       if ((url.pathname === "/api/v1" || url.pathname === "/api/v1/capabilities") && method === "GET") {
         const extensionCapabilities = (options.extensions ?? []).flatMap((extension) => extension.capabilities);
@@ -393,7 +393,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         if (streamMatch && method === "GET") {
           const id = validSegment(streamMatch[1], "jobId");
           const after = Number(url.searchParams.get("after") ?? "-1");
-          if (!Number.isSafeInteger(after) || after < -1) throw new PosixLoomError("HTTP_QUERY_INVALID", "after must be a safe integer >= -1");
+          if (!Number.isSafeInteger(after) || after < -1) throw new AponiaError("HTTP_QUERY_INVALID", "after must be a safe integer >= -1");
           await workbench.getJob(id);
           setCommonHeaders(response);
           response.writeHead(200, { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-cache", "x-accel-buffering": "no" });
@@ -403,7 +403,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         }
         const body = method === "POST" || method === "PUT" ? await readJson(request, maximumBody, true) : {};
         const headerKey = method === "POST" && url.pathname === "/api/v1/jobs" ? request.headers["idempotency-key"] : undefined;
-        if (headerKey !== undefined && typeof headerKey !== "string") throw new PosixLoomError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key must be a single header");
+        if (headerKey !== undefined && typeof headerKey !== "string") throw new AponiaError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key must be a single header");
         const key = headerKey;
         if (key !== undefined) {
           const prior = receipts.begin(key, requestFingerprint({ ...body, resource: "jobs" }));
@@ -444,7 +444,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
       }
       if ((url.pathname === "/api/v1/traces" || url.pathname === "/api/v1/traces/summary") && method === "GET") {
         const limit = Number(url.searchParams.get("limit") ?? "50");
-        if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 5000) throw new PosixLoomError("HTTP_QUERY_INVALID", "trace limit must be an integer between 1 and 5000");
+        if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 5000) throw new AponiaError("HTTP_QUERY_INVALID", "trace limit must be an integer between 1 and 5000");
         const events = service.traces(limit);
         await sendJson(response, 200, url.pathname.endsWith("/summary") ? { summary: summarizeTraces(events), requestId } : { events, requestId });
         return;
@@ -456,7 +456,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
       }
       if (url.pathname === "/api/v1/sessions" && method === "POST") {
         const body = await readJson(request, maximumBody, true);
-        if (body.cwd !== undefined && typeof body.cwd !== "string") throw new PosixLoomError("HTTP_SESSION_INVALID", "cwd must be a string");
+        if (body.cwd !== undefined && typeof body.cwd !== "string") throw new AponiaError("HTTP_SESSION_INVALID", "cwd must be a string");
         const sessionId = service.createSession((body.cwd as string | undefined) ?? "/workspace");
         await sendJson(response, 201, { sessionId, state: jsonState(service.sessionSnapshot(sessionId)), requestId });
         return;
@@ -474,7 +474,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           await sendJson(response, 200, { closed: true, sessionId, requestId });
           return;
         }
-        throw new PosixLoomError("HTTP_METHOD_NOT_ALLOWED", "Method is not allowed for this session endpoint");
+        throw new AponiaError("HTTP_METHOD_NOT_ALLOWED", "Method is not allowed for this session endpoint");
       }
 
       const explain = url.pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/explain$/);
@@ -501,7 +501,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
         const sessionId = validSegment(execute[1], "sessionId");
         const body = parseExecuteBody(await readJson(request, maximumBody), request.headers.accept);
         const headerKey = request.headers["idempotency-key"];
-        if (headerKey !== undefined && typeof headerKey !== "string") throw new PosixLoomError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key must be a single header");
+        if (headerKey !== undefined && typeof headerKey !== "string") throw new AponiaError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key must be a single header");
         const key = headerKey;
         if (key !== undefined) {
           const { stream: _stream, ...identity } = body;
@@ -561,7 +561,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           await endResponse();
         } catch (error) {
           const normalized = normalizeHttpError(error, "HTTP_EXECUTION_FAILED");
-          const sanitized = new PosixLoomError(normalized.code, redactBytes(Buffer.from(normalized.message), secrets).toString("utf8"), secrets.length ? {} : normalized.details);
+          const sanitized = new AponiaError(normalized.code, redactBytes(Buffer.from(normalized.message), secrets).toString("utf8"), secrets.length ? {} : normalized.details);
           const payload = { error: { code: sanitized.code, message: sanitized.message, details: sanitized.details } };
           if (key !== undefined && !admitted && (normalized.code === "SERVER_BUSY" || normalized.code === "QUEUE_TIMEOUT")) receipts.retryAfterRejection(key);
           else save({ status: statusFor(normalized), body: payload });
@@ -584,7 +584,7 @@ export async function startRemoteHttpServer(runtime: RuntimeManager, options: Re
           return;
         }
       }
-      throw new PosixLoomError("HTTP_NOT_FOUND", "HTTP endpoint not found", { path: url.pathname });
+      throw new AponiaError("HTTP_NOT_FOUND", "HTTP endpoint not found", { path: url.pathname });
     };
     const task = run().catch((error) => sendError(response, error, requestId).catch(() => { response.destroy(); request.socket.destroy(); })).finally(() => { pendingRequests -= 1; requestTasks.delete(task); });
     requestTasks.add(task);

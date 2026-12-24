@@ -1,11 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
-  组装 PosixLoom 便携式 Runtime 包（Windows x64）。
+  组装 Aponia 便携式 Runtime 包（Windows x64）。
 
 .DESCRIPTION
   发布组件显式注入、Runtime manifest 哈希和环境组件供应链的打包入口。脚本将
   仓库构建产物（dist/、config/、package.json、
-  Native Host posixloom.exe）与显式注入的第三方环境组件（Node、MSYS2、MinGit、ripgrep、
+  Native Host aponia-host.exe）与显式注入的第三方环境组件（Node、MSYS2、MinGit、ripgrep、
   许可证）组装为自包含包目录，并产出：
     - runtime\versions\<RuntimeId>\ 不可变 Runtime 快照（组件 + manifest.json +
       SBOM.spdx.json + components.lock.json 副本 + shims）；
@@ -78,11 +78,11 @@ param(
   # 组件锁文件路径（components.lock.json）
   [string]$ComponentLock,
   # 包输出目录；仓库内路径必须位于 artifacts/ 之下
-  [string]$Output = (Join-Path (Get-Location) 'artifacts\posixloom-portable-win-x64'),
+  [string]$Output = (Join-Path (Get-Location) 'artifacts\aponia-portable-win-x64'),
   # Runtime 标识；development 固定为 runtime-dev
   [string]$RuntimeId = 'runtime-dev',
   # Runtime 语义化版本号
-  [string]$RuntimeSemver = '0.1.2-dev',
+  [string]$RuntimeSemver = '0.2.0-dev',
   # 单调递增的更新序号（须为 JS 安全整数）
   [Int64]$UpdateSequence = 0,
   # 可复现构建时间戳（Unix 秒）
@@ -97,7 +97,7 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Output = [IO.Path]::GetFullPath($Output)
 $mustHaveComponents = $RequireComponents.IsPresent -or $Mode -eq 'release'
-$hostExe = Join-Path $root 'native\posixloom-host\target\release\posixloom.exe'
+$hostExe = Join-Path $root 'native\aponia-host\target\release\aponia-host.exe'
 
 # 校验包输出路径的安全性：拒绝驱动器根、仓库根及其祖先、仓库内 artifacts/
 # 之外的路径，并沿路径逐级检查 reparse point（符号链接/junction），
@@ -325,7 +325,7 @@ function New-ComponentRecord([string]$Id, [string]$Version, [string]$RootRelativ
 # 必须先存在 release 配置构建的 Native Host 与 TypeScript 构建产物，
 # 否则拒绝组装（避免产出不可启动的包）。
 if (!(Test-Path -LiteralPath $hostExe -PathType Leaf)) {
-  throw "Release Native Host missing. Run: cargo build --release --locked --manifest-path native/posixloom-host/Cargo.toml"
+  throw "Release Native Host missing. Run: cargo build --release --locked --manifest-path native/aponia-host/Cargo.toml"
 }
 
 $required = @('dist\src\cli\main.js', 'config\defaults.json', 'package.json')
@@ -366,14 +366,22 @@ foreach ($inputRecord in @(
 
 # ---- 组装包骨架 ----
 # 清空并重建输出目录，复制启动必需的 dist/config/package.json；
-# 顶层 posixloom.exe 即为便携包的启动器入口。
+# 顶层宿主供三个命令 shim 共用。
 if (Test-Path -LiteralPath $Output) { Remove-Item -LiteralPath $Output -Recurse -Force }
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $Output 'dist') -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'dist\src') -Destination (Join-Path $Output 'dist\src') -Recurse
 Copy-Item -LiteralPath (Join-Path $root 'config') -Destination (Join-Path $Output 'config') -Recurse
 Copy-Item -LiteralPath (Join-Path $root 'package.json') -Destination (Join-Path $Output 'package.json')
-Copy-Item -LiteralPath $hostExe -Destination (Join-Path $Output 'posixloom.exe')
+Copy-Item -LiteralPath $hostExe -Destination (Join-Path $Output 'aponia-host.exe')
+foreach ($command in @('aponia', 'apo', 'apsh')) {
+  $shimArgument = if ($command -eq 'apsh') { ' apsh' } else { '' }
+  Set-Content -LiteralPath (Join-Path $Output "$command.cmd") -Encoding ascii -Value @(
+    '@echo off'
+    ('"%~dp0aponia-host.exe"{0} %*' -f $shimArgument)
+    'exit /b %ERRORLEVEL%'
+  )
+}
 
 # ---- Runtime 快照目录 ----
 # 组件安装到 runtime\versions\<RuntimeId> 下，runtime\current 指针指向它，
@@ -419,10 +427,10 @@ if ($rgSource) {
 }
 
 # Native Host 自身也作为组件记录，纳入 manifest 的统一哈希覆盖。
-$posixloomTarget = Join-Path $runtimeRoot 'native\posixloom-host\posixloom.exe'
-New-Item -ItemType Directory -Path (Split-Path -Parent $posixloomTarget) -Force | Out-Null
-Copy-Item -LiteralPath $hostExe -Destination $posixloomTarget -Force
-$componentRecords += @(New-ComponentRecord 'posixloom' $RuntimeSemver 'native/posixloom-host' 'native/posixloom-host/posixloom.exe' $runtimeRoot)
+$aponiaTarget = Join-Path $runtimeRoot 'native\aponia-host\aponia-host.exe'
+New-Item -ItemType Directory -Path (Split-Path -Parent $aponiaTarget) -Force | Out-Null
+Copy-Item -LiteralPath $hostExe -Destination $aponiaTarget -Force
+$componentRecords += @(New-ComponentRecord 'aponia' $RuntimeSemver 'native/aponia-host' 'native/aponia-host/aponia-host.exe' $runtimeRoot)
 
 # ---- 生成 shims ----
 # 为 node/git/rg 生成 bash shim（对应组件存在时才生成），把命令名固定解析到
@@ -436,9 +444,9 @@ function Write-Shim([string]$Name, [string]$Target) {
   $content = '#!/usr/bin/env bash' + "`nexec " + $Target + ' "$@"' + "`n"
   [IO.File]::WriteAllText((Join-Path $shimRoot $Name), $content, $utf8NoBom)
 }
-if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'native\mingit\cmd\git.exe')) { Write-Shim 'git' '/posixloom/tools/mingit/cmd/git.exe' }
-if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'native\rg\rg.exe')) { Write-Shim 'rg' '/posixloom/tools/rg/rg.exe' }
-if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'node\node.exe')) { Write-Shim 'node' '/posixloom/runtime/node/node.exe' }
+if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'native\mingit\cmd\git.exe')) { Write-Shim 'git' '/aponia/tools/mingit/cmd/git.exe' }
+if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'native\rg\rg.exe')) { Write-Shim 'rg' '/aponia/tools/rg/rg.exe' }
+if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'node\node.exe')) { Write-Shim 'node' '/aponia/runtime/node/node.exe' }
 $shimRecord = New-ComponentRecord 'shims' $RuntimeSemver 'shims' 'shims/node' $runtimeRoot
 if ($shimRecord) { $componentRecords += @($shimRecord) }
 
@@ -453,10 +461,10 @@ if ($licenseSource) {
   $licenseFiles = [string[]]@(Get-ChildItem -LiteralPath $runtimeLicenseTarget -File -Force -Recurse | ForEach-Object { $_.FullName.Substring($runtimeRoot.Length + 1).Replace('\', '/') })
 }
 
-# release 包必须包含全部六个组件（node/msys2/mingit/ripgrep/posixloom/shims）；
+# release 包必须包含全部六个组件（node/msys2/mingit/ripgrep/aponia/shims）；
 # 开发包允许为空（依赖外部回退）。
 $requiredComponents = if ($mustHaveComponents) {
-  [string[]]@('node', 'msys2', 'mingit', 'ripgrep', 'posixloom', 'shims')
+  [string[]]@('node', 'msys2', 'mingit', 'ripgrep', 'aponia', 'shims')
 } else {
   [string[]]@()
 }
@@ -482,9 +490,9 @@ $sbom = [ordered]@{
   spdxVersion = 'SPDX-2.3'
   dataLicense = 'CC0-1.0'
   SPDXID = 'SPDXRef-DOCUMENT'
-  name = "posixloom-$RuntimeId"
-  documentNamespace = "https://posixloom.invalid/spdx/$RuntimeId"
-  creationInfo = [ordered]@{ created = $buildTime.ToString('o'); creators = @('Tool: posixloom build-runtime.ps1') }
+  name = "aponia-$RuntimeId"
+  documentNamespace = "https://aponia.invalid/spdx/$RuntimeId"
+  creationInfo = [ordered]@{ created = $buildTime.ToString('o'); creators = @('Tool: aponia build-runtime.ps1') }
   packages = @($componentRecords | ForEach-Object { [ordered]@{ SPDXID = "SPDXRef-$($_.id)"; name = $_.id; versionInfo = $_.version; downloadLocation = 'NOASSERTION'; filesAnalyzed = $false; licenseConcluded = 'NOASSERTION'; licenseDeclared = 'NOASSERTION'; copyrightText = 'NOASSERTION' } })
 }
 [IO.File]::WriteAllText((Join-Path $runtimeRoot 'SBOM.spdx.json'), ($sbom | ConvertTo-Json -Depth 10) + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))

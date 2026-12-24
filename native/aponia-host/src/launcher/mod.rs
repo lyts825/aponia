@@ -5,14 +5,14 @@ use std::io::Write;
 use std::process::Command;
 
 /// 角色 A：启动器入口（永不返回）。
-/// 流程：确定 RunRoot（POSIXLOOM_RUN_ROOT 优先，否则从 exe 位置向上探测）
+/// 流程：确定 RunRoot（APONIA_RUN_ROOT 优先，否则从 exe 位置向上探测）
 /// -> 判定是否恢复命令 -> 选择 Node（正常路径严格校验、恢复路径放宽）
 /// -> 用选出的 Node 运行 dist/src/cli/main.js 并透传其退出码。
 /// Node 选择失败时直接以退出码 1 终止，绝不静默回退到不受信任的解释器。
 pub(crate) fn launch(forwarded: Vec<std::ffi::OsString>) -> ! {
-    // RunRoot 来源优先级：POSIXLOOM_RUN_ROOT 环境变量（显式覆盖，测试/嵌入部署用）
+    // RunRoot 来源优先级：APONIA_RUN_ROOT 环境变量（显式覆盖，测试/嵌入部署用）
     // > 从 exe 位置向上探测 > 退化为当前目录。
-    let root_value = std::env::var("POSIXLOOM_RUN_ROOT")
+    let root_value = std::env::var("APONIA_RUN_ROOT")
         .ok()
         .filter(|value| !value.is_empty())
         .or_else(find_project_root)
@@ -20,7 +20,7 @@ pub(crate) fn launch(forwarded: Vec<std::ffi::OsString>) -> ! {
     let root = match absolute_path(std::path::PathBuf::from(root_value)) {
         Ok(root) => root,
         Err(error) => {
-            eprintln!("posixloom launcher: {error}");
+            eprintln!("aponia launcher: {error}");
             std::process::exit(1);
         }
     };
@@ -39,7 +39,7 @@ pub(crate) fn launch(forwarded: Vec<std::ffi::OsString>) -> ! {
     } {
         Ok(node) => node,
         Err(error) => {
-            eprintln!("posixloom launcher: {error}");
+            eprintln!("aponia launcher: {error}");
             std::process::exit(1);
         }
     };
@@ -58,21 +58,21 @@ pub(crate) fn launch(forwarded: Vec<std::ffi::OsString>) -> ! {
     let rechecked = match rechecked {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("posixloom launcher: executable changed during validation: {error}");
+            eprintln!("aponia launcher: executable changed during validation: {error}");
             std::process::exit(1);
         }
     };
     if node != rechecked {
-        eprintln!("posixloom launcher: executable changed during validation");
+        eprintln!("aponia launcher: executable changed during validation");
         std::process::exit(1);
     }
     if let Err(error) = ensure_path_under_root(&root, &script, "launcher entrypoint") {
-        eprintln!("posixloom launcher: {error}");
+        eprintln!("aponia launcher: {error}");
         std::process::exit(1);
     }
     if root.join("SHA256SUMS").is_file() {
         if let Err(error) = verify_package_checksum(&root, "dist/src/cli/main.js") {
-            eprintln!("posixloom launcher: {error}");
+            eprintln!("aponia launcher: {error}");
             std::process::exit(1);
         }
     }
@@ -80,7 +80,7 @@ pub(crate) fn launch(forwarded: Vec<std::ffi::OsString>) -> ! {
     std::process::exit(status.map(|value| value.code().unwrap_or(1)).unwrap_or(1));
 }
 
-/// 从 exe 所在目录向上最多 6 层探测 PosixLoom 安装根（RunRoot）。
+/// 从 exe 所在目录向上最多 6 层探测 Aponia 安装根（RunRoot）。
 /// 认定标志是 package.json、dist/src/cli/main.js、config/defaults.json
 /// 任意一个存在。层数上限避免在异常深的目录里一路扫到盘符根；
 /// 找不到返回 None，由调用方决定回退。
@@ -169,7 +169,7 @@ fn probe_writable_directory(directory: &std::path::Path) -> Result<(), String> {
         .unwrap_or_default()
         .as_nanos();
     let probe = directory.join(format!(
-        ".posixloom-write-probe-{}-{nonce}",
+        ".aponia-write-probe-{}-{nonce}",
         std::process::id()
     ));
     let result = (|| -> Result<(), String> {
@@ -178,7 +178,7 @@ fn probe_writable_directory(directory: &std::path::Path) -> Result<(), String> {
             .create_new(true)
             .open(&probe)
             .map_err(|error| format!("cannot write {}: {error}", directory.display()))?;
-        file.write_all(b"posixloom")
+        file.write_all(b"aponia")
             .map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())
     })();
@@ -187,14 +187,13 @@ fn probe_writable_directory(directory: &std::path::Path) -> Result<(), String> {
 }
 
 /// 与 TS 侧 config.ts 相同的 DataRoot 探测顺序：
-///   1. POSIXLOOM_DATA_ROOT 环境变量（显式指定；创建失败直接报错，不再回退）；
-///   2. RunRoot 下的 data/（真正的便携模式；写探测失败才继续回退）；
-///   3. LOCALAPPDATA，或 USERPROFILE\.local\share，或 HOME/.local/share
-///      下的 PosixLoom/data。
+///   1. APONIA_DATA_ROOT 环境变量（显式指定；创建失败直接报错，不再回退）；
+///   2. RunRoot 下的 .aponia/（写探测失败才继续回退）；
+///   3. 用户主目录下的 .aponia/。
 ///
 /// 便携目录优先于用户目录：只有便携盘不可写时才落到用户目录。
 fn selected_data_root(run_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    if let Some(value) = std::env::var("POSIXLOOM_DATA_ROOT")
+    if let Some(value) = std::env::var("APONIA_DATA_ROOT")
         .ok()
         .filter(|value| !value.is_empty())
     {
@@ -203,29 +202,13 @@ fn selected_data_root(run_root: &std::path::Path) -> Result<std::path::PathBuf, 
             .map_err(|error| format!("cannot create {}: {error}", requested.display()))?;
         return Ok(requested);
     }
-    let portable = run_root.join("data");
+    let portable = run_root.join(".aponia");
     if probe_writable_directory(&portable).is_ok() {
         return Ok(portable);
     }
-    let base = std::env::var("LOCALAPPDATA")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .map(|home| format!("{home}\\.local\\share"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .map(|home| format!("{home}/.local/share"))
-        })
-        .ok_or_else(|| "cannot determine fallback DataRoot".to_string())?;
-    let fallback = absolute_path(std::path::PathBuf::from(base))?
-        .join("PosixLoom")
-        .join("data");
+    let base =
+        std::env::home_dir().ok_or_else(|| "cannot determine fallback DataRoot".to_string())?;
+    let fallback = absolute_path(base)?.join(".aponia");
     probe_writable_directory(&fallback)?;
     Ok(fallback)
 }
@@ -590,7 +573,7 @@ fn bundled_development_fallback_allowed(run_root: &std::path::Path) -> Result<bo
 ///   - Node 候选放宽为：先捆绑 RunRoot、再 data 根，各自按
 ///     recovery_node_from_base 的降级枚举策略尽力找一个通过校验的运行时；
 ///   - 仍找不到时：release 包直接失败；明确的 development Runtime 则与普通
-///     启动路径一致，允许 POSIXLOOM_NODE 或 PATH 上的 node。
+///     启动路径一致，允许 APONIA_NODE 或 PATH 上的 node。
 fn select_recovery_launcher_node(root: &std::path::Path) -> Result<String, String> {
     let root_path = absolute_path(root.to_path_buf())?;
     let data_root = selected_data_root(&root_path)?;
@@ -620,7 +603,7 @@ fn select_recovery_launcher_node(root: &std::path::Path) -> Result<String, Strin
         );
     }
     // 纯开发布局以及已校验应用代码的 development 包都可使用显式/系统 Node。
-    if let Ok(node) = std::env::var("POSIXLOOM_NODE") {
+    if let Ok(node) = std::env::var("APONIA_NODE") {
         if std::path::Path::new(&node).is_file() {
             return Ok(node);
         }
@@ -638,7 +621,7 @@ fn select_recovery_launcher_node(root: &std::path::Path) -> Result<String, Strin
 ///   4. 无指针但检测到 release 运行时：说明指针丢失/被删，状态损坏，
 ///      直接拒绝--绝不回退 PATH 上的 node，防止环境注入的解释器
 ///      绕过一切完整性校验接管启动；
-///   5. 开发布局（无 release 痕迹且无指针）才允许 POSIXLOOM_NODE / PATH 的 node。
+///   5. 开发布局（无 release 痕迹且无指针）才允许 APONIA_NODE / PATH 的 node。
 fn select_launcher_node(root: &str) -> Result<String, String> {
     let root_path = absolute_path(std::path::PathBuf::from(root))?;
     let (selected, data_root) = selected_runtime(&root_path)?;
@@ -703,8 +686,8 @@ fn select_launcher_node(root: &str) -> Result<String, String> {
             );
         }
     }
-    // 开发布局兜底：显式 POSIXLOOM_NODE 优先于 PATH 上的 node。
-    if let Ok(node) = std::env::var("POSIXLOOM_NODE") {
+    // 开发布局兜底：显式 APONIA_NODE 优先于 PATH 上的 node。
+    if let Ok(node) = std::env::var("APONIA_NODE") {
         if std::path::Path::new(&node).exists() {
             return Ok(node);
         }

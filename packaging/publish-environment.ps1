@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   签名发布的顶层编排：组件同步 -> 构建 -> 组装发布包 -> 验证 -> 生成 Ed25519 签名 Feed。
 
@@ -54,9 +54,9 @@ param(
   # 组件锁文件路径
   [string]$ComponentLock = (Join-Path (Get-Location) 'packaging\components.lock.json'),
   # 发布包输出目录
-  [string]$Output = (Join-Path (Get-Location) 'artifacts\posixloom-portable-win-x64'),
+  [string]$Output = (Join-Path (Get-Location) 'artifacts\aponia-portable-win-x64'),
   # 本次发布的语义化版本
-  [string]$RuntimeSemver = '0.1.2',
+  [string]$RuntimeSemver = '0.2.0',
   # 签名 Feed 输出路径
   [string]$FeedOutput = (Join-Path (Get-Location) 'artifacts\environment-feed.json'),
   # Runtime 归档的发布地址；缺省为归档文件名
@@ -114,7 +114,7 @@ if ($runtimeId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { throw "Generate
 # ---- 构建核心产物 ----
 # TypeScript CLI 与 Rust Native Host 均以锁定依赖的 release 配置构建。
 Invoke-Checked { & npm run build --silent } 'TypeScript build failed'
-Invoke-Checked { & cargo build --release --locked --manifest-path (Join-Path $root 'native\posixloom-host\Cargo.toml') } 'Native Host release build failed'
+Invoke-Checked { & cargo build --release --locked --manifest-path (Join-Path $root 'native\aponia-host\Cargo.toml') } 'Native Host release build failed'
 
 # ---- 组装发布包 ----
 # 全部组件目录从 descriptor 显式注入，不下载也不猜测 PATH；

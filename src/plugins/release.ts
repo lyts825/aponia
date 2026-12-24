@@ -1,12 +1,12 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 import { isRecord } from "../core/execution-request.js";
 import { readBoundedJson } from "../core/state-files.js";
-import type { PosixLoomService } from "../core/service.js";
+import type { AponiaService } from "../core/service.js";
 import { validatePluginManifest, type PluginManifest, type InstalledPlugin } from "./marketplace.js";
 
-function invalid(message: string): never { throw new PosixLoomError("PLUGIN_RELEASE_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("PLUGIN_RELEASE_INVALID", message); }
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (isRecord(value)) return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]));
@@ -54,14 +54,14 @@ export async function readPluginData(path: string): Promise<unknown> {
 export async function writePluginData(path: string, value: unknown): Promise<void> {
   await writeFile(path, JSON.stringify(value, null, 2) + "\n", { encoding: "utf8", flag: "wx", mode: 0o600 });
 }
-export async function previewPlugin(service: PosixLoomService, manifest: PluginManifest, commandId: string): Promise<unknown> {
+export async function previewPlugin(service: AponiaService, manifest: PluginManifest, commandId: string): Promise<unknown> {
   const command = manifest.commands.find((entry) => entry.id === commandId);
   if (!command) invalid("Unknown plugin command");
   const sessionId = service.createSession(command.cwd);
   try { return await service.explain({ sessionId, ...command.input, cwd: command.cwd, timeoutMs: command.timeoutMs, statePolicy: "isolated" }); }
   finally { service.sessions.close(sessionId); }
 }
-export async function testPlugin(service: PosixLoomService, manifest: PluginManifest, value: unknown): Promise<{ passed: number; failed: number; tests: Array<{ command: string; passed: boolean; errors: string[] }> }> {
+export async function testPlugin(service: AponiaService, manifest: PluginManifest, value: unknown): Promise<{ passed: number; failed: number; tests: Array<{ command: string; passed: boolean; errors: string[] }> }> {
   if (!isRecord(value) || !Array.isArray(value.tests) || !value.tests.length || value.tests.length > 100) invalid("Fixtures require 1..100 tests");
   // Validate the entire fixture before executing its first command.
   const fixtures = value.tests.map((entry) => {
@@ -79,7 +79,7 @@ export async function testPlugin(service: PosixLoomService, manifest: PluginMani
       if (result.command.kind !== "exited" || result.command.exitCode !== expect.exitCode) errors.push("Exit code did not match");
       if (typeof expect.stdoutIncludes === "string" && !result.stdout.toString("utf8").includes(expect.stdoutIncludes)) errors.push("stdout did not contain the expected text");
       if (typeof expect.stderrIncludes === "string" && !result.stderr.toString("utf8").includes(expect.stderrIncludes)) errors.push("stderr did not contain the expected text");
-    } catch (error) { errors.push(error instanceof PosixLoomError ? error.code : "PLUGIN_TEST_FAILED"); }
+    } catch (error) { errors.push(error instanceof AponiaError ? error.code : "PLUGIN_TEST_FAILED"); }
     finally { service.sessions.close(sessionId); }
     tests.push({ command: command.id, passed: !errors.length, errors });
   }

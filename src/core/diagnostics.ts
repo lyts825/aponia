@@ -1,5 +1,5 @@
 import { platform, release, arch } from "node:os";
-import type { PosixLoomService } from "./service.js";
+import type { AponiaService } from "./service.js";
 import type { JobRecord } from "./jobs.js";
 
 function pick(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -9,7 +9,7 @@ function pick(value: unknown, keys: readonly string[]): Record<string, unknown> 
 }
 
 /** Export an allowlisted support bundle. Never copy command text, env values or paths. */
-export function diagnosticReport(service: PosixLoomService, job?: JobRecord): Record<string, unknown> {
+export function diagnosticReport(service: AponiaService, job?: JobRecord): Record<string, unknown> {
   const runtime = service.runtime;
   const info = runtime.info();
   const doctor = runtime.doctor();

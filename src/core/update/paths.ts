@@ -1,6 +1,6 @@
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 
 /**
  * 判断是否为「安全的相对路径」：非空、不含 NUL 与盘符冒号、非绝对路径、不以分隔符开头，
@@ -33,13 +33,13 @@ export function pathIsInside(root: string, candidate: string): boolean {
  */
 export async function assertNoLinks(root: string): Promise<void> {
   const rootDetails = await lstat(root);
-  if (rootDetails.isSymbolicLink()) throw new PosixLoomError("UPDATE_ARCHIVE_LINK", "Runtime update archives cannot contain symbolic links", { path: root });
-  if (!rootDetails.isDirectory()) throw new PosixLoomError("UPDATE_ARCHIVE_ROOT_INVALID", "Runtime update root must be a directory", { path: root });
+  if (rootDetails.isSymbolicLink()) throw new AponiaError("UPDATE_ARCHIVE_LINK", "Runtime update archives cannot contain symbolic links", { path: root });
+  if (!rootDetails.isDirectory()) throw new AponiaError("UPDATE_ARCHIVE_ROOT_INVALID", "Runtime update root must be a directory", { path: root });
   const entries = await readdir(root, { withFileTypes: true });
   for (const entry of entries) {
     const path = join(root, entry.name);
     const details = await lstat(path);
-    if (details.isSymbolicLink()) throw new PosixLoomError("UPDATE_ARCHIVE_LINK", "Runtime update archives cannot contain symbolic links", { path });
+    if (details.isSymbolicLink()) throw new AponiaError("UPDATE_ARCHIVE_LINK", "Runtime update archives cannot contain symbolic links", { path });
     if (entry.isDirectory()) await assertNoLinks(path);
   }
 }
@@ -48,7 +48,7 @@ export async function assertNoLinks(root: string): Promise<void> {
 export async function assertPathChainNoLinks(root: string, target: string): Promise<void> {
   const rootPath = resolve(root);
   const targetPath = resolve(target);
-  if (!pathIsInside(rootPath, targetPath)) throw new PosixLoomError("UPDATE_DESTINATION_CONFLICT", "Update destination escapes the Runtime versions directory", { root: rootPath, target: targetPath });
+  if (!pathIsInside(rootPath, targetPath)) throw new AponiaError("UPDATE_DESTINATION_CONFLICT", "Update destination escapes the Runtime versions directory", { root: rootPath, target: targetPath });
   const chain: string[] = [];
   let current = targetPath;
   while (true) {
@@ -61,7 +61,7 @@ export async function assertPathChainNoLinks(root: string, target: string): Prom
   for (const path of chain.reverse()) {
     try {
       const details = await lstat(path);
-      if (details.isSymbolicLink()) throw new PosixLoomError("UPDATE_DESTINATION_LINK", "Update destination cannot contain symbolic links or junctions", { path });
+      if (details.isSymbolicLink()) throw new AponiaError("UPDATE_DESTINATION_LINK", "Update destination cannot contain symbolic links or junctions", { path });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;

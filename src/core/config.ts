@@ -1,5 +1,5 @@
 /**
- * PosixLoom 配置加载与 Runtime 指针选择。
+ * Aponia 配置加载与 Runtime 指针选择。
  *
  * 本模块是宿主进程的"启动期装配器"：把包内只读默认配置（config/defaults.json）与
  * 用户可写配置（<dataRoot>/config/config.json）深合并，一次性解析出三类信息：
@@ -10,7 +10,7 @@
  *
  * 设计意图：
  * - 便携优先：优先使用随包的 <runRoot>/data 作为数据目录，写探测失败才回退到
- *   %LOCALAPPDATA%\PosixLoom\data；POSIXLOOM_DATA_ROOT 环境变量提供显式覆盖（测试/高级部署）。
+ *   %LOCALAPPDATA%\Aponia\data；APONIA_DATA_ROOT 环境变量提供显式覆盖（测试/高级部署）。
  *   这样"解压即用"（U 盘场景）与"安装到本机"（只读卷场景）都能工作。
  * - Runtime 指针是安全边界：指针文件内容会被拼进宿主路径，isSafeRuntimeId 用
  *   白名单正则拒绝路径分隔符与 ..，防止指针被篡改后造成路径穿越。
@@ -21,7 +21,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import type { PolicyProfile, RuntimeConfig, RuntimeSnapshot } from "./types.js";
 
 // 包内只读默认配置的相对路径（相对 runRoot）。
@@ -62,31 +62,30 @@ async function readJsonIfPresent(path: string): Promise<Record<string, any> | un
     return JSON.parse(await readFile(path, "utf8")) as Record<string, any>;
   } catch (error: any) {
     if (error?.code === "ENOENT") return undefined;
-    throw new PosixLoomError("CONFIG_INVALID", `Unable to read JSON config: ${path}`, { path, cause: String(error) });
+    throw new AponiaError("CONFIG_INVALID", `Unable to read JSON config: ${path}`, { path, cause: String(error) });
   }
 }
 
 /**
- * 三级数据目录选择：POSIXLOOM_DATA_ROOT 环境变量 -> <runRoot>/data（便携式）->
- * %LOCALAPPDATA%\PosixLoom\data（本机回退，再退到 ~/.local/share）。
+ * 三级数据目录选择：APONIA_DATA_ROOT 环境变量 -> <runRoot>/.aponia（便携式）->
+ * ~/.aponia（本机回退）。
  * 环境变量分支信任用户显式指定（mkdir 后直接返回，失败即抛错）；
  * 便携分支必须通过写探测确认卷真正可写（U 盘写保护、权限受限等场景），
  * 探测失败静默降级到本机回退目录；回退目录探测失败才向上抛错。
  */
 async function chooseDataRoot(runRoot: string): Promise<string> {
-  const requested = process.env.POSIXLOOM_DATA_ROOT;
+  const requested = process.env.APONIA_DATA_ROOT;
   if (requested) {
     await mkdir(requested, { recursive: true });
     return resolve(requested);
   }
 
-  const portable = join(runRoot, "data");
+  const portable = join(runRoot, ".aponia");
   try {
     await probeWritableDirectory(portable);
     return portable;
   } catch {
-    const base = process.env.LOCALAPPDATA || join(homedir(), ".local", "share");
-    const fallback = join(base, "PosixLoom", "data");
+    const fallback = join(homedir(), ".aponia");
     await probeWritableDirectory(fallback);
     return fallback;
   }
@@ -115,11 +114,11 @@ export async function resolveConfigPaths(runRoot: string): Promise<ConfigPaths> 
  */
 async function probeWritableDirectory(directory: string): Promise<void> {
   await mkdir(directory, { recursive: true });
-  const probe = join(directory, `.posixloom-write-probe-${process.pid}-${randomUUID()}`);
+  const probe = join(directory, `.aponia-write-probe-${process.pid}-${randomUUID()}`);
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(probe, "wx");
-    await handle.writeFile("posixloom");
+    await handle.writeFile("aponia");
     await handle.sync();
   } finally {
     await handle?.close();
@@ -191,7 +190,7 @@ export function isSafeRuntimeId(value: string): boolean {
 async function readRuntimePointer(path: string): Promise<string | undefined> {
   try {
     const value = (await readFile(path, "utf8")).trim();
-    if (!isSafeRuntimeId(value)) throw new PosixLoomError("RUNTIME_ID_INVALID", `Invalid runtime id in pointer: ${path}`, { path, value });
+    if (!isSafeRuntimeId(value)) throw new AponiaError("RUNTIME_ID_INVALID", `Invalid runtime id in pointer: ${path}`, { path, value });
     return value;
   } catch (error: any) {
     if (error?.code === "ENOENT") return undefined;
@@ -223,8 +222,8 @@ export async function selectRuntime(root: string, dataRoot: string, allowInvalid
       return await readRuntimePointer(path);
     } catch (error) {
       if (!allowInvalidPointer) throw error;
-      const posixloomError = error instanceof PosixLoomError ? error : new PosixLoomError("RUNTIME_POINTER_INVALID", String(error));
-      pointerIssues.push({ path, value: typeof posixloomError.details.value === "string" ? posixloomError.details.value : undefined, message: posixloomError.message });
+      const aponiaError = error instanceof AponiaError ? error : new AponiaError("RUNTIME_POINTER_INVALID", String(error));
+      pointerIssues.push({ path, value: typeof aponiaError.details.value === "string" ? aponiaError.details.value : undefined, message: aponiaError.message });
       return undefined;
     }
   };
@@ -248,7 +247,7 @@ function positiveNumber(value: unknown, fallback: number, name: string, options:
   const minimum = options.minimum ?? 1;
   const maximum = options.maximum ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isFinite(number) || number < minimum || number > maximum || (options.integer !== false && !Number.isSafeInteger(number))) {
-    throw new PosixLoomError("CONFIG_INVALID", `${name} must be a finite ${options.integer === false ? "number" : "integer"} between ${minimum} and ${maximum}`, { name, value });
+    throw new AponiaError("CONFIG_INVALID", `${name} must be a finite ${options.integer === false ? "number" : "integer"} between ${minimum} and ${maximum}`, { name, value });
   }
   return number;
 }
@@ -256,7 +255,7 @@ function positiveNumber(value: unknown, fallback: number, name: string, options:
 /** 严格布尔值校验；禁止把字符串 "false" 按 JavaScript 真值规则误解为 true。 */
 function booleanValue(value: unknown, fallback: boolean, name: string): boolean {
   if (value === undefined || value === null) return fallback;
-  if (typeof value !== "boolean") throw new PosixLoomError("CONFIG_INVALID", `${name} must be a boolean`, { name, value });
+  if (typeof value !== "boolean") throw new AponiaError("CONFIG_INVALID", `${name} must be a boolean`, { name, value });
   return value;
 }
 
@@ -264,7 +263,7 @@ function booleanValue(value: unknown, fallback: boolean, name: string): boolean 
 function enumValue<T extends string>(value: unknown, allowed: readonly T[], fallback: T, name: string): T {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== "string" || !allowed.includes(value as T)) {
-    throw new PosixLoomError("CONFIG_INVALID", `${name} must be one of: ${allowed.join(", ")}`, { name, value });
+    throw new AponiaError("CONFIG_INVALID", `${name} must be one of: ${allowed.join(", ")}`, { name, value });
   }
   return value as T;
 }
@@ -276,7 +275,7 @@ function enumValue<T extends string>(value: unknown, allowed: readonly T[], fall
 function virtualRoots(value: unknown, fallback: string[], name: string): string[] {
   const roots = Array.isArray(value) ? value.map(String) : fallback;
   if (roots.some((root) => !root.startsWith("/") || root.includes("\\"))) {
-    throw new PosixLoomError("CONFIG_INVALID", `${name} must contain absolute virtual paths`, { name, roots });
+    throw new AponiaError("CONFIG_INVALID", `${name} must contain absolute virtual paths`, { name, roots });
   }
   return [...new Set(roots)];
 }
@@ -306,7 +305,7 @@ function policyProfile(value: any, fallback: PolicyProfile, name: string): Polic
  *
  * 注意副作用：本函数会创建/探测目录（dataRoot 及其子目录），并非纯读取操作。
  *
- * @param runRoot PosixLoom 软件包根目录（含可执行文件与 config/defaults.json）
+ * @param runRoot Aponia 软件包根目录（含可执行文件与 config/defaults.json）
  * @param options.allowInvalidRuntimePointer 为 true 时坏指针不抛错，而是降级并记录到
  *        runtimePointerIssues，供诊断工具在异常环境下仍能启动
  * @returns 目录布局、runtime 选择结果与规范化后的运行时配置
@@ -318,7 +317,7 @@ export async function loadConfig(runRoot: string, options: { allowInvalidRuntime
   const root = paths.runRoot;
   const dataRoot = paths.dataRoot;
   const defaults = await readJsonIfPresent(paths.defaultConfigPath);
-  if (!defaults) throw new PosixLoomError("CONFIG_MISSING", `Missing default config: ${paths.defaultConfigPath}`);
+  if (!defaults) throw new AponiaError("CONFIG_MISSING", `Missing default config: ${paths.defaultConfigPath}`);
 
   // 用户配置与默认配置深合并：嵌套对象逐层合并，数组与标量整体覆盖。
   const userConfig = await readJsonIfPresent(paths.userConfigPath);
@@ -327,7 +326,7 @@ export async function loadConfig(runRoot: string, options: { allowInvalidRuntime
   // 为了兼容早期整份拷贝的配置而暂时接受，但不进入规范化配置。
   const legacyPersistence = userConfig?.session?.persistAcrossRestart;
   if (legacyPersistence !== undefined && legacyPersistence !== false) {
-    throw new PosixLoomError(
+    throw new AponiaError(
       "CONFIG_UNSUPPORTED",
       "session.persistAcrossRestart is not supported; sessions are process-local",
       { path: paths.userConfigPath, name: "session.persistAcrossRestart", value: legacyPersistence },
@@ -335,32 +334,32 @@ export async function loadConfig(runRoot: string, options: { allowInvalidRuntime
   }
   const merged = deepMerge(defaults, userConfig ?? {});
   if (merged.jobs !== undefined && (!merged.jobs || typeof merged.jobs !== "object" || Array.isArray(merged.jobs))) {
-    throw new PosixLoomError("CONFIG_INVALID", "jobs must be an object", { name: "jobs" });
+    throw new AponiaError("CONFIG_INVALID", "jobs must be an object", { name: "jobs" });
   }
   for (const section of ["runtime", "mounts", "session", "process", "policy", "observability", "updates"] as const) {
     const value = merged[section];
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new PosixLoomError("CONFIG_INVALID", `${section} must be an object`, { name: section, value });
+      throw new AponiaError("CONFIG_INVALID", `${section} must be an object`, { name: section, value });
     }
   }
-  // workspace 优先级：POSIXLOOM_WORKSPACE 环境变量 > 配置 runtime.workspace > 启动 cwd；
+  // workspace 优先级：APONIA_WORKSPACE 环境变量 > 配置 runtime.workspace > 启动 cwd；
   // 配置值中的 ${WORKSPACE} 占位符在此展开为当前 cwd。
   const configuredWorkspace = merged.runtime?.workspace;
   if (configuredWorkspace !== undefined && typeof configuredWorkspace !== "string") {
-    throw new PosixLoomError("CONFIG_INVALID", "runtime.workspace must be a string", { name: "runtime.workspace", value: configuredWorkspace });
+    throw new AponiaError("CONFIG_INVALID", "runtime.workspace must be a string", { name: "runtime.workspace", value: configuredWorkspace });
   }
-  const workspaceValue = process.env.POSIXLOOM_WORKSPACE ?? configuredWorkspace ?? process.cwd();
+  const workspaceValue = process.env.APONIA_WORKSPACE ?? configuredWorkspace ?? process.cwd();
   const workspace = resolve(workspaceValue.replace("${WORKSPACE}", process.cwd()));
   const selected = await selectRuntime(root, dataRoot, Boolean(options.allowInvalidRuntimePointer));
   const runtimeRoot = selected.root;
   // 挂载模板可能引用 $DATA/$RUN/$RUNTIME_ROOT/${WORKSPACE}，
   // 必须等 workspace 与 runtimeRoot 都解析完成后才能展开。
   if (!merged.mounts || typeof merged.mounts !== "object" || Array.isArray(merged.mounts)) {
-    throw new PosixLoomError("CONFIG_INVALID", "mounts must be an object", { name: "mounts", value: merged.mounts });
+    throw new AponiaError("CONFIG_INVALID", "mounts must be an object", { name: "mounts", value: merged.mounts });
   }
   const mounts: Record<string, string> = {};
   for (const [virtualPath, hostTemplate] of Object.entries(merged.mounts ?? {})) {
-    if (typeof hostTemplate !== "string") throw new PosixLoomError("CONFIG_INVALID", `mounts.${virtualPath} must be a string`, { name: `mounts.${virtualPath}`, value: hostTemplate });
+    if (typeof hostTemplate !== "string") throw new AponiaError("CONFIG_INVALID", `mounts.${virtualPath} must be a string`, { name: `mounts.${virtualPath}`, value: hostTemplate });
     mounts[virtualPath] = replaceVariables(hostTemplate, root, dataRoot, workspace, runtimeRoot);
   }
 
@@ -401,7 +400,7 @@ export async function loadConfig(runRoot: string, options: { allowInvalidRuntime
       defaultProfile: enumValue(merged.policy?.defaultProfile, ["trusted", "workspace-guard"] as const, "workspace-guard", "policy.defaultProfile"),
       profiles: {
         trusted: policyProfile(merged.policy?.profiles?.trusted, { mode: "trusted", knownReadRoots: [], knownWriteRoots: [], runtimeReadOnly: false }, "policy.profiles.trusted"),
-        "workspace-guard": policyProfile(merged.policy?.profiles?.["workspace-guard"], { mode: "guardrail", knownReadRoots: ["/workspace", "/home", "/tmp", "/cache", "/posixloom"], knownWriteRoots: ["/workspace", "/home", "/tmp", "/cache"], runtimeReadOnly: true }, "policy.profiles.workspace-guard"),
+        "workspace-guard": policyProfile(merged.policy?.profiles?.["workspace-guard"], { mode: "guardrail", knownReadRoots: ["/workspace", "/home", "/tmp", "/cache", "/aponia"], knownWriteRoots: ["/workspace", "/home", "/tmp", "/cache"], runtimeReadOnly: true }, "policy.profiles.workspace-guard"),
       },
     },
     observability: {
@@ -426,8 +425,8 @@ export async function loadConfig(runRoot: string, options: { allowInvalidRuntime
     updates: {
       enabled: booleanValue(merged.updates?.enabled, true, "updates.enabled"),
       autoApply: booleanValue(merged.updates?.autoApply, true, "updates.autoApply"),
-      channel: String(process.env.POSIXLOOM_UPDATE_CHANNEL ?? merged.updates?.channel ?? "stable"),
-      feedUrl: String(process.env.POSIXLOOM_UPDATE_FEED_URL ?? merged.updates?.feedUrl ?? "").trim() || undefined,
+      channel: String(process.env.APONIA_UPDATE_CHANNEL ?? merged.updates?.channel ?? "stable"),
+      feedUrl: String(process.env.APONIA_UPDATE_FEED_URL ?? merged.updates?.feedUrl ?? "").trim() || undefined,
       checkIntervalMs: positiveNumber(merged.updates?.checkIntervalMs, 86_400_000, "updates.checkIntervalMs", { minimum: 0 }),
       requestTimeoutMs: positiveNumber(merged.updates?.requestTimeoutMs, 10_000, "updates.requestTimeoutMs"),
       maxDownloadBytes: positiveNumber(merged.updates?.maxDownloadBytes, 2_147_483_648, "updates.maxDownloadBytes"),

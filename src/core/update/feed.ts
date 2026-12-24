@@ -1,5 +1,5 @@
 import { createPublicKey, verify } from "node:crypto";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import { isSafeRuntimeId } from "../config.js";
 import { UPDATE_FEED_VERSION, type RuntimeRelease, type RuntimeUpdateFeed } from "./contracts.js";
 import { safeRelativePath } from "./paths.js";
@@ -158,16 +158,16 @@ export function compareRuntimeRelease(left: Pick<RuntimeRelease, "runtimeSemver"
  */
 export function verifyUpdateFeed(feed: RuntimeUpdateFeed, channel: string, requireSignature: boolean, trustedKeys: Record<string, string>): void {
   if (!feed || typeof feed !== "object" || feed.feedVersion !== UPDATE_FEED_VERSION || !feed.signed || typeof feed.signed !== "object" || typeof feed.signed.channel !== "string" || !feed.signed.channel || typeof feed.signed.generatedAt !== "string" || !Number.isFinite(Date.parse(feed.signed.generatedAt)) || !Array.isArray(feed.signed.runtimes) || !Array.isArray(feed.signatures)) {
-    throw new PosixLoomError("UPDATE_FEED_INVALID", "Update feed schema is invalid");
+    throw new AponiaError("UPDATE_FEED_INVALID", "Update feed schema is invalid");
   }
-  if (feed.signed.runtimes.some((release) => !isRuntimeRelease(release))) throw new PosixLoomError("UPDATE_FEED_INVALID", "Update feed contains an invalid Runtime release");
+  if (feed.signed.runtimes.some((release) => !isRuntimeRelease(release))) throw new AponiaError("UPDATE_FEED_INVALID", "Update feed contains an invalid Runtime release");
   const releaseKeys = new Set<string>();
   for (const release of feed.signed.runtimes) {
     const key = `${release.platform}\0${release.runtimeId}`;
-    if (releaseKeys.has(key)) throw new PosixLoomError("UPDATE_FEED_INVALID", "Update feed contains duplicate Runtime release identities", { platform: release.platform, runtimeId: release.runtimeId });
+    if (releaseKeys.has(key)) throw new AponiaError("UPDATE_FEED_INVALID", "Update feed contains duplicate Runtime release identities", { platform: release.platform, runtimeId: release.runtimeId });
     releaseKeys.add(key);
   }
-  if (feed.signed.channel !== channel) throw new PosixLoomError("UPDATE_CHANNEL_MISMATCH", "Update feed channel does not match configuration", { expected: channel, actual: feed.signed.channel });
+  if (feed.signed.channel !== channel) throw new AponiaError("UPDATE_CHANNEL_MISMATCH", "Update feed channel does not match configuration", { expected: channel, actual: feed.signed.channel });
   if (!requireSignature) return;
   const signedBytes = Buffer.from(canonicalJson(feed.signed), "utf8");
   const valid = feed.signatures.some((signature) => {
@@ -178,5 +178,5 @@ export function verifyUpdateFeed(feed: RuntimeUpdateFeed, channel: string, requi
       return false;
     }
   });
-  if (!valid) throw new PosixLoomError("UPDATE_SIGNATURE_INVALID", "Update feed has no valid signature from a trusted key");
+  if (!valid) throw new AponiaError("UPDATE_SIGNATURE_INVALID", "Update feed has no valid signature from a trusted key");
 }

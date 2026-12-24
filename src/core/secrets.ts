@@ -1,4 +1,4 @@
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { EXECUTION_LIMITS } from "./execution-request.js";
 
 /** A secret provider is intentionally tiny so hosts can bridge a vault without
@@ -7,11 +7,11 @@ export interface SecretProvider {
   get(reference: string): Promise<string | undefined> | string | undefined;
 }
 
-/** Development/CI provider backed by POSIXLOOM_SECRET_<REFERENCE> variables. */
+/** Development/CI provider backed by APONIA_SECRET_<REFERENCE> variables. */
 export class EnvironmentSecretProvider implements SecretProvider {
   constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
   get(reference: string): string | undefined {
-    const key = `POSIXLOOM_SECRET_${reference.replace(/[^A-Za-z0-9_]/g, "_").toUpperCase()}`;
+    const key = `APONIA_SECRET_${reference.replace(/[^A-Za-z0-9_]/g, "_").toUpperCase()}`;
     return this.environment[key];
   }
 }
@@ -27,10 +27,10 @@ export async function resolveSecretRefs(
   let bytes = 0;
   for (const [key, reference] of Object.entries(refs)) {
     const value = await provider.get(reference);
-    if (value === undefined) throw new PosixLoomError("SECRET_NOT_FOUND", `Secret reference is not available: ${reference}`, { key, reference });
-    if (typeof value !== "string" || value.includes("\0")) throw new PosixLoomError("SECRET_INVALID", `Secret reference returned an invalid value: ${reference}`, { reference });
+    if (value === undefined) throw new AponiaError("SECRET_NOT_FOUND", `Secret reference is not available: ${reference}`, { key, reference });
+    if (typeof value !== "string" || value.includes("\0")) throw new AponiaError("SECRET_INVALID", `Secret reference returned an invalid value: ${reference}`, { reference });
     bytes += Buffer.byteLength(key) + Buffer.byteLength(value);
-    if (bytes > EXECUTION_LIMITS.maxEnvironmentBytes) throw new PosixLoomError("SECRET_INVALID", "Resolved secret environment exceeds its size limit");
+    if (bytes > EXECUTION_LIMITS.maxEnvironmentBytes) throw new AponiaError("SECRET_INVALID", "Resolved secret environment exceeds its size limit");
     resolved[key] = value;
   }
   return resolved;

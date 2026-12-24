@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 
 export interface ApprovalSubject {
   sessionId: string;
@@ -58,7 +58,7 @@ export function requiresApproval(request: unknown): boolean {
 export class ApprovalManager {
   private readonly records = new Map<string, ApprovalRecord>();
   constructor(private readonly ttlMs = 5 * 60 * 1000) {
-    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > 86_400_000) throw new PosixLoomError("APPROVAL_OPTIONS_INVALID", "Approval TTL must be between 1ms and one day");
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > 86_400_000) throw new AponiaError("APPROVAL_OPTIONS_INVALID", "Approval TTL must be between 1ms and one day");
   }
 
   issue(subject: ApprovalSubject): ApprovalIssue {
@@ -75,11 +75,11 @@ export class ApprovalManager {
   assert(subject: ApprovalSubject, token: string | undefined): void {
     const reasons = approvalReasons(subject.request);
     if (!reasons.length) return;
-    if (!token) throw new PosixLoomError("APPROVAL_REQUIRED", "This operation requires an explicit approval token", { reasons, fingerprint: approvalFingerprint(subject) });
+    if (!token) throw new AponiaError("APPROVAL_REQUIRED", "This operation requires an explicit approval token", { reasons, fingerprint: approvalFingerprint(subject) });
     const record = this.records.get(token);
     const fingerprint = approvalFingerprint(subject);
     if (!record || record.used || record.expiresAt <= Date.now() || record.sessionId !== subject.sessionId || record.fingerprint !== fingerprint) {
-      throw new PosixLoomError("APPROVAL_INVALID", "Approval token is expired, already used, or does not match this request", { reasons, fingerprint });
+      throw new AponiaError("APPROVAL_INVALID", "Approval token is expired, already used, or does not match this request", { reasons, fingerprint });
     }
     record.used = true;
     this.records.delete(token);

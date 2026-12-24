@@ -1,5 +1,5 @@
 /**
- * runtime.ts -- PosixLoom 运行时（Runtime）加载、验证与自检模块。
+ * runtime.ts -- Aponia 运行时（Runtime）加载、验证与自检模块。
  *
  * 职责：
  * 1. 依据 runRoot 加载配置并解析 runtime/current 指针，定位当前 Runtime 目录；
@@ -11,7 +11,7 @@
  *
  * 设计意图：
  * - 为什么 release 模式强制组件布局与哈希校验：便携包内的 node/git/rg/bash 是
- *   宿主机上一切命令执行的信任根基，一旦被替换即可绕过 PosixLoom 的全部策略执行任意
+ *   宿主机上一切命令执行的信任根基，一旦被替换即可绕过 Aponia 的全部策略执行任意
  *   代码。因此 release manifest 必须声明规范布局（RELEASE_COMPONENT_LAYOUTS）、
  *   entrypoint SHA-256 与整树哈希（每文件 SHA-256 按路径排序串联后再哈希），
  *   任何偏差都按 FAIL 处理。
@@ -22,7 +22,7 @@
  *   的事件既不保证送达也不保证及时，因此监听器只承担"未变"的快路径；脏标记
  *   置位或监听不可用时，命令前后都会重跑完整 manifest 验证，失败抛
  *   RUNTIME_INTEGRITY_CHANGED，阻止受损运行时继续执行后续命令。
- * - 恢复模式的意义：正常路径下坏指针/坏 manifest 直接抛错拒绝启动；但 posixloom doctor
+ * - 恢复模式的意义：正常路径下坏指针/坏 manifest 直接抛错拒绝启动；但 aponia doctor
  *   等诊断工具需要"带病运行"来输出问题。allowInvalidRuntime 允许构造 fallback
  *   manifest 进入 recoveryRequired 状态，把失败收集为 DoctorCheck 而非异常，
  *   同时不启用运行时完整性监听（恢复态下的运行时本就不可信）。
@@ -32,7 +32,7 @@ import { performance } from "node:perf_hooks";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isSafeRuntimeId, loadConfig, type LoadedConfig } from "./config.js";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { findAllOnPath, findOnPath } from "./executable.js";
 import { MountTable } from "./path.js";
 import { NativeRegistry } from "./registry.js";
@@ -45,7 +45,7 @@ import { isValidSemver } from "./update/feed.js";
 import type { HostPath, RuntimeComponentManifest, RuntimeInfo, RuntimeManifest, RuntimeSnapshot } from "./types.js";
 
 /** release Runtime 必须全部声明并标记为 required 的基础环境组件清单。 */
-export const REQUIRED_RUNTIME_COMPONENTS = ["node", "msys2", "mingit", "ripgrep", "posixloom", "shims"] as const;
+export const REQUIRED_RUNTIME_COMPONENTS = ["node", "msys2", "mingit", "ripgrep", "aponia", "shims"] as const;
 
 /**
  * release 模式下各组件的规范（canonical）布局：root 为组件目录，entrypoint 为
@@ -58,7 +58,7 @@ const RELEASE_COMPONENT_LAYOUTS: Record<string, { root: string; entrypoint: stri
   msys2: { root: "msys", entrypoint: "msys/usr/bin/bash.exe" },
   mingit: { root: "native/mingit", entrypoint: "native/mingit/cmd/git.exe" },
   ripgrep: { root: "native/rg", entrypoint: "native/rg/rg.exe" },
-  posixloom: { root: "native/posixloom-host", entrypoint: "native/posixloom-host/posixloom.exe" },
+  aponia: { root: "native/aponia-host", entrypoint: "native/aponia-host/aponia-host.exe" },
   shims: { root: "shims", entrypoint: "shims/node" },
 };
 
@@ -144,20 +144,20 @@ function safeManifestPath(value: unknown): value is string {
 /** Bounded streaming hash; reject replacement, growth and in-place edits during validation. */
 function hashFile(path: string, buffer = Buffer.allocUnsafe(64 * 1024)): string {
   const before = lstatSync(path);
-  if (!before.isFile() || before.isSymbolicLink()) throw new PosixLoomError("RUNTIME_LINK_FORBIDDEN", "Runtime file must be a regular file", { path });
+  if (!before.isFile() || before.isSymbolicLink()) throw new AponiaError("RUNTIME_LINK_FORBIDDEN", "Runtime file must be a regular file", { path });
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const opened = fstatSync(fd), digest = createHash("sha256");
-    if (opened.dev !== before.dev || opened.ino !== before.ino) throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", "Runtime file changed while opening", { path });
+    if (opened.dev !== before.dev || opened.ino !== before.ino) throw new AponiaError("RUNTIME_INTEGRITY_CHANGED", "Runtime file changed while opening", { path });
     let consumed = 0, bytes: number;
     while ((bytes = readSync(fd, buffer, 0, Math.min(buffer.length, before.size - consumed + 1), consumed))) {
       consumed += bytes;
-      if (consumed > before.size) throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", "Runtime file grew while hashing", { path });
+      if (consumed > before.size) throw new AponiaError("RUNTIME_INTEGRITY_CHANGED", "Runtime file grew while hashing", { path });
       digest.update(buffer.subarray(0, bytes));
     }
     const after = fstatSync(fd), current = lstatSync(path);
     if (consumed !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs
-      || current.isSymbolicLink() || current.dev !== before.dev || current.ino !== before.ino) throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", "Runtime file changed while hashing", { path });
+      || current.isSymbolicLink() || current.dev !== before.dev || current.ino !== before.ino) throw new AponiaError("RUNTIME_INTEGRITY_CHANGED", "Runtime file changed while hashing", { path });
     return digest.digest("hex");
   } finally { closeSync(fd); }
 }
@@ -170,7 +170,7 @@ function hashFile(path: string, buffer = Buffer.allocUnsafe(64 * 1024)): string 
 function listFiles(root: string): string[] {
   const rootDetails = lstatSync(root);
   if (rootDetails.isSymbolicLink() || !rootDetails.isDirectory()) {
-    throw new PosixLoomError("RUNTIME_LINK_FORBIDDEN", "Runtime root must be a real directory", { path: root });
+    throw new AponiaError("RUNTIME_LINK_FORBIDDEN", "Runtime root must be a real directory", { path: root });
   }
   const files: string[] = [];
   const visit = (directory: string): void => {
@@ -178,7 +178,7 @@ function listFiles(root: string): string[] {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) visit(path);
       else if (entry.isFile()) files.push(path);
-      else if (entry.isSymbolicLink()) throw new PosixLoomError("RUNTIME_LINK_FORBIDDEN", "Runtime components cannot contain symbolic links or reparse points", { path });
+      else if (entry.isSymbolicLink()) throw new AponiaError("RUNTIME_LINK_FORBIDDEN", "Runtime components cannot contain symbolic links or reparse points", { path });
     }
   };
   visit(root);
@@ -483,7 +483,7 @@ export function validateRuntimeManifest(value: unknown, runtimeRoot: string): Do
 export class RuntimeManager {
   readonly admission: ExecutionAdmission;
   readonly traces: TraceRecorder;
-  /** 已加载的 PosixLoom 配置（含策略、挂载表与更新设置）。 */
+  /** 已加载的 Aponia 配置（含策略、挂载表与更新设置）。 */
   readonly config: LoadedConfig;
   /** 由插件贡献合成的命令注册表，创建时已通过 validate() 校验。 */
   readonly registry: NativeRegistry;
@@ -550,7 +550,7 @@ export class RuntimeManager {
    * 构造实例（release 且未损坏时附加目录监听）。
    *
    * 错误码（严格模式下直接抛出；options.allowInvalidRuntime 为 true 时改为
-   * 收集到 recoveryChecks 并进入恢复模式，供 posixloom doctor 等诊断场景）：
+   * 收集到 recoveryChecks 并进入恢复模式，供 aponia doctor 等诊断场景）：
    * - REGISTRY_INVALID：插件贡献的注册表条目或适配器非法（来自 registry.validate()）；
    * - RUNTIME_ID_INVALID：指针指向的 runtimeId 不合法；
    * - MANIFEST_INVALID：manifest 无法解析或不是 JSON 对象；
@@ -559,7 +559,7 @@ export class RuntimeManager {
    * - RUNTIME_ID_MISMATCH：runtime/current 指针与 manifest.runtimeId 不一致；
    * - RUNTIME_VALIDATION_FAILED：深度校验存在 FAIL 项。
    *
-   * @param runRoot PosixLoom 根目录（配置与 runtime/current 指针所在处）
+   * @param runRoot Aponia 根目录（配置与 runtime/current 指针所在处）
    * @param options.allowInvalidRuntime 允许坏 manifest/坏指针启动（诊断与恢复用）
    * @returns 校验通过的 RuntimeManager 实例（或恢复模式实例）
    */
@@ -591,7 +591,7 @@ export class RuntimeManager {
       const manifestStarted = performance.now();
       const runtimeId = config.runtimeId;
       const runtimeRoot = config.runtimeRoot;
-      if (!isSafeRuntimeId(runtimeId)) throw new PosixLoomError("RUNTIME_ID_INVALID", `Invalid runtime id: ${runtimeId}`, { runtimeId });
+      if (!isSafeRuntimeId(runtimeId)) throw new AponiaError("RUNTIME_ID_INVALID", `Invalid runtime id: ${runtimeId}`, { runtimeId });
       // 读取 manifest.json：解析失败在严格模式下直接抛出；恢复模式记录诊断并继续。
       const manifestPath = join(runtimeRoot, "manifest.json");
       const recoveryChecks: DoctorCheck[] = [];
@@ -600,7 +600,7 @@ export class RuntimeManager {
       try {
         const parsed = readJsonSafe<unknown>(manifestPath);
         if (parsed !== undefined) {
-          if (!isRecord(parsed)) throw new PosixLoomError("MANIFEST_INVALID", `Runtime manifest must be a JSON object: ${manifestPath}`, { manifestPath });
+          if (!isRecord(parsed)) throw new AponiaError("MANIFEST_INVALID", `Runtime manifest must be a JSON object: ${manifestPath}`, { manifestPath });
           parsedManifest = parsed as unknown as RuntimeManifest;
         }
       } catch (error) {
@@ -610,7 +610,7 @@ export class RuntimeManager {
       }
       // 开发源允许没有 manifest；其他来源缺 manifest 属致命错误（或恢复诊断项）。
       if (!parsedManifest && config.runtimeSource !== "development") {
-        if (!options.allowInvalidRuntime) throw new PosixLoomError("RUNTIME_MANIFEST_MISSING", `Selected Runtime has no manifest: ${manifestPath}`, { runtimeId, manifestPath, source: config.runtimeSource });
+        if (!options.allowInvalidRuntime) throw new AponiaError("RUNTIME_MANIFEST_MISSING", `Selected Runtime has no manifest: ${manifestPath}`, { runtimeId, manifestPath, source: config.runtimeSource });
         if (!manifestReadIssue) recoveryChecks.push({ id: "runtime.manifest-read", level: "FAIL", message: "Selected Runtime has no manifest; recovery fallback is active", details: { runtimeId, manifestPath, source: config.runtimeSource } });
       }
       // fallback manifest：仅恢复模式或开发源缺 manifest 时使用，让诊断流程能
@@ -618,7 +618,7 @@ export class RuntimeManager {
       const manifest: RuntimeManifest = parsedManifest ?? {
         manifestVersion: 1,
         runtimeId,
-        runtimeSemver: config.runtimeSource === "development" ? "0.1.2-dev" : "0.0.0-invalid",
+        runtimeSemver: config.runtimeSource === "development" ? "0.2.0-dev" : "0.0.0-invalid",
         mode: config.runtimeSource === "development" ? "development" : "release",
         required: [],
         notes: "Fallback manifest used for runtime recovery diagnostics",
@@ -627,7 +627,7 @@ export class RuntimeManager {
       // 防止用宽松的 development manifest 冒充经过哈希审计的 release 运行时。
       const expectedMode = config.runtimeSource === "development" ? "development" : "release";
       if (manifest.mode !== expectedMode && !options.allowInvalidRuntime) {
-        throw new PosixLoomError("RUNTIME_MODE_MISMATCH", "Selected Runtime manifest mode does not match its source", {
+        throw new AponiaError("RUNTIME_MODE_MISMATCH", "Selected Runtime manifest mode does not match its source", {
           runtimeId,
           source: config.runtimeSource,
           expected: expectedMode,
@@ -637,7 +637,7 @@ export class RuntimeManager {
       // 指针身份一致性：runtime/current 指向的 runtimeId 必须与 manifest 内声明的
       // 一致，防止目录内容被整体替换为另一个 Runtime 而不被察觉。
       if (manifest.runtimeId !== runtimeId && !options.allowInvalidRuntime) {
-        throw new PosixLoomError("RUNTIME_ID_MISMATCH", "runtime/current does not match manifest runtimeId", { pointer: runtimeId, manifest: manifest.runtimeId });
+        throw new AponiaError("RUNTIME_ID_MISMATCH", "runtime/current does not match manifest runtimeId", { pointer: runtimeId, manifest: manifest.runtimeId });
       }
       if (manifest.runtimeId !== runtimeId && options.allowInvalidRuntime) {
         recoveryChecks.push({ id: "runtime.identity", level: "FAIL", message: "Runtime pointer does not match manifest runtimeId", details: { pointer: runtimeId, manifest: manifest.runtimeId } });
@@ -645,7 +645,7 @@ export class RuntimeManager {
       const startupChecks = validateRuntimeManifest(manifest, runtimeRoot);
       const failures = startupChecks.filter((check) => check.level === "FAIL");
       if (failures.length && !options.allowInvalidRuntime) {
-        throw new PosixLoomError("RUNTIME_VALIDATION_FAILED", "Selected Runtime failed startup validation", { runtimeId, failures });
+        throw new AponiaError("RUNTIME_VALIDATION_FAILED", "Selected Runtime failed startup validation", { runtimeId, failures });
       }
       // 五路内容哈希合成 snapshotId：runtimeId + manifest 哈希 + 注册表哈希 +
       // 插件图哈希 + 挂载表哈希 + 策略哈希。任一路变化都会改变快照身份，供会话与状态上报
@@ -682,7 +682,7 @@ export class RuntimeManager {
       return runtime;
     } catch (error) {
       try { await plugins.stop(); }
-      catch (cleanupError) { if (error instanceof PosixLoomError) error.details.pluginCleanupError = String(cleanupError); }
+      catch (cleanupError) { if (error instanceof AponiaError) error.details.pluginCleanupError = String(cleanupError); }
       throw error;
     }
   }
@@ -693,7 +693,7 @@ export class RuntimeManager {
    * release 模式：只认 Runtime 内打包的 MSYS2 bash（msys/usr/bin/bash.exe），
    *   绝不回落到宿主机，保证命令执行环境可复现且受哈希校验保护。
    * development 模式候选链（按优先级）：
-   *   1. 环境变量 POSIXLOOM_BASH（开发者显式指定）；
+   *   1. 环境变量 APONIA_BASH（开发者显式指定）；
    *   2. Runtime 内打包的 msys bash；
    *   3. Windows 下从 PATH 上的 git.exe 推导 Git for Windows 自带 bash
    *      （deriveGitBashCandidates）；
@@ -710,7 +710,7 @@ export class RuntimeManager {
     const candidates = this.snapshot.manifest.mode === "release"
       ? packaged
       : [
-        process.env.POSIXLOOM_BASH,
+        process.env.APONIA_BASH,
         ...packaged,
         ...(process.platform === "win32" ? deriveGitBashCandidates(findAllOnPath("git.exe")) : []),
         ...findAllOnPath(process.platform === "win32" ? "bash.exe" : "bash")
@@ -721,18 +721,18 @@ export class RuntimeManager {
   }
 
   /**
-   * 定位 Rust 原生宿主（posixloom-host）二进制。
+   * 定位 Rust 原生宿主（aponia-host）二进制。
    *
-   * 基础候选：Runtime 内 native/posixloom-host/ 下的 posixloom(.exe)/posixloom-host(.exe)，
+   * 基础候选：Runtime 内 native/aponia-host/ 下的 aponia-host 或 aponia-host.exe，
    * 以及 runRoot 下的 launcher 副本。development 模式额外探测 cargo 的
-   * target/debug 与 target/release 构建产物，以及 POSIXLOOM_NATIVE_HOST 显式
+   * target/debug 与 target/release 构建产物，以及 APONIA_NATIVE_HOST 显式
    * 指定的路径。
    *
    * @returns 第一个存在的候选路径；全部缺失时返回 undefined（上层回落到 Node 进程模式）
    */
   findNativeHost(): HostPath | undefined {
-    const names = process.platform === "win32" ? ["posixloom.exe", "posixloom-host.exe"] : ["posixloom", "posixloom-host"];
-    const runtimeHosts = names.map((name) => join(this.snapshot.runtimeRoot, "native", "posixloom-host", name));
+    const names = [process.platform === "win32" ? "aponia-host.exe" : "aponia-host"];
+    const runtimeHosts = names.map((name) => join(this.snapshot.runtimeRoot, "native", "aponia-host", name));
     const launcherHosts = names.map((name) => join(this.config.runRoot, name));
     // 恢复模式下优先 launcher 副本（Runtime 本身已不可信，launcher 是与当前
     // 进程一同分发的副本）；正常模式优先 Runtime 内经哈希校验的版本。
@@ -741,9 +741,9 @@ export class RuntimeManager {
       ? packaged
       : [
       ...packaged,
-      ...names.map((name) => join(this.config.runRoot, "native", "posixloom-host", "target", "debug", name)),
-      ...names.map((name) => join(this.config.runRoot, "native", "posixloom-host", "target", "release", name)),
-      process.env.POSIXLOOM_NATIVE_HOST ?? "",
+      ...names.map((name) => join(this.config.runRoot, "native", "aponia-host", "target", "debug", name)),
+      ...names.map((name) => join(this.config.runRoot, "native", "aponia-host", "target", "release", name)),
+      process.env.APONIA_NATIVE_HOST ?? "",
       ];
     for (const relativePath of candidates) {
       if (relativePath && existsSync(relativePath)) return relativePath;
@@ -788,7 +788,7 @@ export class RuntimeManager {
    * 事件尚未送达"的漏检窗口；其余情况只需让出一次事件循环。
    *
    * @param stage 调用时机：命令执行前（pre-command，默认）或执行后（post-command）
-   * @throws PosixLoomError RUNTIME_INTEGRITY_CHANGED 复验发现 FAIL 项时抛出
+   * @throws AponiaError RUNTIME_INTEGRITY_CHANGED 复验发现 FAIL 项时抛出
    */
   async assertRuntimeIntegrity(stage: "pre-command" | "pre-spawn" | "post-command" = "pre-command"): Promise<void> {
     if (this.snapshot.manifest.mode !== "release") return;
@@ -805,7 +805,7 @@ export class RuntimeManager {
     // 慢路径：监听不可用或已捕获到变化，重跑完整 manifest 验证。
     const failures = validateRuntimeManifest(this.snapshot.manifest, this.snapshot.runtimeRoot).filter((check) => check.level === "FAIL");
     if (failures.length > 0) {
-      throw new PosixLoomError("RUNTIME_INTEGRITY_CHANGED", `Release Runtime failed the ${stage} integrity check`, {
+      throw new AponiaError("RUNTIME_INTEGRITY_CHANGED", `Release Runtime failed the ${stage} integrity check`, {
         runtimeId: this.snapshot.runtimeId,
         stage,
         failures,
@@ -835,7 +835,7 @@ export class RuntimeManager {
   }
 
   /**
-   * 生成 Runtime 自检报告（posixloom doctor 的核心数据源）。
+   * 生成 Runtime 自检报告（aponia doctor 的核心数据源）。
    *
    * 覆盖十余项检查：指针状态与恢复诊断、manifest 模式与深度校验、workspace、
    * bash（是否为打包版本）、git/rg/node（release 必须来自 Runtime，dev 允许
@@ -880,7 +880,7 @@ export class RuntimeManager {
       const packaged = resolve(bash).toLowerCase().startsWith(packagedRoot);
       add("bash", packaged || this.snapshot.manifest.mode === "release" ? "PASS" : "WARN", packaged ? "Packaged Bash found" : "External Bash found; development fallback is active", { path: bash });
     }
-    else add("bash", "FAIL", "Bash not found; set POSIXLOOM_BASH or install the packaged MSYS2 runtime");
+    else add("bash", "FAIL", "Bash not found; set APONIA_BASH or install the packaged MSYS2 runtime");
     // release 模式下 git/rg/node 必须来自 Runtime 内的打包组件；
     // dev 模式允许 PATH 兜底（node 直接用当前进程）。
     const packagedNative: Record<string, string> = {
@@ -927,13 +927,13 @@ export class RuntimeManager {
  *
  * @param path JSON 文件路径
  * @returns 解析结果；文件不存在时为 undefined
- * @throws PosixLoomError MANIFEST_INVALID 文件无法读取或内容不是合法 JSON 时抛出
+ * @throws AponiaError MANIFEST_INVALID 文件无法读取或内容不是合法 JSON 时抛出
  */
 export function readJsonSafe<T>(path: string): T | undefined {
   try {
     return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")) as T;
   } catch (error: any) {
     if (error?.code === "ENOENT") return undefined;
-    throw new PosixLoomError("MANIFEST_INVALID", `Unable to parse runtime manifest: ${path}`, { path, cause: String(error) });
+    throw new AponiaError("MANIFEST_INVALID", `Unable to parse runtime manifest: ${path}`, { path, cause: String(error) });
   }
 }

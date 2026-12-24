@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { AponiaError, asAponiaError } from "./errors.js";
 import { isRecord } from "./execution-request.js";
 import { approvalFingerprint } from "./approvals.js";
 import { inFileLane, readBoundedJson, writeAtomicJson } from "./state-files.js";
@@ -8,7 +8,7 @@ import { fileList } from "./workflow.js";
 import type { JobManager } from "./jobs.js";
 import { FingerprintScan } from "./file-fingerprints.js";
 import type { ProjectTaskStore, ResolvedProjectTask } from "./tasks.js";
-import type { PosixLoomService } from "./service.js";
+import type { AponiaService } from "./service.js";
 
 export interface TaskTrigger {
   id: string; taskId: string; parameters: Record<string, string>; kind: "interval" | "watch";
@@ -19,7 +19,7 @@ export interface TriggerRecord extends TaskTrigger {
   lastStatus?: string; error?: string; updatedAt: string;
 }
 export interface TriggerManagerOptions { automatic?: boolean; scanBudgetBytes?: number; scanBudgetMs?: number }
-function invalid(message: string): never { throw new PosixLoomError("TRIGGER_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("TRIGGER_INVALID", message); }
 export function parseTrigger(value: unknown): TaskTrigger {
   if (!isRecord(value) || Object.keys(value).some((key) => !["id", "taskId", "parameters", "kind", "everyMs", "paths", "debounceMs", "overlap", "enabled"].includes(key))) invalid("Unknown trigger field");
   if (typeof value.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value.id) || typeof value.taskId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value.taskId)) invalid("Trigger and task ids must be safe identifiers");
@@ -59,7 +59,7 @@ export class TriggerManager {
   private nextWatch = 0;
   private lastScan = { files: 0, bytes: 0, durationMs: 0, deferred: 0 };
   scanMetrics(): Readonly<typeof this.lastScan> { return { ...this.lastScan }; }
-  constructor(private service: PosixLoomService, private tasks: ProjectTaskStore, private getJobs: () => Promise<JobManager>, private readonly options: TriggerManagerOptions = {}) {
+  constructor(private service: AponiaService, private tasks: ProjectTaskStore, private getJobs: () => Promise<JobManager>, private readonly options: TriggerManagerOptions = {}) {
     for (const value of [options.scanBudgetBytes, options.scanBudgetMs]) if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) invalid("Scan budgets must be positive safe integers");
     const workspace = resolve(service.runtime.config.runtime.runtime.workspace);
     const hash = createHash("sha256").update(process.platform === "win32" ? workspace.toLowerCase() : workspace).digest("hex");
@@ -82,9 +82,9 @@ export class TriggerManager {
     return this.starting;
   }
   private async activate(): Promise<void> {
-    if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Triggers are stopping");
+    if (this.stopped) throw new AponiaError("SERVER_BUSY", "Triggers are stopping");
     this.jobs ??= await this.getJobs();
-    if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Triggers are stopping");
+    if (this.stopped) throw new AponiaError("SERVER_BUSY", "Triggers are stopping");
     if (!this.timer && this.options.automatic !== false) { this.timer = setInterval(() => { void this.tick().catch(() => undefined); }, 500); this.timer.unref(); }
   }
   private update<T>(operation: (records: TriggerRecord[]) => T, committed?: () => void): Promise<T> {
@@ -122,10 +122,10 @@ export class TriggerManager {
   async save(value: unknown, expectedFingerprint?: string): Promise<TriggerRecord> {
     await this.start();
     const { trigger, fingerprint } = await this.describe(value);
-    if (expectedFingerprint && expectedFingerprint !== fingerprint) throw new PosixLoomError("TRIGGER_TASK_CHANGED", "Task changed after approval; review it again");
+    if (expectedFingerprint && expectedFingerprint !== fingerprint) throw new AponiaError("TRIGGER_TASK_CHANGED", "Task changed after approval; review it again");
     await this.activate();
     if (trigger.paths) await this.jobs!.fingerprintFilesAsync(trigger.paths, undefined, this.scanAbort.signal);
-    if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Triggers are stopping");
+    if (this.stopped) throw new AponiaError("SERVER_BUSY", "Triggers are stopping");
     return this.update((records) => {
       const index = records.findIndex((item) => item.id === trigger.id);
       if (index < 0 && records.length >= 128) invalid("Trigger limit reached");
@@ -147,7 +147,7 @@ export class TriggerManager {
   }
   private require(id: string, records = this.records): TriggerRecord {
     const record = records.find((item) => item.id === id);
-    if (!record) throw new PosixLoomError("TRIGGER_NOT_FOUND", "Unknown trigger");
+    if (!record) throw new AponiaError("TRIGGER_NOT_FOUND", "Unknown trigger");
     return record;
   }
   async tick(time = Date.now()): Promise<void> {
@@ -192,7 +192,7 @@ export class TriggerManager {
             continue;
           }
           await this.updateRecord(record, (draft) => {
-            if (draft.enabled) { draft.error = asPosixLoomError(error).message.slice(0, 512); draft.enabled = false; }
+            if (draft.enabled) { draft.error = asAponiaError(error).message.slice(0, 512); draft.enabled = false; }
           });
         }
       }
@@ -205,7 +205,7 @@ export class TriggerManager {
   async fire(id: string): Promise<{ queued: boolean; jobId?: string }> {
     await this.start(); await this.activate();
     const record = this.require(id);
-    if (!record.enabled) throw new PosixLoomError("TRIGGER_PAUSED", "Resume the trigger before running it");
+    if (!record.enabled) throw new AponiaError("TRIGGER_PAUSED", "Resume the trigger before running it");
     if (this.active.has(id)) { if (record.overlap === "queue-one") this.queued.add(id); return { queued: this.queued.has(id), jobId: record.lastJobId }; }
     // Reserve ownership before awaiting task resolution so concurrent callers cannot overlap.
     let release!: () => void;
@@ -218,9 +218,9 @@ export class TriggerManager {
       if (approvalFingerprint({ sessionId: "trigger", request: task }) !== record.taskFingerprint) {
         const message = "Task definition changed; review and save this trigger again";
         await this.updateRecord(record, (draft) => { draft.enabled = false; draft.error = message; });
-        throw new PosixLoomError("TRIGGER_TASK_CHANGED", message);
+        throw new AponiaError("TRIGGER_TASK_CHANGED", message);
       }
-      if (this.stopped || !this.records.includes(record) || !record.enabled) throw new PosixLoomError("TRIGGER_PAUSED", "Trigger changed before execution");
+      if (this.stopped || !this.records.includes(record) || !record.enabled) throw new AponiaError("TRIGGER_PAUSED", "Trigger changed before execution");
       sessionId = this.service.createSession();
       const job = await this.jobs!.submit({ sessionId, ...task, clientId: "trigger:" + id });
       submitted = true;

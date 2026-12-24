@@ -1,4 +1,4 @@
-import { PosixLoomService, RuntimeManager } from "posixloom-runtime";
+import { AponiaService, RuntimeManager } from "aponia-runtime";
 import { resolve } from "node:path";
 
 const runRoot = process.argv[2];
@@ -7,12 +7,12 @@ if (!runRoot) throw new Error("Usage: node embedded.mjs <installed-runtime-or-re
 // The SDK orchestrates an existing runtime; it does not bundle third-party tools.
 const runtime = await RuntimeManager.create(resolve(runRoot));
 try {
-  const service = new PosixLoomService(runtime);
+  const service = new AponiaService(runtime);
   const sessionId = service.createSession();
   const result = await service.execute({
     sessionId,
     kind: "argv",
-    argv: ["node", "-p", "'hello from PosixLoom'"],
+    argv: ["node", "-p", "'hello from Aponia'"],
     statePolicy: "isolated",
     timeoutMs: 10_000,
   });

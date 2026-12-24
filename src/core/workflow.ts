@@ -1,4 +1,4 @@
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isRecord } from "./execution-request.js";
 import { normalizeVirtual } from "./path.js";
 import { envMutationClass, isSensitiveEnvKey } from "./env.js";
@@ -18,7 +18,7 @@ export function expandCleanupDependencies<T extends { id: string; when?: StepCon
   const ordinary = steps.filter((step) => (step.when ?? "success") === "success").map((step) => step.id);
   for (const step of steps) if (step.when && step.when !== "success" && !step.dependsOn?.length) step.dependsOn = [...ordinary];
 }
-function invalid(message: string): never { throw new PosixLoomError("WORKFLOW_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("WORKFLOW_INVALID", message); }
 export function fileList(value: unknown, name: string): string[] {
   if (!Array.isArray(value) || value.length > 64 || value.some((path) => typeof path !== "string" || path.length > 1024 || !path.startsWith("/") || normalizeVirtual(path) !== path || path === "/")) invalid(name + " requires at most 64 normalized absolute virtual file paths");
   return [...new Set(value as string[])];

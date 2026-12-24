@@ -38,10 +38,10 @@ function cliPort(value: string | undefined, fallback: number, name: string): num
 
 export function parseServeOptions(args: string[]): HttpCliOptions {
   let mode: "stdio" | "http" | undefined;
-  let host = process.env.POSIXLOOM_HTTP_HOST ?? "127.0.0.1";
-  let portValue = process.env.POSIXLOOM_HTTP_PORT;
-  let token = process.env.POSIXLOOM_HTTP_TOKEN;
-  let marketplaceUrl = process.env.POSIXLOOM_MARKETPLACE_URL;
+  let host = process.env.APONIA_HTTP_HOST ?? "127.0.0.1";
+  let portValue = process.env.APONIA_HTTP_PORT;
+  let token = process.env.APONIA_HTTP_TOKEN;
+  let marketplaceUrl = process.env.APONIA_MARKETPLACE_URL;
   let plugins = true;
   const corsOrigins: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -62,13 +62,13 @@ export function parseServeOptions(args: string[]): HttpCliOptions {
 }
 
 export function parseGuiOptions(args: string[]): GuiCliOptions {
-  let host = process.env.POSIXLOOM_GUI_HOST ?? "127.0.0.1";
-  let portValue = process.env.POSIXLOOM_GUI_PORT;
+  let host = process.env.APONIA_GUI_HOST ?? "127.0.0.1";
+  let portValue = process.env.APONIA_GUI_PORT;
   let apiUrl: string | undefined;
-  let apiHost = process.env.POSIXLOOM_HTTP_HOST ?? "127.0.0.1";
-  let apiPortValue = process.env.POSIXLOOM_HTTP_PORT;
-  let token = process.env.POSIXLOOM_HTTP_TOKEN;
-  let marketplaceUrl = process.env.POSIXLOOM_MARKETPLACE_URL;
+  let apiHost = process.env.APONIA_HTTP_HOST ?? "127.0.0.1";
+  let apiPortValue = process.env.APONIA_HTTP_PORT;
+  let token = process.env.APONIA_HTTP_TOKEN;
+  let marketplaceUrl = process.env.APONIA_MARKETPLACE_URL;
   let open = true;
   let plugins = true;
   for (let index = 0; index < args.length; index += 1) {

@@ -40,7 +40,7 @@ const buildTimestamp = () => {
   return Number.isSafeInteger(epoch) && epoch >= 0 ? new Date(epoch * 1000).toISOString() : new Date().toISOString();
 };
 // 每个 Runtime 都必须包含的基础组件（环境组件 + 核心宿主 + 生成的 shim）
-const REQUIRED_COMPONENTS = ["node", "msys2", "mingit", "ripgrep", "posixloom", "shims"];
+const REQUIRED_COMPONENTS = ["node", "msys2", "mingit", "ripgrep", "aponia", "shims"];
 // 各基础组件在 Runtime 内的“规范布局”：root 与 entrypoint 的相对路径固定，
 // 防止发布时组件被摆放错位置而不被察觉
 const RELEASE_COMPONENT_LAYOUTS = {
@@ -48,7 +48,7 @@ const RELEASE_COMPONENT_LAYOUTS = {
   msys2: { root: "msys", entrypoint: "msys/usr/bin/bash.exe" },
   mingit: { root: "native/mingit", entrypoint: "native/mingit/cmd/git.exe" },
   ripgrep: { root: "native/rg", entrypoint: "native/rg/rg.exe" },
-  posixloom: { root: "native/posixloom-host", entrypoint: "native/posixloom-host/posixloom.exe" },
+  aponia: { root: "native/aponia-host", entrypoint: "native/aponia-host/aponia-host.exe" },
   shims: { root: "shims", entrypoint: "shims/node" },
 };
 
@@ -297,7 +297,7 @@ function validRuntimeRelease(release) {
  */
 async function verifyArchiveContents(archive, expectedManifestHash, expectedTree) {
   // 在系统临时目录中隔离解包，结束后统一清理
-  const inspectionRoot = await mkdtemp(join(tmpdir(), "posixloom-feed-"));
+  const inspectionRoot = await mkdtemp(join(tmpdir(), "aponia-feed-"));
   try {
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const extractedRoot = join(inspectionRoot, "runtime");
@@ -305,8 +305,8 @@ async function verifyArchiveContents(archive, expectedManifestHash, expectedTree
     // 避免 GitHub、云凭据等宿主变量进入解包进程。
     const helperEnv = {
       SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
-      POSIXLOOM_FEED_ARCHIVE: archive,
-      POSIXLOOM_FEED_EXTRACTED: extractedRoot,
+      APONIA_FEED_ARCHIVE: archive,
+      APONIA_FEED_EXTRACTED: extractedRoot,
     };
     await execFileAsync(powershell, [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
@@ -317,9 +317,9 @@ async function verifyArchiveContents(archive, expectedManifestHash, expectedTree
         "$manifestEntry = $null",
         "$count = 0",
         "$expanded = [Int64]0",
-        "$destination = [IO.Path]::GetFullPath($env:POSIXLOOM_FEED_EXTRACTED)",
+        "$destination = [IO.Path]::GetFullPath($env:APONIA_FEED_EXTRACTED)",
         "$prefix = $destination.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar",
-        "$zip = [IO.Compression.ZipFile]::OpenRead($env:POSIXLOOM_FEED_ARCHIVE)",
+        "$zip = [IO.Compression.ZipFile]::OpenRead($env:APONIA_FEED_ARCHIVE)",
         "try {",
         "  foreach ($entry in $zip.Entries) {",
         "    $count += 1",

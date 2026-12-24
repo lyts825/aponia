@@ -1,5 +1,6 @@
+#!/usr/bin/env node
 /**
- * PosixLoom CLI 入口：解析命令行参数并分发到对应子命令。
+ * Aponia CLI 入口：解析命令行参数并分发到对应子命令。
  *
  * 命令集：
  * - exec：argv 精确模式，`--` 之后的参数原样透传给命令，不做 Shell 解析；
@@ -13,7 +14,7 @@
  * 命令，则以 allowInvalidRuntime 重试（用户显式要求修复，允许带病管理）；
  * 否则检查更新配置（enabled + autoApply + feedUrl 齐备），满足时以恢复
  * 管理器强制 RuntimeUpdater.update() 重建运行时，成功后重新 create 并继续
- * 执行原命令（输出 “[PosixLoom UPDATE] Recovered Runtime ...”）。此后常规命令在
+ * 执行原命令（输出 “[Aponia UPDATE] Recovered Runtime ...”）。此后常规命令在
  * autoApply 开启时还会尝试一次静默更新，失败仅告警不中断。
  *
  * 退出码约定：命令正常退出透传其 exitCode；timed-out -> 124（对齐 GNU
@@ -29,9 +30,9 @@ import { parseServeOptions, parseGuiOptions, urlHost, openBrowser, waitForNetwor
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { asPosixLoomError } from "../core/errors.js";
+import { asAponiaError } from "../core/errors.js";
 import { loadConfig, resolveConfigPaths } from "../core/config.js";
-import { PosixLoomService } from "../core/service.js";
+import { AponiaService } from "../core/service.js";
 import { RuntimeManager } from "../core/runtime.js";
 import { RuntimeUpdater } from "../core/updater.js";
 import { serveControlPlane } from "../core/control.js";
@@ -45,6 +46,7 @@ import { startGuiServer, type GuiServer } from "../gui/server.js";
 import { createPluginMarketplaceHttpExtension } from "../composition/plugin-http.js";
 import type { CommandCompletion, TerminalSize } from "../core/types.js";
 import { readStandardInput } from "./stdin.js";
+import { quotePosix } from "../core/shell.js";
 
 // dist/src/cli/main.js → project root is three levels up.
 // 应用根目录：从编译产物（dist/src/cli/main.js）向上三级回到项目根，
@@ -53,12 +55,12 @@ const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 /** 打印用法帮助到 stdout；不设置退出码，供 help 与未知命令两个分支共用。 */
 function printUsage(): void {
-  console.log("Task workbench:\n  posixloom task list|show|run <id> [--param name=value] [--json]\n  posixloom job list|show|events|stream|resume|cancel|delete [id] [--api-url url]\n  posixloom job preview|diff <jobId> --artifact id [--against job-id] [--api-url url]\n  posixloom job submit --request job.json [--session id] [--api-url url]\n  posixloom checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]\n  posixloom diagnostics [--job id] [--api-url url] [--output file]\n");
-  console.log(`PosixLoom Runtime\n\nUsage:\n  posixloom exec [--dry-run] [--json] -- <program> [args...]\n  posixloom exec [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -- <program> [args...]\n  posixloom shell [--dry-run] [--json] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  posixloom shell [--cwd /path] [--isolated] [--timeout ms] --stdin\n  posixloom explain [--json] exec [options] -- <program> [args...]\n  posixloom explain [--json] shell [options] -c <script>\n  posixloom repl\n  posixloom serve --stdio\n  posixloom serve --http [--host host] [--port n] [--token token] [--cors-origin origin] [--marketplace url]\n  posixloom gui [--host host] [--port n] [--api-url url] [--api-host host] [--api-port n] [--token token] [--marketplace url] [--no-open]\n  posixloom plugin search [query] [--marketplace url] [--json]\n  posixloom plugin init <id> [--directory path] [--json]\n  posixloom plugin validate <plugin.json> [--json]\n  posixloom plugin preview <plugin.json> <command>\n  posixloom plugin test <plugin.json> --fixtures tests.json\n  posixloom plugin pack <plugin.json> [--signing-key key.pem] --output bundle.json\n  posixloom plugin verify <bundle.json> [--public-key key.pem]\n  posixloom plugin lock --output plugins.lock.json\n  posixloom plugin verify-lock <plugins.lock.json>\n  posixloom job list|search|recovery|resume|reports [id] [--q text] [--accept-changes]\n  posixloom secret keygen|list|set|delete [reference] [--request secret-value-file]\n  posixloom trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]\n  posixloom report [--taskId id]\n  posixloom cache clear\n  posixloom plugin list|install <id>|uninstall <id>|run <id> <command> [--json]\n  posixloom config path|show|validate [--json]\n  posixloom runtime doctor|info [--json]\n  posixloom runtime update [--check] [--force] [--json]\n  posixloom runtime rollback [--json]\n  posixloom trace list|summary [--limit n] [--json]\n  posixloom version`);
+  console.log("Task workbench:\n  aponia task list|show|run <id> [--param name=value] [--json]\n  aponia job list|show|events|stream|resume|cancel|delete [id] [--api-url url]\n  aponia job preview|diff <jobId> --artifact id [--against job-id] [--api-url url]\n  aponia job submit --request job.json [--session id] [--api-url url]\n  aponia checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]\n  aponia diagnostics [--job id] [--api-url url] [--output file]\n");
+  console.log(`Aponia Runtime\n\nUsage:\n  aponia exec [--dry-run] [--json] -- <program> [args...]\n  aponia exec [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -- <program> [args...]\n  aponia shell [--dry-run] [--json] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  aponia shell [--pty] [--cols n] [--rows n] [--cwd /path] [--isolated] [--timeout ms] -c <script>\n  aponia shell [--cwd /path] [--isolated] [--timeout ms] --stdin\n  aponia explain [--json] exec [options] -- <program> [args...]\n  aponia explain [--json] shell [options] -c <script>\n  aponia repl\n  aponia serve --stdio\n  aponia serve --http [--host host] [--port n] [--token token] [--cors-origin origin] [--marketplace url]\n  aponia gui [--host host] [--port n] [--api-url url] [--api-host host] [--api-port n] [--token token] [--marketplace url] [--no-open]\n  aponia plugin search [query] [--marketplace url] [--json]\n  aponia plugin init <id> [--directory path] [--json]\n  aponia plugin validate <plugin.json> [--json]\n  aponia plugin preview <plugin.json> <command>\n  aponia plugin test <plugin.json> --fixtures tests.json\n  aponia plugin pack <plugin.json> [--signing-key key.pem] --output bundle.json\n  aponia plugin verify <bundle.json> [--public-key key.pem]\n  aponia plugin lock --output plugins.lock.json\n  aponia plugin verify-lock <plugins.lock.json>\n  aponia job list|search|recovery|resume|reports [id] [--q text] [--accept-changes]\n  aponia secret keygen|list|set|delete [reference] [--request secret-value-file]\n  aponia trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]\n  aponia report [--taskId id]\n  aponia cache clear\n  aponia plugin list|install <id>|uninstall <id>|run <id> <command> [--json]\n  aponia config path|show|validate [--json]\n  aponia runtime doctor|info [--json]\n  aponia runtime update [--check] [--force] [--json]\n  aponia runtime rollback [--json]\n  aponia trace list|summary [--limit n] [--json]\n  aponia version`);
 }
 
 /** 把 explain 预览打印为紧凑的人类可读摘要。 */
-function printPreview(preview: Awaited<ReturnType<PosixLoomService["explain"]>>): void {
+function printPreview(preview: Awaited<ReturnType<AponiaService["explain"]>>): void {
   console.log(`plan: ${preview.planId}`);
   console.log(`route: ${preview.commandKind} -> ${preview.backend} (${preview.reason})`);
   console.log(`program: ${preview.executable}`);
@@ -120,7 +122,17 @@ function cliJsonCompletion(completion: CommandCompletion): Record<string, unknow
  * 以 `[CODE] message` 输出并置退出码 1。
  */
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+  let args = process.argv.slice(2);
+  if (args[0] === "apsh") {
+    const [script, ...rest] = args.slice(1);
+    if (!script || ["--help", "-h"].includes(script)) {
+      console.log("Usage: apsh -c <command> | apsh --stdin | apsh <script.sh> [args...]");
+      return;
+    }
+    if (script === "--version") args = ["--version"];
+    else if (script.startsWith("-")) args = ["shell", "--isolated", script, ...rest];
+    else args = ["shell", "--isolated", "-c", `bash -- ${[script, ...rest].map(quotePosix).join(" ")}`];
+  }
   // help 短路：只打印用法，不触碰运行时。
   if (!args.length || args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
     printUsage();
@@ -128,7 +140,7 @@ async function main(): Promise<void> {
   }
   // version 短路：版本串硬编码，避免为拿版本号而加载运行时。
   if (args[0] === "version" || args[0] === "--version") {
-    console.log("posixloom 0.1.2-dev (PosixLoom Runtime; architecture v2.0 plugin kernel)");
+    console.log("aponia 0.2.0-dev (Aponia Runtime; architecture v2.0 plugin kernel)");
     return;
   }
 
@@ -138,7 +150,7 @@ async function main(): Promise<void> {
     const command = args[1];
     const json = args.includes("--json");
     if (!command || !["path", "show", "validate"].includes(command)) {
-      throw new Error("Use: posixloom config path|show|validate [--json]");
+      throw new Error("Use: aponia config path|show|validate [--json]");
     }
     const paths = await resolveConfigPaths(appRoot);
     if (command === "path") {
@@ -157,7 +169,7 @@ async function main(): Promise<void> {
         for (const issue of loaded.runtimePointerIssues) console.log(`[WARN] runtime pointer: ${issue.message}`);
       }
     } catch (error) {
-      const configError = asPosixLoomError(error, "CONFIG_INVALID");
+      const configError = asAponiaError(error, "CONFIG_INVALID");
       if (command !== "validate") throw error;
       if (json) console.log(JSON.stringify({ valid: false, path: paths.userConfigPath, error: { code: configError.code, message: configError.message, details: configError.details } }, null, 2));
       else console.error(`[${configError.code}] ${configError.message}`);
@@ -191,7 +203,7 @@ async function main(): Promise<void> {
         // 更新仍未成功（如网络失败）则放弃自愈，抛回原始错误。
         if (result.status !== "installed") throw error;
         runtimeUpdatedDuringRecovery = true;
-        console.error(`[PosixLoom UPDATE] Recovered Runtime ${result.runtimeId}; continuing with the new Runtime.`);
+        console.error(`[Aponia UPDATE] Recovered Runtime ${result.runtimeId}; continuing with the new Runtime.`);
       } finally { await recovery.close(); }
       // 自愈成功后按严格模式重建管理器，并继续执行用户的原命令。
       runtime = await RuntimeManager.create(appRoot);
@@ -222,7 +234,7 @@ async function main(): Promise<void> {
         : await updater.update({ force: args.includes("--force") });
       if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
       else if (result.status === "available") console.log(`Runtime update available: ${result.release.runtimeId} (${result.release.runtimeSemver})`);
-      else if (result.status === "installed") console.log(`Runtime ${result.runtimeId} installed; restart PosixLoom to use it.`);
+      else if (result.status === "installed") console.log(`Runtime ${result.runtimeId} installed; restart Aponia to use it.`);
       else console.log(`Runtime update: ${result.status}`);
       return;
     }
@@ -230,7 +242,7 @@ async function main(): Promise<void> {
     if (args[0] === "runtime" && args[1] === "rollback") {
       const result = await new RuntimeUpdater(runtime).rollback();
       if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
-      else console.log(`Runtime rollback selected ${result.runtimeId}; restart PosixLoom to use it.`);
+      else console.log(`Runtime rollback selected ${result.runtimeId}; restart Aponia to use it.`);
       return;
     }
     // runtime info：输出不执行外部命令的运行时、挂载、策略与后端摘要。
@@ -254,7 +266,7 @@ async function main(): Promise<void> {
     }
     // trace list 从持久化 JSONL 尾部读取；未开启落盘或文件不存在时返回空列表。
     if (args[0] === "trace") {
-      if (args[1] !== "list" && args[1] !== "summary") throw new Error("Use: posixloom trace list|summary [--limit n] [--json]");
+      if (args[1] !== "list" && args[1] !== "summary") throw new Error("Use: aponia trace list|summary [--limit n] [--json]");
       const limitIndex = args.indexOf("--limit");
       const limit = limitIndex >= 0 ? Number(args[limitIndex + 1]) : args[1] === "summary" ? 1000 : 50;
       const events = await readTraceEvents(runtime.config.dataRoot, limit);
@@ -271,22 +283,22 @@ async function main(): Promise<void> {
       try {
         const result = await new RuntimeUpdater(runtime).update();
         if (result.status === "installed") {
-          console.error(`[PosixLoom UPDATE] Installed ${result.runtimeId}; this command will use the new Runtime.`);
+          console.error(`[Aponia UPDATE] Installed ${result.runtimeId}; this command will use the new Runtime.`);
           // 新运行时已落盘，重建管理器让本次命令直接使用它。
           const previousRuntime = runtime;
           runtime = await RuntimeManager.create(appRoot);
           await previousRuntime.close();
         }
       } catch (error) {
-        const updateError = asPosixLoomError(error, "UPDATE_FAILED");
-        console.error(`[PosixLoom UPDATE WARN] ${updateError.code}: ${updateError.message}`);
+        const updateError = asAponiaError(error, "UPDATE_FAILED");
+        console.error(`[Aponia UPDATE WARN] ${updateError.code}: ${updateError.message}`);
       }
     }
 
     // 插件市场是独立的声明式安装面；只有 plugin run 会显式把已安装命令交给
-    // PosixLoomService，安装/浏览本身不执行插件内容。
+    // AponiaService，安装/浏览本身不执行插件内容。
     if (args[0] === "plugin") {
-      let marketplaceUrl = process.env.POSIXLOOM_MARKETPLACE_URL;
+      let marketplaceUrl = process.env.APONIA_MARKETPLACE_URL;
       let json = false;
       let cwd: string | undefined;
       let directory: string | undefined;
@@ -305,14 +317,14 @@ async function main(): Promise<void> {
       const command = positional[0];
       const marketplace = marketplaceFor(runtime.config.dataRoot, marketplaceUrl);
       if (command === "init") {
-        if (positional.length !== 2) throw new Error("Use: posixloom plugin init <id> [--directory path] [--json]");
+        if (positional.length !== 2) throw new Error("Use: aponia plugin init <id> [--directory path] [--json]");
         const result = await scaffoldPlugin(resolve(directory ?? positional[1]), positional[1]);
         if (json) console.log(JSON.stringify(result, null, 2));
         else console.log(`Created ${result.manifestPath}. Validate it before adding it to a marketplace.`);
         return;
       }
       if (command === "validate") {
-        if (positional.length !== 2) throw new Error("Use: posixloom plugin validate <plugin.json> [--json]");
+        if (positional.length !== 2) throw new Error("Use: aponia plugin validate <plugin.json> [--json]");
         const manifest = await validatePluginFile(resolve(positional[1]));
         if (json) console.log(JSON.stringify({ valid: true, manifest }, null, 2));
         else console.log(`Valid plugin ${manifest.id} ${manifest.version} (${manifest.commands.length} commands).`);
@@ -329,7 +341,7 @@ async function main(): Promise<void> {
           else if (command === "pack") result = packPlugin(value, extra["--signing-key"] ? await readFile(extra["--signing-key"], "utf8") : undefined);
           else {
             const manifest = await validatePluginFile(resolve(positional[1]));
-            const service = new PosixLoomService(runtime);
+            const service = new AponiaService(runtime);
             if (command === "preview") {
               if (!positional[2]) throw new Error("Specify a command id to preview");
               result = await previewPlugin(service, manifest, positional[2]);
@@ -352,7 +364,7 @@ async function main(): Promise<void> {
         return;
       }
       if (command === "list") {
-        if (positional.length !== 1) throw new Error("Use: posixloom plugin list [--json]");
+        if (positional.length !== 1) throw new Error("Use: aponia plugin list [--json]");
         const plugins = await marketplace.installed();
         if (json) console.log(JSON.stringify({ plugins }, null, 2));
         else if (!plugins.length) console.log("No plugins are installed.");
@@ -360,24 +372,24 @@ async function main(): Promise<void> {
         return;
       }
       if (command === "install") {
-        if (positional.length !== 2) throw new Error("Use: posixloom plugin install <id> [--marketplace url] [--json]");
+        if (positional.length !== 2) throw new Error("Use: aponia plugin install <id> [--marketplace url] [--json]");
         const installed = await marketplace.install(positional[1]);
         if (json) console.log(JSON.stringify({ plugin: installed }, null, 2));
         else console.log(`Installed ${installed.manifest.name} ${installed.manifest.version}. Commands are inert until explicitly run.`);
         return;
       }
       if (command === "uninstall" || command === "remove") {
-        if (positional.length !== 2) throw new Error("Use: posixloom plugin uninstall <id> [--json]");
+        if (positional.length !== 2) throw new Error("Use: aponia plugin uninstall <id> [--json]");
         await marketplace.uninstall(positional[1]);
         if (json) console.log(JSON.stringify({ removed: true, pluginId: positional[1] }, null, 2));
         else console.log(`Uninstalled ${positional[1]}.`);
         return;
       }
       if (command === "run") {
-        if (positional.length !== 3) throw new Error("Use: posixloom plugin run <id> <command> [--cwd /path] [--json]");
+        if (positional.length !== 3) throw new Error("Use: aponia plugin run <id> <command> [--cwd /path] [--json]");
         if (extra["--lock"]) verifyPluginLock(await readPluginData(extra["--lock"]), await marketplace.installed());
         const recipe = await marketplace.command(positional[1], positional[2]);
-        const service = new PosixLoomService(runtime);
+        const service = new AponiaService(runtime);
         const sessionId = service.createSession(cwd ?? recipe.cwd ?? "/workspace");
         const common = { sessionId, cwd: cwd ?? recipe.cwd, timeoutMs: recipe.timeoutMs };
         const completion = recipe.input.kind === "argv"
@@ -391,7 +403,7 @@ async function main(): Promise<void> {
         process.exitCode = completionExitCode(completion);
         return;
       }
-      throw new Error("Use: posixloom plugin search|list|install|uninstall|run ...");
+      throw new Error("Use: aponia plugin search|list|install|uninstall|run ...");
     }
 
     // GUI 与远程 API 是两个独立服务器。gui 默认在 CLI 组合根同时启动两者；
@@ -403,7 +415,7 @@ async function main(): Promise<void> {
         if (guiOptions.apiUrl) {
           const gui = await startGuiServer({ host: guiOptions.host, port: guiOptions.port, apiBaseUrl: guiOptions.apiUrl });
           services.push(gui);
-          console.log(`PosixLoom GUI: ${gui.origin}`);
+          console.log(`Aponia GUI: ${gui.origin}`);
           console.log(`Remote API: ${new URL(guiOptions.apiUrl).origin} (external)`);
         } else {
           const clientApiHost = guiOptions.apiHost === "0.0.0.0" ? "127.0.0.1" : guiOptions.apiHost === "::" ? "::1" : guiOptions.apiHost;
@@ -419,7 +431,7 @@ async function main(): Promise<void> {
             extensions: plugins ? [createPluginMarketplaceHttpExtension(plugins)] : undefined,
           });
           services.push(api);
-          console.log(`PosixLoom GUI: ${gui.origin}`);
+          console.log(`Aponia GUI: ${gui.origin}`);
           console.log(`Remote API: ${api.origin}${guiOptions.token ? " (Bearer auth)" : " (loopback only)"}`);
         }
         if (guiOptions.open) openBrowser(services[0].origin);
@@ -446,7 +458,7 @@ async function main(): Promise<void> {
         corsOrigins: serveOptions.corsOrigins,
         extensions: plugins ? [createPluginMarketplaceHttpExtension(plugins)] : undefined,
       });
-      console.log(`PosixLoom HTTP API listening at ${server.origin}`);
+      console.log(`Aponia HTTP API listening at ${server.origin}`);
       console.log(`Authentication: ${serveOptions.token ? "Bearer token required" : "disabled (loopback binding)"}`);
       await waitForNetworkServices([server]);
       return;
@@ -454,7 +466,7 @@ async function main(): Promise<void> {
 
     // repl：逐行读取 stdin，所有行共用一个会话，保留 cd / export 等跨行状态。
     if (args[0] === "repl") {
-      const service = new PosixLoomService(runtime);
+      const service = new AponiaService(runtime);
       const sessionId = service.createSession("/workspace");
       const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
       for await (const line of input) {
@@ -468,8 +480,8 @@ async function main(): Promise<void> {
           process.exitCode = completionExitCode(completion);
         } catch (error) {
           // 单行失败不退出 REPL：打印错误并置退出码 1，继续读下一行。
-          const posixloomError = asPosixLoomError(error);
-          console.error(`[${posixloomError.code}] ${posixloomError.message}`);
+          const aponiaError = asAponiaError(error);
+          console.error(`[${aponiaError.code}] ${aponiaError.message}`);
           process.exitCode = 1;
         }
       }
@@ -481,12 +493,12 @@ async function main(): Promise<void> {
       const json = args[offset] === "--json";
       if (json) offset += 1;
       const mode = args[offset];
-      if (mode !== "exec" && mode !== "shell") throw new Error("Use: posixloom explain [--json] exec|shell ...");
+      if (mode !== "exec" && mode !== "shell") throw new Error("Use: aponia explain [--json] exec|shell ...");
       const parsed = mode === "shell" ? parseShell(args.slice(offset + 1)) : parseExec(args.slice(offset + 1));
       const shellRaw = mode === "shell"
         ? ((parsed as ReturnType<typeof parseShell>).stdin ? await readStandardInput() : (parsed as ReturnType<typeof parseShell>).raw ?? "")
         : undefined;
-      const service = new PosixLoomService(runtime);
+      const service = new AponiaService(runtime);
       const sessionId = service.createSession(parsed.cwd ?? "/workspace");
       const preview = await service.explain({
         ...(mode === "shell" ? { kind: "text" as const, raw: shellRaw! } : { kind: "argv" as const, argv: (parsed as ReturnType<typeof parseExec>).argv }),
@@ -511,7 +523,7 @@ async function main(): Promise<void> {
     const shellRaw = args[0] === "shell"
       ? ((parsed as ReturnType<typeof parseShell>).stdin ? await readStandardInput() : (parsed as ReturnType<typeof parseShell>).raw ?? "")
       : undefined;
-    const service = new PosixLoomService(runtime);
+    const service = new AponiaService(runtime);
     const sessionId = service.createSession(parsed.cwd ?? "/workspace");
     if (parsed.dryRun) {
       const preview = await service.explain({
@@ -578,11 +590,11 @@ async function main(): Promise<void> {
         timeoutMs: parsed.timeoutMs,
       });
     }
-    // 命令输出原样写到对应流；trace 仅在 POSIXLOOM_RUNTIME_TRACE=1 时输出到 stderr，
+    // 命令输出原样写到对应流；trace 仅在 APONIA_RUNTIME_TRACE=1 时输出到 stderr，
     // 供排障使用。
     if (!terminal && completion.stdout.length) process.stdout.write(completion.stdout);
     if (!terminal && completion.stderr.length) process.stderr.write(completion.stderr);
-    if (process.env.POSIXLOOM_RUNTIME_TRACE === "1") console.error(`\n[PosixLoom TRACE] ${JSON.stringify(completion.trace)}`);
+    if (process.env.APONIA_RUNTIME_TRACE === "1") console.error(`\n[Aponia TRACE] ${JSON.stringify(completion.trace)}`);
     // 退出码映射：正常退出透传；超时 124（对齐 GNU timeout）；取消 130
     //（128 + SIGINT 惯例）；其余异常形态（spawn 失败 / 崩溃等）统一 1。
     process.exitCode = completionExitCode(completion);
@@ -592,8 +604,8 @@ async function main(): Promise<void> {
 // 顶层兜底：任何未被捕获的异常统一转换为 `[CODE] message` 输出（有 details
 // 时附加 JSON），并以退出码 1 结束进程。
 main().catch((error) => {
-  const posixloomError = asPosixLoomError(error);
-  console.error(`[${posixloomError.code}] ${posixloomError.message}`);
-  if (Object.keys(posixloomError.details).length) console.error(JSON.stringify(posixloomError.details));
+  const aponiaError = asAponiaError(error);
+  console.error(`[${aponiaError.code}] ${aponiaError.message}`);
+  if (Object.keys(aponiaError.details).length) console.error(JSON.stringify(aponiaError.details));
   process.exitCode = 1;
 });

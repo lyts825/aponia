@@ -1,10 +1,10 @@
-/** Standalone static server for the PosixLoom browser GUI. */
+/** Standalone static server for the Aponia browser GUI. */
 import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 
 export interface GuiServerOptions {
   host?: string;
@@ -29,15 +29,15 @@ interface GuiAsset {
 export async function startGuiServer(options: GuiServerOptions): Promise<GuiServer> {
   const host = options.host ?? "127.0.0.1";
   const requestedPort = options.port ?? 7330;
-  if (!host.trim()) throw new PosixLoomError("GUI_OPTIONS_INVALID", "GUI host must be non-empty");
-  if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) throw new PosixLoomError("GUI_OPTIONS_INVALID", "GUI port must be an integer between 0 and 65535");
+  if (!host.trim()) throw new AponiaError("GUI_OPTIONS_INVALID", "GUI host must be non-empty");
+  if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535) throw new AponiaError("GUI_OPTIONS_INVALID", "GUI port must be an integer between 0 and 65535");
   let apiUrl: URL;
   try {
     apiUrl = new URL(options.apiBaseUrl);
   } catch {
-    throw new PosixLoomError("GUI_OPTIONS_INVALID", "GUI apiBaseUrl must be an absolute URL");
+    throw new AponiaError("GUI_OPTIONS_INVALID", "GUI apiBaseUrl must be an absolute URL");
   }
-  if (apiUrl.protocol !== "http:" && apiUrl.protocol !== "https:") throw new PosixLoomError("GUI_OPTIONS_INVALID", "GUI apiBaseUrl must use HTTP or HTTPS");
+  if (apiUrl.protocol !== "http:" && apiUrl.protocol !== "https:") throw new AponiaError("GUI_OPTIONS_INVALID", "GUI apiBaseUrl must use HTTP or HTTPS");
 
   const publicRoot = join(dirname(fileURLToPath(import.meta.url)), "public");
   const definitions: Array<[string, string, string]> = [
@@ -59,7 +59,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
   await Promise.all(definitions.map(async ([route, filename, contentType]) => {
     assets.set(route, { contentType, bytes: await readFile(join(publicRoot, filename)) });
   }));
-  const configuration = Buffer.from(`${JSON.stringify({ apiVersion: 1, apiBaseUrl: apiUrl.origin, product: "PosixLoom" })}\n`);
+  const configuration = Buffer.from(`${JSON.stringify({ apiVersion: 1, apiBaseUrl: apiUrl.origin, product: "Aponia" })}\n`);
   const connectSource = apiUrl.origin === "null" ? "" : ` ${apiUrl.origin}`;
   // xterm's renderer creates measured character/theme styles at runtime. Scripts
   // remain restricted to local assets; the exception is limited to CSS.

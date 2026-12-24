@@ -1,6 +1,6 @@
 {
-  "name": "posixloom-runtime",
-  "version": "0.1.2",
+  "name": "aponia-runtime",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/src/index.js",
@@ -15,7 +15,9 @@
   "files": [
     "dist/src/",
     "config/defaults.json",
-    "examples/embedded.mjs"
+    "examples/embedded.mjs",
+    "runtime/current",
+    "runtime/versions/runtime-dev/manifest.json"
   ],
   "engines": {
     "node": ">=22"
@@ -23,7 +25,7 @@
   "description": "Portable POSIX command runtime for Windows automation and AI harnesses",
   "scripts": {
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json && node scripts/copy-gui-assets.mjs",
-    "build:host": "cargo build --locked --manifest-path native/posixloom-host/Cargo.toml",
+    "build:host": "cargo build --locked --manifest-path native/aponia-host/Cargo.toml",
     "build:all": "npm run build && npm run build:host",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:compile": "tsc -p tsconfig.tests.json",
@@ -35,10 +37,10 @@
     "benchmark": "npm run build:all && node scripts/benchmark.mjs",
     "benchmark:check": "npm run build:all && node scripts/benchmark.mjs --check --output artifacts/benchmark.json",
     "verify:defender": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging/verify-defender.ps1",
-    "posixloom": "npm run build --silent && node dist/src/cli/main.js",
-    "doctor": "npm run posixloom -- runtime doctor",
-    "gui": "npm run posixloom -- gui",
-    "serve:http": "npm run posixloom -- serve --http",
+    "aponia": "npm run build --silent && node dist/src/cli/main.js",
+    "doctor": "npm run aponia -- runtime doctor",
+    "gui": "npm run aponia -- gui",
+    "serve:http": "npm run aponia -- serve --http",
     "serve:stdio": "node dist/src/cli/main.js serve --stdio",
     "components:check": "node scripts/sync-components.mjs --check",
     "components:sync": "node scripts/sync-components.mjs --locked",
@@ -47,13 +49,18 @@
     "release:environment": "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/publish-environment.ps1",
     "update:feed": "node scripts/create-update-feed.mjs",
     "format:check": "node scripts/check-format.mjs",
-    "verify": "npm run format:check && cargo fmt --manifest-path native/posixloom-host/Cargo.toml -- --check && cargo clippy --locked --bins --manifest-path native/posixloom-host/Cargo.toml -- -D warnings && cargo build --release --locked --manifest-path native/posixloom-host/Cargo.toml && npm run build:all",
-    "verify:local": "npm run verify && npm run test:compile && node scripts/run-tests.mjs all && cargo test --locked --features local-tests --manifest-path native/posixloom-host/Cargo.toml"
+    "verify": "npm run format:check && cargo fmt --manifest-path native/aponia-host/Cargo.toml -- --check && cargo clippy --locked --bins --manifest-path native/aponia-host/Cargo.toml -- -D warnings && cargo build --release --locked --manifest-path native/aponia-host/Cargo.toml && npm run build:all",
+    "verify:local": "npm run verify && npm run test:compile && node scripts/run-tests.mjs all && cargo test --locked --features local-tests --manifest-path native/aponia-host/Cargo.toml"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "typescript": "^5.8.3"
+  },
+  "bin": {
+    "aponia": "./dist/src/cli/main.js",
+    "apo": "./dist/src/cli/main.js",
+    "apsh": "./dist/src/cli/apsh.js"
   }
 }

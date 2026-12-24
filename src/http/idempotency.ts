@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 
 export interface Receipt { status: number; body: Record<string, unknown> }
 interface Entry { fingerprint: string; expires: number; receipt?: Receipt; bytes: number; pending: boolean; retryable?: boolean }
@@ -31,22 +31,22 @@ export class IdempotencyStore {
     }
   }
   begin(key: string, fingerprint: string): { replayed: boolean; receipt?: Receipt } {
-    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(key)) throw new PosixLoomError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key requires 1 to 128 ASCII letters, digits, dots, colons, hyphens or underscores");
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(key)) throw new AponiaError("HTTP_IDEMPOTENCY_INVALID", "Idempotency-Key requires 1 to 128 ASCII letters, digits, dots, colons, hyphens or underscores");
     this.prune();
     const existing = this.entries.get(key);
     if (existing) {
-      if (existing.fingerprint !== fingerprint) throw new PosixLoomError("IDEMPOTENCY_CONFLICT", "Idempotency-Key was used for a different execution");
-      if (existing.pending) throw new PosixLoomError("IDEMPOTENCY_IN_PROGRESS", "Original execution is still running", { retryAfterMs: 1000 });
+      if (existing.fingerprint !== fingerprint) throw new AponiaError("IDEMPOTENCY_CONFLICT", "Idempotency-Key was used for a different execution");
+      if (existing.pending) throw new AponiaError("IDEMPOTENCY_IN_PROGRESS", "Original execution is still running", { retryAfterMs: 1000 });
       if (existing.retryable) {
         existing.pending = true;
         existing.retryable = false;
         existing.expires = Infinity;
         return { replayed: false };
       }
-      if (!existing.receipt) throw new PosixLoomError("IDEMPOTENCY_RESULT_UNAVAILABLE", "Execution already finished; its result exceeded receipt storage limits. It will not be re-executed.");
+      if (!existing.receipt) throw new AponiaError("IDEMPOTENCY_RESULT_UNAVAILABLE", "Execution already finished; its result exceeded receipt storage limits. It will not be re-executed.");
       return { replayed: true, receipt: structuredClone(existing.receipt) };
     }
-    if (this.entries.size >= this.maximum) throw new PosixLoomError("SERVER_BUSY", "Idempotency receipt capacity exhausted", { retryAfterMs: 1000 });
+    if (this.entries.size >= this.maximum) throw new AponiaError("SERVER_BUSY", "Idempotency receipt capacity exhausted", { retryAfterMs: 1000 });
     this.entries.set(key, { fingerprint, expires: Infinity, pending: true, bytes: 0 });
     return { replayed: false };
   }

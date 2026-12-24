@@ -1,5 +1,5 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
-import { PosixLoomError } from "../errors.js";
+import { AponiaError } from "../errors.js";
 import { DEFAULT_MAX_REPORT_BYTES } from "./output.js";
 
 /**
@@ -8,8 +8,8 @@ import { DEFAULT_MAX_REPORT_BYTES } from "./output.js";
  * fallback（例如 reportFd 管道已收集到的内容）。IO 失败作为数据返回，
  * 由执行收口映射为 REPORT_IO_FAILED，不能让结果 Promise 悬空。
  */
-export function reportTooLarge(bytes: number, maximum: number): PosixLoomError {
-  return new PosixLoomError("REPORT_TOO_LARGE", "StateReport exceeds the configured byte limit", { bytes, maximum });
+export function reportTooLarge(bytes: number, maximum: number): AponiaError {
+  return new AponiaError("REPORT_TOO_LARGE", "StateReport exceeds the configured byte limit", { bytes, maximum });
 }
 
 export function readAndRemoveReport(
@@ -29,7 +29,7 @@ export function readAndRemoveReport(
   let missing = false;
   try {
     const metadata = lstatSync(path);
-    if (!metadata.isFile() || metadata.nlink !== 1) throw new PosixLoomError("REPORT_FILE_INVALID", "StateReport path must be a regular file without links", { path });
+    if (!metadata.isFile() || metadata.nlink !== 1) throw new AponiaError("REPORT_FILE_INVALID", "StateReport path must be a regular file without links", { path });
     if (metadata.size > maximum) throw reportTooLarge(metadata.size, maximum);
     descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const openedMetadata = fstatSync(descriptor);
@@ -38,7 +38,7 @@ export function readAndRemoveReport(
       || currentMetadata.isSymbolicLink()
       || openedMetadata.dev !== metadata.dev || openedMetadata.ino !== metadata.ino
       || currentMetadata.dev !== metadata.dev || currentMetadata.ino !== metadata.ino) {
-      throw new PosixLoomError("REPORT_FILE_INVALID", "StateReport path changed while opening", { path });
+      throw new AponiaError("REPORT_FILE_INVALID", "StateReport path changed while opening", { path });
     }
     if (openedMetadata.size > maximum) throw reportTooLarge(openedMetadata.size, maximum);
     const chunks: Buffer[] = [];

@@ -1,13 +1,13 @@
 /**
  * =============================================================================
- * PosixLoom 统一错误类型（全库唯一的错误出口）
+ * Aponia 统一错误类型（全库唯一的错误出口）
  * =============================================================================
  *
  * 【职责】
- * 定义贯穿整个代码库的 PosixLoomError 与错误归一化工具 asPosixLoomError。
+ * 定义贯穿整个代码库的 AponiaError 与错误归一化工具 asAponiaError。
  *
  * 【设计意图（为什么这样设计）】
- * PosixLoom 的所有可预期失败都以"语义化错误码 + 人类可读消息 + 结构化上下文"
+ * Aponia 的所有可预期失败都以"语义化错误码 + 人类可读消息 + 结构化上下文"
  * 三元组表达：
  * - code 是机器可读的稳定契约（全大写下划线风格，如 PATH_UNMOUNTED、
  *   STATE_CONFLICT、RUNTIME_ID_MISMATCH、UPDATE_SIGNATURE_INVALID，全库
@@ -19,15 +19,15 @@
  *
  * 【与相邻模块的关系】
  * config / path / policy / env / session / registry / runtime / updater /
- * process / service 等模块统一抛出 PosixLoomError；service 与 control 在边界处
- * 用 asPosixLoomError 把未知异常收口为 PosixLoomError，防止非 PosixLoomError 泄漏到协议层。
+ * process / service 等模块统一抛出 AponiaError；service 与 control 在边界处
+ * 用 asAponiaError 把未知异常收口为 AponiaError，防止非 AponiaError 泄漏到协议层。
  */
 
 /**
- * PosixLoom 统一错误类型。构造签名固定为 (code, message, details)，
+ * Aponia 统一错误类型。构造签名固定为 (code, message, details)，
  * 其中 code 与 details 为只读属性，保证错误一旦抛出即不可被中途改写。
  */
-export class PosixLoomError extends Error {
+export class AponiaError extends Error {
   constructor(
     // 语义化错误码（机器可读），全库稳定契约，如 "PATH_UNMOUNTED"、"STATE_CONFLICT"。
     public readonly code: string,
@@ -37,20 +37,20 @@ export class PosixLoomError extends Error {
   ) {
     super(message);
     // 固定 name，便于在日志与 instanceof 之外的场景（如序列化输出）识别。
-    this.name = "PosixLoomError";
+    this.name = "AponiaError";
   }
 }
 
 /**
- * 错误归一化：把任意抛出值收敛为 PosixLoomError。
- * - 已是 PosixLoomError：原样透传，保留原始错误码与 details（不重新包装）；
+ * 错误归一化：把任意抛出值收敛为 AponiaError。
+ * - 已是 AponiaError：原样透传，保留原始错误码与 details（不重新包装）；
  * - 普通 Error：取其 message，套用 fallbackCode；
  * - 其他值（字符串、数字等）：String 化后包装。
  * fallbackCode 允许调用方按场景指定更具体的兜底错误码（默认 INTERNAL_ERROR），
  * 例如协议层可传入控制协议相关的错误码。
  */
-export function asPosixLoomError(error: unknown, fallbackCode = "INTERNAL_ERROR"): PosixLoomError {
-  if (error instanceof PosixLoomError) return error;
-  if (error instanceof Error) return new PosixLoomError(fallbackCode, error.message);
-  return new PosixLoomError(fallbackCode, String(error));
+export function asAponiaError(error: unknown, fallbackCode = "INTERNAL_ERROR"): AponiaError {
+  if (error instanceof AponiaError) return error;
+  if (error instanceof Error) return new AponiaError(fallbackCode, error.message);
+  return new AponiaError(fallbackCode, String(error));
 }

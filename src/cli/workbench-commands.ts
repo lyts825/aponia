@@ -1,19 +1,19 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 import { JobManager } from "../core/jobs.js";
 import { parseJobRequest } from "../core/job-request.js";
 import { parseTaskDefinition, ProjectTaskStore, resolveTaskDefinition } from "../core/tasks.js";
-import { PosixLoomService } from "../core/service.js";
+import { AponiaService } from "../core/service.js";
 import { diagnosticReport } from "../core/diagnostics.js";
 import type { RuntimeManager } from "../core/runtime.js";
 import { forwardEventStream } from "./event-stream.js";
 import { writeOutput } from "./output.js";
 
 function json(value: unknown): string { return JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item, 2); }
-const usage = () => new PosixLoomError("CLI_WORKBENCH_INVALID", "Use secret keygen|list|set|delete [reference] [--request secret-value-file]; trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]; report [--taskId id]; cache clear; task list|show|run <id> [--param name=value] [--json]; job list|show|events|stream|recovery|resume|search|reports|cancel|delete|preview|diff|submit [id] [--request file] [--artifact id] [--against job-id] [--q text] [--status status] [--from ISO-date] [--to ISO-date] [--taskId id] [--cursor token] [--limit n] [--accept-changes] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
+const usage = () => new AponiaError("CLI_WORKBENCH_INVALID", "Use secret keygen|list|set|delete [reference] [--request secret-value-file]; trigger list|preview|save|pause|resume|run|delete [id] [--request trigger.json]; report [--taskId id]; cache clear; task list|show|run <id> [--param name=value] [--json]; job list|show|events|stream|recovery|resume|search|reports|cancel|delete|preview|diff|submit [id] [--request file] [--artifact id] [--against job-id] [--q text] [--status status] [--from ISO-date] [--to ISO-date] [--taskId id] [--cursor token] [--limit n] [--accept-changes] [--api-url url]; checkpoint list|save|restore|fork|delete [id] [--env-key name] [--api-url url]; diagnostics [--job id] [--api-url url] [--output file]");
 
-class RemoteRequestError extends PosixLoomError {
+class RemoteRequestError extends AponiaError {
   constructor(code: string, message: string, readonly status: number) { super(code, message); }
 }
 // These responses are emitted before job admission. Other failures, including
@@ -27,7 +27,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
   const params: Record<string, string> = Object.create(null);
   const envKeys: string[] = [];
   let apiUrl: string | undefined;
-  let token = process.env.POSIXLOOM_HTTP_TOKEN;
+  let token = process.env.APONIA_HTTP_TOKEN;
   let requestFile: string | undefined;
   let output: string | undefined;
   let name: string | undefined;
@@ -72,7 +72,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     } else throw usage();
   }
   const [action, id] = positional;
-  const service = new PosixLoomService(runtime);
+  const service = new AponiaService(runtime);
   const emit = async (value: unknown): Promise<void> => {
     const text = json(value) + "\n";
     if (output) await writeFile(output, text, { encoding: "utf8", flag: "wx" });
@@ -86,7 +86,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     if (!id) throw usage();
     if (action === "show") {
       const definition = (await tasks.list()).find((task) => task.id === id);
-      if (!definition) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
+      if (!definition) throw new AponiaError("TASK_NOT_FOUND", "Unknown project task");
       await emit(definition); return;
     }
     if (action !== "run") throw usage();
@@ -170,7 +170,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
       try { result = await response.json(); } catch { /* keep an empty error */ }
       throw new RemoteRequestError(result.error?.code ?? "HTTP_REQUEST_FAILED", result.error?.message ?? `HTTP ${response.status}`, response.status);
     }
-    if (!response.body) throw new PosixLoomError("HTTP_STREAM_FAILED", "The server did not return an event stream");
+    if (!response.body) throw new AponiaError("HTTP_STREAM_FAILED", "The server did not return an event stream");
     await forwardEventStream(response.body, process.stdout);
   };
   if (group === "diagnostics") { await emit((await api(`/diagnostics${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ""}`)).report); return; }
@@ -202,7 +202,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
     if (action === "submit") {
       if (!requestFile) throw usage();
       const bytes = await readFile(requestFile);
-      if (bytes.length > 1024 * 1024) throw new PosixLoomError("CLI_WORKBENCH_INVALID", "Job request exceeds 1 MiB");
+      if (bytes.length > 1024 * 1024) throw new AponiaError("CLI_WORKBENCH_INVALID", "Job request exceeds 1 MiB");
       const body = JSON.parse(bytes.toString("utf8"));
       if (!body || typeof body !== "object" || Array.isArray(body)) throw usage();
       body.sessionId ??= sessionId;
@@ -210,7 +210,7 @@ export async function workbenchCommand(runtime: RuntimeManager, args: string[]):
       if (parsed.kind === "task") {
         const listing = await api("/tasks");
         const definition = Array.isArray(listing.tasks) ? listing.tasks.find((task: any) => task?.id === parsed.taskId) : undefined;
-        if (!definition) throw new PosixLoomError("TASK_NOT_FOUND", "Unknown project task");
+        if (!definition) throw new AponiaError("TASK_NOT_FOUND", "Unknown project task");
         resolveTaskDefinition(parseTaskDefinition(definition), parsed.parameters);
       }
       const createdSession = parsed.sessionId === undefined ? (await api("/sessions", "POST", {})).sessionId as string : undefined;

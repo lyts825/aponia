@@ -1,5 +1,5 @@
 import type { Writable } from "node:stream";
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 
 // Durable job events contain at most 64 KiB of output plus Base64/JSON framing.
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -12,12 +12,12 @@ export async function forwardEventStream(body: ReadableStream<Uint8Array>, outpu
   let rejectWrite: ((error: Error) => void) | undefined;
   const cancel = (): void => { void reader.cancel().catch(() => undefined); };
   const onError = (error: Error): void => { outputError ??= error; rejectWrite?.(outputError); cancel(); };
-  const onClose = (): void => onError(new PosixLoomError("HTTP_STREAM_OUTPUT_CLOSED", "Event output closed before the stream finished"));
+  const onClose = (): void => onError(new AponiaError("HTTP_STREAM_OUTPUT_CLOSED", "Event output closed before the stream finished"));
   output.on("error", onError);
   output.on("close", onClose);
   const append = (bytes: Uint8Array): void => {
     const required = length + bytes.length;
-    if (required > MAX_FRAME_BYTES) throw new PosixLoomError("HTTP_STREAM_FRAME_TOO_LARGE", "Event stream frame exceeds 1 MiB");
+    if (required > MAX_FRAME_BYTES) throw new AponiaError("HTTP_STREAM_FRAME_TOO_LARGE", "Event stream frame exceeds 1 MiB");
     if (required > pending.length) {
       const grown = Buffer.allocUnsafe(Math.min(MAX_FRAME_BYTES, Math.max(required, pending.length * 2)));
       pending.copy(grown, 0, 0, length); pending = grown;
@@ -32,7 +32,7 @@ export async function forwardEventStream(body: ReadableStream<Uint8Array>, outpu
       length = 0;
       if (!text.trim()) return;
       line = JSON.stringify(JSON.parse(text)) + "\n";
-    } catch { throw new PosixLoomError("HTTP_STREAM_INVALID", "Event stream contains invalid UTF-8 or JSON"); }
+    } catch { throw new AponiaError("HTTP_STREAM_INVALID", "Event stream contains invalid UTF-8 or JSON"); }
     // Waiting for the write callback bounds pending output even when the sink's
     // high water mark is large, and propagates asynchronous write failures.
     try {

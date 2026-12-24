@@ -1,4 +1,4 @@
-import { PosixLoomError } from "../core/errors.js";
+import { AponiaError } from "../core/errors.js";
 import { ApprovalManager, approvalReasons } from "../core/approvals.js";
 import { parseJobRequest } from "../core/job-request.js";
 import { JobManager, type JobEvent, type JobStep } from "../core/jobs.js";
@@ -8,7 +8,7 @@ import type { WorkflowOptions } from "../core/workflow.js";
 import { ProjectTaskStore, type ResolvedProjectTask } from "../core/tasks.js";
 import { SessionCheckpointStore } from "../core/checkpoints.js";
 import { diagnosticReport } from "../core/diagnostics.js";
-import type { PosixLoomService } from "../core/service.js";
+import type { AponiaService } from "../core/service.js";
 import { redactEnvForTransport } from "../core/env.js";
 import type { SessionState } from "../core/types.js";
 
@@ -19,7 +19,7 @@ export function isWorkbenchRoute(path: string): boolean {
     || /^\/api\/v1\/sessions\/[^/]+\/(?:checkpoint|fork)$/.test(path);
 }
 
-const invalid = (message: string): never => { throw new PosixLoomError("HTTP_WORKBENCH_INVALID", message); };
+const invalid = (message: string): never => { throw new AponiaError("HTTP_WORKBENCH_INVALID", message); };
 function jsonState(state: SessionState): Record<string, unknown> {
   return { version: state.version.toString(), cwd: state.cwd, exportedEnv: redactEnvForTransport(state.exportedEnv) };
 }
@@ -48,14 +48,14 @@ export class WorkbenchHttp {
   readonly checkpoints: SessionCheckpointStore;
   readonly secretProvider: RuntimeSecretProvider;
   readonly triggers: TriggerManager;
-  constructor(readonly service: PosixLoomService, readonly approvals = new ApprovalManager()) {
+  constructor(readonly service: AponiaService, readonly approvals = new ApprovalManager()) {
     this.tasks = new ProjectTaskStore(service);
     this.checkpoints = new SessionCheckpointStore(service);
     this.secretProvider = new RuntimeSecretProvider(service.runtime.config.dataRoot);
     this.triggers = new TriggerManager(service, this.tasks, () => this.jobs());
   }
   private jobs(): Promise<JobManager> {
-    if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Job service is shutting down");
+    if (this.stopped) throw new AponiaError("SERVER_BUSY", "Job service is shutting down");
     this.jobsPromise ??= JobManager.create(this.service, { secretProvider: this.secretProvider }).catch((error) => { this.jobsPromise = undefined; throw error; });
     return this.jobsPromise;
   }
@@ -70,7 +70,7 @@ export class WorkbenchHttp {
       return { sessionId: "trigger:" + subject.trigger.id, request: subject, preview: subject };
     }
     const parsed = parseJobRequest(this.approvalBody(body), { code: "HTTP_WORKBENCH_INVALID" });
-    if (!parsed.sessionId) throw new PosixLoomError("HTTP_WORKBENCH_INVALID", "sessionId is required");
+    if (!parsed.sessionId) throw new AponiaError("HTTP_WORKBENCH_INVALID", "sessionId is required");
     this.service.sessionSnapshot(parsed.sessionId);
     if (parsed.kind === "execution") {
       const statePolicy = parsed.execution.secretRefs && Object.keys(parsed.execution.secretRefs).length ? "isolated" as const : parsed.execution.statePolicy;
@@ -92,7 +92,7 @@ export class WorkbenchHttp {
     await this.triggers.drain();
   }
   async handle(method: string, url: URL, body: Record<string, unknown>, clientId: string): Promise<{ status: number; body: Record<string, unknown> }> {
-    if (this.stopped) throw new PosixLoomError("SERVER_BUSY", "Job service is shutting down");
+    if (this.stopped) throw new AponiaError("SERVER_BUSY", "Job service is shutting down");
     const path = url.pathname;
     const ok = (result: Record<string, unknown>, status = 200) => ({ status, body: result });
     if (path === "/api/v1/secrets" && method === "GET") return ok({ secrets: await this.secretProvider.vault.list(), unlocked: this.secretProvider.vault.unlocked });
@@ -216,11 +216,11 @@ export class WorkbenchHttp {
       if (action === "preview" && job[3] && method === "GET") return ok({ preview: await jobs.previewArtifact(id, job[3], integer(url.searchParams.get("maximum"), 256 * 1024, 1, 1024 * 1024)) });
       if (action === "diff" && job[3] && method === "GET") {
         const against = url.searchParams.get("against");
-        if (!against) throw new PosixLoomError("HTTP_QUERY_INVALID", "against job id is required");
+        if (!against) throw new AponiaError("HTTP_QUERY_INVALID", "against job id is required");
         return ok({ diff: await jobs.diffArtifact(id, job[3], segment(against)) });
       }
     }
-    throw new PosixLoomError("HTTP_METHOD_NOT_ALLOWED", "Method is not supported for this workbench resource");
+    throw new AponiaError("HTTP_METHOD_NOT_ALLOWED", "Method is not supported for this workbench resource");
   }
 
   async streamJobEvents(id: string, after: number, signal: AbortSignal, onEvent: (event: JobEvent) => Promise<void> | void): Promise<void> {

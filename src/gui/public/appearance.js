@@ -1,6 +1,6 @@
 /** Apply the saved appearance before the first paint, independently of the API. */
 (() => {
-  const key = "posixloom:theme";
+  const key = "aponia:theme";
   let theme = "light";
   try { if (localStorage.getItem(key) === "dark") theme = "dark"; } catch { /* Appearance also works without storage. */ }
 

@@ -1,4 +1,4 @@
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { isRecord } from "./execution-request.js";
 
 export interface TestCase { name: string; suite: string; status: "passed" | "failed" | "skipped"; durationMs: number; message?: string }
@@ -6,7 +6,7 @@ export interface TestReport {
   path: string; format: "junit" | "json"; total: number; passed: number; failed: number; skipped: number;
   durationMs: number; passRate: number; cases: TestCase[]; truncated: boolean;
 }
-function invalid(message: string): never { throw new PosixLoomError("TEST_REPORT_INVALID", message); }
+function invalid(message: string): never { throw new AponiaError("TEST_REPORT_INVALID", message); }
 function xmlText(text: string): string {
   return text.replace(/&(#x[0-9a-f]+|#[0-9]+|amp|lt|gt|quot|apos);/gi, (raw, entity: string) => {
     if (entity[0] !== "#") return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[entity] ?? raw;

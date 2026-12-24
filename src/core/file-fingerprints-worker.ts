@@ -2,14 +2,14 @@ import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { parentPort } from "node:worker_threads";
-import { PosixLoomError, asPosixLoomError } from "./errors.js";
+import { AponiaError, asAponiaError } from "./errors.js";
 
-const changed = () => new PosixLoomError("WORKFLOW_INPUT_CHANGED", "A declared file changed while hashing");
+const changed = () => new AponiaError("WORKFLOW_INPUT_CHANGED", "A declared file changed while hashing");
 function noLinks(path: string, missing = false): void {
   let current = resolve(path);
   for (;;) {
     try {
-      if (lstatSync(current).isSymbolicLink()) throw new PosixLoomError("JOB_PATH_DENIED", "Fingerprint paths cannot contain links");
+      if (lstatSync(current).isSymbolicLink()) throw new AponiaError("JOB_PATH_DENIED", "Fingerprint paths cannot contain links");
     } catch (error) { if (!missing || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const parent = dirname(current);
     if (parent === current) return;
@@ -21,8 +21,8 @@ function fingerprint(path: string): { hash: string; size: number } {
   let before;
   try { before = lstatSync(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { hash: "missing", size: 0 }; throw error; }
-  if (!before.isFile() || before.nlink !== 1) throw new PosixLoomError("JOB_PATH_DENIED", "Fingerprint requires a regular file without hard links");
-  if (before.size > 128 * 1024 * 1024) throw new PosixLoomError("WORKFLOW_INPUT_LIMIT", "Declared files exceed 128 MiB");
+  if (!before.isFile() || before.nlink !== 1) throw new AponiaError("JOB_PATH_DENIED", "Fingerprint requires a regular file without hard links");
+  if (before.size > 128 * 1024 * 1024) throw new AponiaError("WORKFLOW_INPUT_LIMIT", "Declared files exceed 128 MiB");
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const opened = fstatSync(fd);
@@ -44,5 +44,5 @@ function fingerprint(path: string): { hash: string; size: number } {
 }
 parentPort!.on("message", ({ id, path }: { id: number; path: string }) => {
   try { parentPort!.postMessage({ id, value: fingerprint(path) }); }
-  catch (error) { const parsed = (error as NodeJS.ErrnoException).code === "ENOENT" ? changed() : asPosixLoomError(error, "WORKFLOW_INPUT_FAILED"); parentPort!.postMessage({ id, error: { code: parsed.code, message: parsed.message } }); }
+  catch (error) { const parsed = (error as NodeJS.ErrnoException).code === "ENOENT" ? changed() : asAponiaError(error, "WORKFLOW_INPUT_FAILED"); parentPort!.postMessage({ id, error: { code: parsed.code, message: parsed.message } }); }
 });

@@ -17,7 +17,7 @@
  *   命令之间的状态版本竞争；isolated 会话没有共享状态，无需排队。
  */
 import { randomUUID } from "node:crypto";
-import { PosixLoomError } from "./errors.js";
+import { AponiaError } from "./errors.js";
 import { applyEnvDelta, initialSessionEnv, normalizeEnv, validateStatePatch } from "./env.js";
 import type { SessionState, StatePatch, StatePolicy } from "./types.js";
 
@@ -64,10 +64,10 @@ export class SessionStateStore {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60 * 1000;
     this.now = options.now ?? Date.now;
     if (!Number.isSafeInteger(this.maxSessions) || this.maxSessions <= 0) {
-      throw new PosixLoomError("SESSION_OPTIONS_INVALID", "maxSessions must be a positive integer", { maxSessions: this.maxSessions });
+      throw new AponiaError("SESSION_OPTIONS_INVALID", "maxSessions must be a positive integer", { maxSessions: this.maxSessions });
     }
     if (!Number.isSafeInteger(this.idleTimeoutMs) || this.idleTimeoutMs <= 0) {
-      throw new PosixLoomError("SESSION_OPTIONS_INVALID", "idleTimeoutMs must be a positive integer", { idleTimeoutMs: this.idleTimeoutMs });
+      throw new AponiaError("SESSION_OPTIONS_INVALID", "idleTimeoutMs must be a positive integer", { idleTimeoutMs: this.idleTimeoutMs });
     }
   }
 
@@ -85,7 +85,7 @@ export class SessionStateStore {
     const now = this.now();
     this.pruneExpired(now);
     const record = this.sessions.get(sessionId);
-    if (!record) throw new PosixLoomError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    if (!record) throw new AponiaError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
     record.lastAccessedAt = now;
     return record;
   }
@@ -102,7 +102,7 @@ export class SessionStateStore {
     // as a state commit and starts at version zero.
     if (exportedEnv !== undefined) {
       for (const value of Object.values(exportedEnv)) {
-        if (typeof value !== "string" || value.includes("\0")) throw new PosixLoomError("STATE_PATCH_REJECTED", "Session environment requires NUL-free string values");
+        if (typeof value !== "string" || value.includes("\0")) throw new AponiaError("STATE_PATCH_REJECTED", "Session environment requires NUL-free string values");
       }
       exportedEnv = normalizeEnv(exportedEnv);
       validateStatePatch({ baseStateVersion: 0n, setEnv: exportedEnv, removeEnv: [] }, { version: 0n, cwd, exportedEnv: {} }, "cwd-env");
@@ -116,7 +116,7 @@ export class SessionStateStore {
         if (!oldest || record.lastAccessedAt < oldest.lastAccessedAt) oldest = { sessionId, lastAccessedAt: record.lastAccessedAt };
       }
       if (!oldest) {
-        throw new PosixLoomError("SESSION_LIMIT_REACHED", "All session slots are currently active", { maximum: this.maxSessions });
+        throw new AponiaError("SESSION_LIMIT_REACHED", "All session slots are currently active", { maximum: this.maxSessions });
       }
       this.sessions.delete(oldest.sessionId);
     }
@@ -141,14 +141,14 @@ export class SessionStateStore {
   /**
    * 关闭并移除一个会话记录。
    * @param sessionId 目标会话
-   * @throws PosixLoomError("SESSION_NOT_FOUND") 会话不存在时抛出
+   * @throws AponiaError("SESSION_NOT_FOUND") 会话不存在时抛出
    */
   close(sessionId: string): void {
     this.pruneExpired();
     if ((this.sessions.get(sessionId)?.activeOperations ?? 0) > 0) {
-      throw new PosixLoomError("SESSION_BUSY", "Cannot close a session with running or queued operations", { sessionId });
+      throw new AponiaError("SESSION_BUSY", "Cannot close a session with running or queued operations", { sessionId });
     }
-    if (!this.sessions.delete(sessionId)) throw new PosixLoomError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    if (!this.sessions.delete(sessionId)) throw new AponiaError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
   }
 
   /** Protect both isolated work and queued requests from eviction or explicit close. */
@@ -166,7 +166,7 @@ export class SessionStateStore {
    * baseStateVersion，参与乐观锁比对。
    * @param sessionId 目标会话
    * @returns 状态快照（与内部状态无共享引用）
-   * @throws PosixLoomError("SESSION_NOT_FOUND") 会话不存在时抛出
+   * @throws AponiaError("SESSION_NOT_FOUND") 会话不存在时抛出
    */
   snapshot(sessionId: string): SessionState {
     const record = this.requireRecord(sessionId);
@@ -187,7 +187,7 @@ export class SessionStateStore {
    * @param patch 状态补丁（含乐观锁基线 baseStateVersion）
    * @param policy 会话状态策略（isolated / cwd-env）
    * @returns 提交后的状态快照（isolated 下为未变更的快照）
-   * @throws PosixLoomError("SESSION_NOT_FOUND" / "STATE_CONFLICT" / "STATE_PATCH_REJECTED")
+   * @throws AponiaError("SESSION_NOT_FOUND" / "STATE_CONFLICT" / "STATE_PATCH_REJECTED")
    */
   commit(sessionId: string, patch: StatePatch, policy: StatePolicy): SessionState {
     const record = this.requireRecord(sessionId);
@@ -223,7 +223,7 @@ export class SessionStateStore {
    * @param sessionId 目标会话
    * @param operation 需要串行执行的异步操作
    * @returns operation 的返回值（operation 的异常也原样向上抛出）
-   * @throws PosixLoomError("SESSION_NOT_FOUND") 会话不存在时抛出
+   * @throws AponiaError("SESSION_NOT_FOUND") 会话不存在时抛出
    */
   async inStateLane<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
     const record = this.requireRecord(sessionId);

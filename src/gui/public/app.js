@@ -794,7 +794,7 @@ async function loadAutomation() {
     row.append(edit); list.append(row);
   }
   if (!triggers.triggers?.length) list.append(createElement("p", "subtle", "尚未配置触发器。"));
-  byId("vaultStatus").textContent = vault.unlocked ? "密钥值加密保存；列表只显示引用名称。任务使用 secretRefs 引用。" : "密钥库已锁定。请在服务环境中配置 POSIXLOOM_VAULT_KEY（32 字节密钥的 Base64），再重启服务。";
+  byId("vaultStatus").textContent = vault.unlocked ? "密钥值加密保存；列表只显示引用名称。任务使用 secretRefs 引用。" : "密钥库已锁定。请在服务环境中配置 APONIA_VAULT_KEY（32 字节密钥的 Base64），再重启服务。";
   byId("saveSecretButton").disabled = !vault.unlocked;
   const secrets = byId("secretList"); secrets.replaceChildren();
   for (const entry of vault.secrets || []) {
@@ -1331,7 +1331,7 @@ async function saveTasks() {
 async function exportDiagnostics(jobId) {
   try {
     const report = await api(`/api/v1/diagnostics${jobId ? `?jobId=${encodeURIComponent(jobId)}` : ""}`);
-    downloadBlob(new Blob([JSON.stringify(report, null, 2), "\n"], { type: "application/json" }), `posixloom-diagnostics${jobId ? `-${jobId}` : ""}.json`);
+    downloadBlob(new Blob([JSON.stringify(report, null, 2), "\n"], { type: "application/json" }), `aponia-diagnostics${jobId ? `-${jobId}` : ""}.json`);
     toast("已导出脱敏排障报告。");
   } catch (error) { toast(errorText(error), "error"); }
 }
